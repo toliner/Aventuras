@@ -46,13 +46,15 @@ function toolError(error: unknown): ToolResult {
   return { content: [{ type: 'text', text: JSON.stringify({ error: message }) }], isError: true }
 }
 
-export function runReadTool<T>(ctx: ServerContext, work: (db: DatabaseHandle) => T): ToolResult {
+export function runTool<T>(ctx: ServerContext, work: (db: DatabaseHandle) => T): ToolResult {
   try {
     return toolSuccess(withDb({ dbPath: ctx.dbPath }, work))
   } catch (error) {
     return toolError(error)
   }
 }
+
+export const runReadTool = runTool
 
 export function truncate(value: string | null, limit = 200): string | null {
   return value === null ? null : value.slice(0, limit)

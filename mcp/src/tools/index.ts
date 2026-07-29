@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 
 import type { ServerContext } from '../server.js'
+import { registerEntityWriteTools } from './entities.js'
 
 export const RO_TOOL_NAMES = [
   'list_characters',
@@ -50,11 +51,7 @@ export const RW_TOOL_NAMES = [
   'vault_info',
 ] as const
 
-export function registerWriteTools(
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- T6/T7 consumes this contract.
-  _server: McpServer,
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- T6/T7 consumes this contract.
-  _ctx: ServerContext,
-): void {
-  // filled by T6/T7
+export function registerWriteTools(server: McpServer, ctx: ServerContext): void {
+  registerEntityWriteTools(server, ctx)
+  // T7 appends registerLorebookWriteTools(server, ctx) here
 }
