@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { cleanupDb, createMigratedDb, type MigratedDbFixture } from '../test/fixture.js'
-import { RO_TOOL_NAMES } from './index.js'
+import { RW_TOOL_NAMES } from './index.js'
 import {
   characterCount,
   connectServer,
@@ -132,15 +132,15 @@ describe('MCP entity write tool concurrency and registry', () => {
     }
   })
 
-  it('registers all read and entity write tools in read-write mode with destructive hints', async () => {
+  it('registers all read and write tools in read-write mode with destructive hints', async () => {
     // Given: the connected read-write server.
     // When: its registry is listed.
     const tools = (await connected.client.listTools()).tools
     const names = tools.map((tool) => tool.name).sort()
 
-    // Then: this T6 registry has exactly twenty-two tools and marks destructive mutations.
-    expect(names).toEqual([...RO_TOOL_NAMES, ...ENTITY_TOOL_NAMES].sort())
-    expect(tools).toHaveLength(22)
+    // Then: the final registry has exactly twenty-nine tools and marks destructive mutations.
+    expect(names).toEqual([...RW_TOOL_NAMES].sort())
+    expect(tools).toHaveLength(29)
     for (const name of ['delete_character', 'delete_scenario', 'remove_scenario_npc']) {
       expect(tools.find((tool) => tool.name === name)?.annotations?.destructiveHint).toBe(true)
     }

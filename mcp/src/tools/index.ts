@@ -2,6 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 
 import type { ServerContext } from '../server.js'
 import { registerEntityWriteTools } from './entities.js'
+import { registerLorebookWriteTools } from './lorebooks.js'
 
 export const RO_TOOL_NAMES = [
   'list_characters',
@@ -53,5 +54,5 @@ export const RW_TOOL_NAMES = [
 
 export function registerWriteTools(server: McpServer, ctx: ServerContext): void {
   registerEntityWriteTools(server, ctx)
-  // T7 appends registerLorebookWriteTools(server, ctx) here
+  registerLorebookWriteTools(server, ctx)
 }
