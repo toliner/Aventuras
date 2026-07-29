@@ -45,6 +45,7 @@ export default [
       'dist/',
       'node_modules/',
       'src-tauri/',
+      'mcp/',
       '.release-pre3-check/',
     ],
   },
