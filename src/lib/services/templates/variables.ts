@@ -214,20 +214,6 @@ export const RUNTIME_VARIABLES: VariableDefinition[] = [
     required: false,
   },
   {
-    name: 'npcStateBlock',
-    type: 'text',
-    category: 'runtime',
-    description: 'Budgeted current-state briefing for active NPCs',
-    required: false,
-  },
-  {
-    name: 'actionType',
-    type: 'text',
-    category: 'runtime',
-    description: 'Semantic action type from the latest user action metadata',
-    required: false,
-  },
-  {
     name: 'chapterSummaries',
     type: 'text',
     category: 'runtime',

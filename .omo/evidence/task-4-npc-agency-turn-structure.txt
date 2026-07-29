@@ -1,0 +1,27 @@
+Task T4 — classifier inner-state persistence and batch isolation
+
+Scoped test
+-----------
+Command: npx vitest run src/lib/stores/story.npcstate.test.ts
+Result: PASS — 4 tests
+
+Happy-path proof
+----------------
+Two sequential classifier deltas preserve the first goal while adding the
+second emotion, with the later updatedAt timestamp.
+
+Silent-drop regression proof
+----------------------------
+An innerState-only character delta calls database.updateCharacter with an
+npcState payload and updates the in-memory character state.
+
+Batch isolation proof
+---------------------
+Batch classification removes innerState from characterUpdates and newCharacters
+before applyClassificationResult, and sentinel user actions are absent from the
+classified chapter content.
+
+Type check
+----------
+Command: npm run check
+Result: PASS — svelte-check found 0 errors and 0 warnings

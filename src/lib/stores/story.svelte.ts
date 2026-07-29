@@ -2108,6 +2108,9 @@ class StoryStore {
             metadata: charMetadata,
             portrait: null,
             branchId: this.currentStory?.currentBranchId ?? null,
+            npcState: newCharData?.innerState
+              ? { ...newCharData.innerState, updatedAt: Date.now() }
+              : null,
           }
           await database.addCharacter(character)
           this.characters = [...this.characters, character]
@@ -2145,6 +2148,14 @@ class StoryStore {
             Object.keys(update.changes.visualDescriptors).length > 0
           ) {
             changes.visualDescriptors = update.changes.visualDescriptors
+          }
+          if (update.changes.innerState) {
+            // Protagonist state is harmless to persist; prompt injection excludes "self" separately.
+            changes.npcState = {
+              ...(existing.npcState ?? {}),
+              ...update.changes.innerState,
+              updatedAt: Date.now(),
+            }
           }
           // Merge inline runtime variable values into metadata if present
           const charInlineVars = extractInlineCustomVars(
@@ -2471,6 +2482,7 @@ class StoryStore {
             metadata: charMetadata,
             portrait: null,
             branchId: this.currentStory?.currentBranchId ?? null,
+            npcState: newChar.innerState ? { ...newChar.innerState, updatedAt: Date.now() } : null,
           }
           await database.addCharacter(character)
           this.characters = [...this.characters, character]

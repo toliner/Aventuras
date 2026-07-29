@@ -17,6 +17,7 @@
 
 import type { Chapter, Entry, StoryEntry, StoryMode, POV, Tense, TimeTracker } from '$lib/types'
 import type { ClassificationResult } from '$lib/services/ai/sdk'
+import { isSentinelAction } from '$lib/utils/sentinelActions'
 import { planChapterBoundaries } from './ChapterBatchPlanner'
 import {
   LoreManagementCoordinator,
@@ -140,13 +141,28 @@ export class ChapterBatchService {
         callbacks.onClassificationProgress?.(chapterIndex, totalChapters)
         const rawText = this.deps
           .getChapterEntries(chapter)
+          .filter((entry) => !isSentinelAction(entry))
           .map((e) => `[${e.type}]: ${e.content}`)
           .join('\n\n')
         const content = `Chapter summary: ${chapter.summary}\n\nFull chapter content:\n${rawText}`
         const currentTime = chapter.endTime ?? this.deps.getTimeTracker()
         const result = await this.deps.classifyChapter(content, currentTime)
-        result.scene.timeProgression = 'none'
-        await this.deps.applyClassificationResult(result)
+        const batchResult = {
+          ...result,
+          entryUpdates: {
+            ...result.entryUpdates,
+            characterUpdates: result.entryUpdates.characterUpdates.map((update) => {
+              const { innerState: _innerState, ...changes } = update.changes
+              return { ...update, changes }
+            }),
+            newCharacters: result.entryUpdates.newCharacters.map((character) => {
+              const { innerState: _innerState, ...characterWithoutInnerState } = character
+              return characterWithoutInnerState
+            }),
+          },
+          scene: { ...result.scene, timeProgression: 'none' as const },
+        }
+        await this.deps.applyClassificationResult(batchResult)
         callbacks.onClassificationProgress?.(chapterIndex + 1, totalChapters)
       }
     }

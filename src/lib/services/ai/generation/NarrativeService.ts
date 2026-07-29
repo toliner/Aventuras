@@ -18,7 +18,6 @@ import { templateEngine } from '$lib/services/templates/engine'
 import { createLogger } from '$lib/log'
 import { stripPicTags } from '$lib/utils/inlineImageParser'
 import { sentinelKind } from '$lib/utils/sentinelActions'
-import { countTokens } from '$lib/services/tokenizer'
 import type { StreamChunk } from '../core/types'
 import type {
   Story,
@@ -230,157 +229,6 @@ export function buildChapterSummariesBlock(
   return block
 }
 
-const NPC_STATE_HEADER =
-  '\n\n[NPC CURRENT STATE]\nDramatize these ongoing states through action, dialogue, and (freely) NPC interiority. Execute DUE plans this beat; reschedule if the player deviated — never force.\n'
-const MAX_NPC_STATE_COUNT = 8
-const MAX_NPC_LINE_TOKENS = 60
-const MAX_NPC_BLOCK_TOKENS = 400
-
-type StoryTimeTuple = readonly [number, number, number, number]
-
-function timeTuple(time: Partial<TimeTracker>): StoryTimeTuple {
-  const unit = (value: number | undefined): number =>
-    typeof value === 'number' && Number.isFinite(value) ? value : 0
-  return [unit(time.years), unit(time.days), unit(time.hours), unit(time.minutes)]
-}
-
-function compareStoryTimes(left: StoryTimeTuple, right: StoryTimeTuple): number {
-  for (let index = 0; index < left.length; index += 1) {
-    const difference = left[index] - right[index]
-    if (difference !== 0) return difference
-  }
-  return 0
-}
-
-function truncateToTokenBudget(value: unknown, budget: number): string {
-  const normalized = typeof value === 'string' && value.trim() ? value.trim() : 'unspecified'
-  if (countTokens(normalized) <= budget) return normalized
-
-  const ellipsis = '…'
-  let low = 0
-  let high = normalized.length
-  while (low < high) {
-    const middle = Math.ceil((low + high) / 2)
-    const candidate = `${normalized.slice(0, middle).trimEnd()}${ellipsis}`
-    if (countTokens(candidate) <= budget) low = middle
-    else high = middle - 1
-  }
-
-  return `${normalized.slice(0, low).trimEnd()}${ellipsis}`
-}
-
-function describeNpcTrigger(
-  npcState: Character['npcState'],
-  storyTime: TimeTracker | null,
-  imminentOnPassiveBeat: boolean | undefined,
-): string {
-  const trigger = npcState?.planTrigger
-  if (!trigger) return 'none'
-
-  if (trigger.kind === 'condition') {
-    // Conditions are intentionally judged by the narrative pass, accepting a one-beat lag.
-    return `condition — ${truncateToTokenBudget(trigger.condition, 9)}`
-  }
-
-  const triggerTime = timeTuple(trigger.at ?? {})
-  if (!storyTime) return 'time — pending'
-
-  const currentTime = timeTuple(storyTime)
-  if (compareStoryTimes(triggerTime, currentTime) <= 0) {
-    return 'TRIGGER DUE — act on it now'
-  }
-
-  const oneDayAhead: StoryTimeTuple = [
-    currentTime[0],
-    currentTime[1] + 1,
-    currentTime[2],
-    currentTime[3],
-  ]
-  if (imminentOnPassiveBeat && compareStoryTimes(triggerTime, oneDayAhead) <= 0) {
-    return 'imminent'
-  }
-
-  return 'time — pending'
-}
-
-function npcStateUpdatedAt(character: Character): number {
-  const updatedAt = character.npcState?.updatedAt
-  return typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : 0
-}
-
-function formatNpcStateLine(
-  character: Character,
-  storyTime: TimeTracker | null,
-  imminentOnPassiveBeat: boolean | undefined,
-): string {
-  const npcState = character.npcState
-  const trigger = describeNpcTrigger(npcState, storyTime, imminentOnPassiveBeat)
-  const line = `• ${truncateToTokenBudget(character.name, 6)}: goal — ${truncateToTokenBudget(npcState?.goal, 8)} | feeling — ${truncateToTokenBudget(npcState?.emotion, 8)} | plan — ${truncateToTokenBudget(npcState?.plan, 8)} (trigger ${truncateToTokenBudget(trigger, 9)})`
-
-  if (countTokens(line) <= MAX_NPC_LINE_TOKENS) return line
-
-  return `• ${truncateToTokenBudget(character.name, 6)}: goal — ${truncateToTokenBudget(npcState?.goal, 4)} | feeling — ${truncateToTokenBudget(npcState?.emotion, 4)} | plan — ${truncateToTokenBudget(npcState?.plan, 4)} (trigger ${truncateToTokenBudget(trigger, 9)})`
-}
-
-export function buildNpcStateBlock(
-  characters: Character[],
-  lastScene: { presentCharacterNames?: string[] } | null,
-  storyTime: TimeTracker | null,
-  opts?: { imminentOnPassiveBeat?: boolean },
-): string {
-  const activeNpcs = characters.filter(
-    (character) => character.relationship !== 'self' && character.status === 'active',
-  )
-  const presentCharacterNames = lastScene?.presentCharacterNames
-  const presentNpcs = presentCharacterNames
-    ? activeNpcs.filter((character) => presentCharacterNames.includes(character.name))
-    : activeNpcs
-  const lines = presentNpcs
-    .sort((left, right) => {
-      const recencyDifference = npcStateUpdatedAt(right) - npcStateUpdatedAt(left)
-      return recencyDifference !== 0 ? recencyDifference : left.name.localeCompare(right.name)
-    })
-    .slice(0, MAX_NPC_STATE_COUNT)
-    .map((character) => formatNpcStateLine(character, storyTime, opts?.imminentOnPassiveBeat))
-
-  while (
-    lines.length > 0 &&
-    countTokens(`${NPC_STATE_HEADER}${lines.join('\n')}`) > MAX_NPC_BLOCK_TOKENS
-  ) {
-    lines.pop()
-  }
-
-  return lines.length > 0 ? `${NPC_STATE_HEADER}${lines.join('\n')}` : ''
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function lastNarrationScene(entries: StoryEntry[]): { presentCharacterNames?: string[] } | null {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index]
-    if (entry.type !== 'narration') continue
-
-    const scene = entry.worldStateDelta?.classificationResult['scene']
-    if (!isRecord(scene)) return null
-    const presentCharacterNames = scene['presentCharacterNames']
-    if (!Array.isArray(presentCharacterNames) || !presentCharacterNames.every((name) => typeof name === 'string')) {
-      return null
-    }
-    return { presentCharacterNames }
-  }
-  return null
-}
-
-function lastActionType(entries: StoryEntry[]): string {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index]
-    if (entry.type === 'user_action') return entry.metadata?.actionType ?? ''
-  }
-  return ''
-}
-
 /**
  * Options for narrative generation.
  */
@@ -442,7 +290,6 @@ export class NarrativeService {
     const { systemPrompt, primingMessage } = await this.buildPrompts(
       story,
       worldState,
-      entries,
       tieredContextBlock,
       styleReview,
       retrievedChapterContext,
@@ -503,7 +350,6 @@ export class NarrativeService {
     const { systemPrompt, primingMessage } = await this.buildPrompts(
       story,
       worldState,
-      entries,
       tieredContextBlock,
       styleReview,
       retrievedChapterContext,
@@ -530,7 +376,6 @@ export class NarrativeService {
   private async buildPrompts(
     story: Story | null | undefined,
     worldState: NarrativeWorldState,
-    entries: StoryEntry[],
     tieredContextBlock?: string,
     styleReview?: StyleReviewResult | null,
     retrievedChapterContext?: string | null,
@@ -565,16 +410,6 @@ export class NarrativeService {
     if (retrievedChapterContext) {
       ctx.add({ retrievedChapterContext })
     }
-
-    const actionType = lastActionType(entries)
-    const npcStateBlock = buildNpcStateBlock(
-      worldState.characters,
-      lastNarrationScene(entries),
-      story?.timeTracker ?? null,
-      { imminentOnPassiveBeat: ['continue', 'wait', 'time'].includes(actionType) },
-    )
-    ctx.add({ npcStateBlock })
-    ctx.add({ actionType })
 
     // Build chapter summaries block
     if (worldState.chapters && worldState.chapters.length > 0) {
