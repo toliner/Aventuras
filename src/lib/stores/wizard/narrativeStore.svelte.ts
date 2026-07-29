@@ -38,6 +38,7 @@ export class NarrativeStore {
   openingGuidance = $state('')
   generatedOpening = $state<GeneratedOpening | null>(null)
   generatedOpeningTranslated = $state<GeneratedOpening | null>(null)
+  private _openingTranslationVersion = 0
   isGeneratingOpening = $state(false)
   isRefiningOpening = $state(false)
   openingError = $state<string | null>(null)
@@ -156,11 +157,15 @@ export class NarrativeStore {
         : undefined
 
     try {
-      this.generatedOpening = await scenarioService.generateOpening(
+      const result = await scenarioService.generateOpening(
         wizardData,
         settings.servicePresetAssignments['wizard:openingGeneration'],
         lorebookContext,
       )
+      if (!result?.scene?.trim()) {
+        throw new Error('The generated opening was empty — please try again')
+      }
+      this.generatedOpening = result
       this.manualOpeningText = ''
 
       await this.translateOpening()
@@ -193,12 +198,16 @@ export class NarrativeStore {
         ? { ...this.generatedOpening, title: this.storyTitle.trim() }
         : this.generatedOpening
 
-      this.generatedOpening = await scenarioService.refineOpening(
+      const result = await scenarioService.refineOpening(
         wizardData,
         currentOpening,
         settings.servicePresetAssignments['wizard:openingRefinement'],
         lorebookContext,
       )
+      if (!result?.scene?.trim()) {
+        throw new Error('The refined opening was empty — please try again')
+      }
+      this.generatedOpening = result
       this.clearOpeningEditState()
       await this.translateOpening()
     } catch (error) {
@@ -210,6 +219,8 @@ export class NarrativeStore {
   }
 
   async translateOpening() {
+    // Version guard: results from superseded translations must not publish.
+    const version = ++this._openingTranslationVersion
     const translationSettings = settings.translationSettings
     if (this.generatedOpening && TranslationService.shouldTranslate(translationSettings)) {
       try {
@@ -229,6 +240,8 @@ export class NarrativeStore {
           translationSettings.targetLanguage,
         )
 
+        if (version !== this._openingTranslationVersion) return
+
         this.generatedOpeningTranslated = {
           ...this.generatedOpening,
           scene: translated.scene || this.generatedOpening.scene,
@@ -243,7 +256,7 @@ export class NarrativeStore {
         }
       } catch (translationError) {
         console.error('Opening translation failed (non-fatal):', translationError)
-        this.generatedOpeningTranslated = null
+        if (version === this._openingTranslationVersion) this.generatedOpeningTranslated = null
       }
     } else {
       this.generatedOpeningTranslated = null
@@ -258,6 +271,7 @@ export class NarrativeStore {
   clearGeneratedOpening() {
     this.generatedOpening = null
     this.generatedOpeningTranslated = null
+    this._openingTranslationVersion++
     this.openingError = null
   }
 
@@ -279,6 +293,7 @@ export class NarrativeStore {
       title: this.storyTitle.trim() || this.generatedOpening.title,
       scene: this.openingDraft,
     }
+    this.generatedOpeningTranslated = null
     this.clearOpeningEditState()
     await this.translateOpening()
   }
@@ -303,6 +318,7 @@ export class NarrativeStore {
       },
     }
     this.generatedOpeningTranslated = null
+    this._openingTranslationVersion++
     this.openingError = null
     this.clearOpeningEditState()
   }

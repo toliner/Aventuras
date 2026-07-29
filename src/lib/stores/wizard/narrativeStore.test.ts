@@ -115,6 +115,56 @@ describe('NarrativeStore', () => {
       n.startOpeningEdit()
       expect(n.openingDraft).toBe('SHOWN')
     })
+
+    it('S3.4 in-flight translation cannot overwrite a newer card selection', async () => {
+      const n = new NarrativeStore()
+      let resolveTranslation!: (v: Record<string, string>) => void
+      vi.mocked(TranslationService.shouldTranslate).mockReturnValue(true)
+      vi.mocked(aiService.translateWizardBatch).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveTranslation = resolve
+          }),
+      )
+      vi.mocked(scenarioService.generateOpening).mockResolvedValue(OPENING)
+
+      const pending = n.generateOpeningScene(wizardDataFixture)
+      await vi.waitFor(() => expect(aiService.translateWizardBatch).toHaveBeenCalled())
+
+      n.useCardOpening('CARD SCENE', [], 0)
+      expect(n.generatedOpeningDisplay?.scene).toBe('CARD SCENE')
+
+      resolveTranslation({ scene: 'LATE-AI', title: 'LATE', locName: 'x', locDesc: 'y' })
+      await pending
+
+      expect(n.generatedOpeningDisplay?.scene).toBe('CARD SCENE')
+      expect(n.generatedOpening?.scene).toBe('CARD SCENE')
+    })
+
+    it('S3.5 saveOpeningEdit clears the stale translation synchronously', async () => {
+      const n = new NarrativeStore()
+      n.generatedOpening = { scene: 'ORIG', title: 'T', initialLocation: L }
+      n.generatedOpeningTranslated = { scene: 'STALE', title: 'T', initialLocation: L }
+      let resolveTranslation!: (v: Record<string, string>) => void
+      vi.mocked(TranslationService.shouldTranslate).mockReturnValue(true)
+      vi.mocked(aiService.translateWizardBatch).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveTranslation = resolve
+          }),
+      )
+
+      n.startOpeningEdit()
+      n.openingDraft = 'EDITED'
+      const pending = n.saveOpeningEdit()
+
+      expect(n.generatedOpeningTranslated).toBeNull()
+      expect(n.generatedOpeningDisplay?.scene).toBe('EDITED')
+
+      resolveTranslation({ scene: 'EDITED-ES', title: 'T-ES' })
+      await pending
+      expect(n.generatedOpeningDisplay?.scene).toBe('EDITED-ES')
+    })
   })
 
   describe('generateOpeningScene', () => {
@@ -133,6 +183,20 @@ describe('NarrativeStore', () => {
       vi.mocked(scenarioService.generateOpening).mockResolvedValue(OPENING)
       await n.generateOpeningScene(wizardDataFixture)
       expect(n.manualOpeningText).toBe('')
+    })
+
+    it('S4.1c whitespace-only generated scene is rejected and manual text preserved', async () => {
+      const n = new NarrativeStore()
+      n.manualOpeningText = 'KEEP'
+      vi.mocked(scenarioService.generateOpening).mockResolvedValue({
+        scene: '   ',
+        title: 'T',
+        initialLocation: L,
+      })
+      await n.generateOpeningScene(wizardDataFixture)
+      expect(n.openingError).toBeTruthy()
+      expect(n.generatedOpening).toBeNull()
+      expect(n.manualOpeningText).toBe('KEEP')
     })
   })
 })
