@@ -1,0 +1,21 @@
+Task 5 — npcState world-state rollback coverage
+
+Undo writer confirmed: RollbackService.restoreUpdatedEntities at
+src/lib/services/rollbackService.ts:196. Its character undo invokes
+database.updateCharacter at lines 204-211; line 210 conditionally carries
+npcState only when the before-state owns that key.
+
+Snapshot capture: story.svelte.ts:1997-2006 records npcState at line 2005.
+CharacterBeforeState declares npcState?: NpcInnerState | null at
+types/index.ts:935-946.
+
+Focused QA:
+- npx vitest run src/lib/stores/story.rollback-npcstate.test.ts
+  PASS — 4 tests. Captures object and null snapshots; restores an object;
+  restores null; a pre-migration before-state without npcState leaves the
+  current npcState untouched.
+- npm run check
+  BLOCKED by pre-existing/unrelated src/lib/services/npcState-block.test.ts:
+  missing NarrativeService buildNpcStateBlock export and implicit-any
+  callback. No task-5 files were reported.
+- TypeScript LSP unavailable; installation was previously declined.

@@ -2002,6 +2002,7 @@ class StoryStore {
             traits: [...existing.traits],
             visualDescriptors: { ...existing.visualDescriptors },
             metadata: existing.metadata ? { ...existing.metadata } : null,
+            npcState: existing.npcState ? { ...existing.npcState } : null,
           })
         }
       }

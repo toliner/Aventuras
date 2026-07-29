@@ -941,6 +941,8 @@ export interface CharacterBeforeState {
   visualDescriptors: VisualDescriptors
   /** Metadata snapshot for rollback (includes runtimeVars from pack runtime variables) */
   metadata?: Record<string, unknown> | null
+  /** NPC inner-state snapshot for rollback; absent on deltas created before npc_state support */
+  npcState?: NpcInnerState | null
 }
 
 /** Snapshot of a location's mutable fields before a classification update */

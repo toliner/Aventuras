@@ -207,6 +207,7 @@ class RollbackService {
           traits: charBefore.traits,
           visualDescriptors: charBefore.visualDescriptors,
           ...(charBefore.metadata !== undefined ? { metadata: charBefore.metadata } : {}),
+          ...('npcState' in charBefore ? { npcState: charBefore.npcState } : {}),
         })
         summary.restoredCharacters++
       } catch (error) {
