@@ -1,11 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type {
-  Character,
-  Chapter,
-  Story,
-  StoryEntry,
-  TimeTracker,
-} from '$lib/types'
+import type { Character, Chapter, Story, StoryEntry, TimeTracker } from '$lib/types'
 import type { ClassificationResult } from '$lib/services/ai/sdk/schemas/classifier'
 import { classificationResultSchema } from '$lib/services/ai/sdk/schemas/classifier'
 import {

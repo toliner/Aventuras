@@ -91,7 +91,9 @@ export class TimelineFillService extends BaseAIService {
     const chapterHistory = visibleEntries
       .slice(-10)
       .filter((entry) => !isSentinelAction(entry))
-      .map((entry) => `[${entry.type === 'user_action' ? 'ACTION' : 'NARRATIVE'}]: ${entry.content}`)
+      .map(
+        (entry) => `[${entry.type === 'user_action' ? 'ACTION' : 'NARRATIVE'}]: ${entry.content}`,
+      )
       .join('\n\n')
 
     // Build timeline from chapters

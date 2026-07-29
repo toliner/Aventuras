@@ -62,9 +62,11 @@ function renderedTemplate(templateId: string): string {
   const template = storyTemplates.find((candidate) => candidate.id === templateId)
   if (!template) throw new Error(`Missing narrative template: ${templateId}`)
 
-  const block = buildNpcStateBlock([
-    makeCharacter('Mara', state(3, { planTrigger: { kind: 'time', at: NOW } })),
-  ], null, NOW)
+  const block = buildNpcStateBlock(
+    [makeCharacter('Mara', state(3, { planTrigger: { kind: 'time', at: NOW } }))],
+    null,
+    NOW,
+  )
   const context = new ContextBuilder().add({
     npcStateBlock: block,
     actionType: '',
@@ -78,10 +80,12 @@ function renderedTemplate(templateId: string): string {
 }
 
 function configureNarrativeTemplates(): void {
-  databaseBoundary.getPackTemplate.mockImplementation(async (_packId: string, templateId: string) => {
-    const template = storyTemplates.find((candidate) => candidate.id === templateId)
-    return template ? { content: template.content } : null
-  })
+  databaseBoundary.getPackTemplate.mockImplementation(
+    async (_packId: string, templateId: string) => {
+      const template = storyTemplates.find((candidate) => candidate.id === templateId)
+      return template ? { content: template.content } : null
+    },
+  )
 }
 
 describe('buildNpcStateBlock', () => {
@@ -126,7 +130,9 @@ describe('buildNpcStateBlock', () => {
       [
         makeCharacter(
           'Mara',
-          state(1, { planTrigger: { kind: 'condition', condition: 'when the bell tolls at dusk' } }),
+          state(1, {
+            planTrigger: { kind: 'condition', condition: 'when the bell tolls at dusk' },
+          }),
         ),
       ],
       null,
@@ -180,10 +186,7 @@ describe('buildNpcStateBlock', () => {
 
   it('excludes the protagonist even when they have NPC state', () => {
     const block = buildNpcStateBlock(
-      [
-        makeCharacter('Rowan', state(2), { relationship: 'self' }),
-        makeCharacter('Mara', state(1)),
-      ],
+      [makeCharacter('Rowan', state(2), { relationship: 'self' }), makeCharacter('Mara', state(1))],
       null,
       NOW,
     )

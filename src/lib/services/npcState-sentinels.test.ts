@@ -102,10 +102,7 @@ function expectNoSentinelContent(output: string): void {
   expect(output).toContain(NARRATIVE_RESULT)
 }
 
-function promptFromGeneratedService(
-  service: GeneratedService,
-  result: unknown,
-): () => string {
+function promptFromGeneratedService(service: GeneratedService, result: unknown): () => string {
   let prompt = ''
   service.generate = async (_schema, _system, generatedPrompt, _templateId) => {
     prompt = generatedPrompt

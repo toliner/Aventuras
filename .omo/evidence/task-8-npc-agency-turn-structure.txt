@@ -46,3 +46,5 @@ F3 manual checklist
 3. After either Continue completes or fails, use Retry Last Message. Confirm the sentinel is re-added directly and a response regenerates without the sentinel appearing in the text box.
 4. In Adventure with action prefixes enabled, confirm Wait, Observe, and Pass Time appear in the selector. Click each and confirm it submits immediately without wrapping or translating the sentinel text.
 5. While generation is active or configuration is blocked, confirm both Continue buttons are disabled.
+
+Lint closeout: 24 errors before Prettier; 0 errors after.

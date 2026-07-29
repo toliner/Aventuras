@@ -194,12 +194,9 @@ describe('world-state rollback npcState coverage', () => {
     const priorState = makeNpcState()
     fakeDatabase.npcStates.set('npc-object', makeNpcState({ emotion: 'determined' }))
 
-    await rollbackService.rollbackFromPosition(
-      'story-1',
-      null,
-      0,
-      [makeEntry(makeDelta(makeCharacterBeforeState('npc-object', priorState)))],
-    )
+    await rollbackService.rollbackFromPosition('story-1', null, 0, [
+      makeEntry(makeDelta(makeCharacterBeforeState('npc-object', priorState))),
+    ])
 
     expect(fakeDatabase.npcStates.get('npc-object')).toEqual(priorState)
   })
@@ -207,12 +204,9 @@ describe('world-state rollback npcState coverage', () => {
   it('restores null npcState after a classified update', async () => {
     fakeDatabase.npcStates.set('npc-null', makeNpcState({ emotion: 'determined' }))
 
-    await rollbackService.rollbackFromPosition(
-      'story-1',
-      null,
-      0,
-      [makeEntry(makeDelta(makeCharacterBeforeState('npc-null', null)))],
-    )
+    await rollbackService.rollbackFromPosition('story-1', null, 0, [
+      makeEntry(makeDelta(makeCharacterBeforeState('npc-null', null))),
+    ])
 
     expect(fakeDatabase.npcStates.get('npc-null')).toBeNull()
   })
@@ -230,12 +224,9 @@ describe('world-state rollback npcState coverage', () => {
       metadata: null,
     }
 
-    await rollbackService.rollbackFromPosition(
-      'story-1',
-      null,
-      0,
-      [makeEntry(makeDelta(legacyBeforeState))],
-    )
+    await rollbackService.rollbackFromPosition('story-1', null, 0, [
+      makeEntry(makeDelta(legacyBeforeState)),
+    ])
 
     expect(fakeDatabase.npcStates.get('npc-legacy')).toEqual(currentState)
     expect(fakeDatabase.updateCharacter).toHaveBeenCalledWith(

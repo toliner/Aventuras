@@ -73,7 +73,9 @@ const innerStateSchema = z.object({
       }),
     ])
     .optional()
-    .describe('structured trigger; time triggers resolve deterministically, condition triggers are judged narratively'),
+    .describe(
+      'structured trigger; time triggers resolve deterministically, condition triggers are judged narratively',
+    ),
 })
 
 export const characterUpdateSchema = z.object({

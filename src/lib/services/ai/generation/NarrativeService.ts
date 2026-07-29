@@ -365,7 +365,10 @@ function lastNarrationScene(entries: StoryEntry[]): { presentCharacterNames?: st
     const scene = entry.worldStateDelta?.classificationResult['scene']
     if (!isRecord(scene)) return null
     const presentCharacterNames = scene['presentCharacterNames']
-    if (!Array.isArray(presentCharacterNames) || !presentCharacterNames.every((name) => typeof name === 'string')) {
+    if (
+      !Array.isArray(presentCharacterNames) ||
+      !presentCharacterNames.every((name) => typeof name === 'string')
+    ) {
       return null
     }
     return { presentCharacterNames }
