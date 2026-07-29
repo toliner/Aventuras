@@ -1,0 +1,20 @@
+T10 — NPC state block evidence
+
+Happy path: three active non-self NPCs, ranked by npcState.updatedAt, with Mara's
+time trigger exactly equal to the current story time. The rendered block is under the
+400-token total cap and preserves the DUE marker:
+
+[NPC CURRENT STATE]
+Dramatize these ongoing states through action, dialogue, and (freely) NPC interiority. Execute DUE plans this beat; reschedule if the player deviated — never force.
+• Mara: goal — Secure the harbor | feeling — determined | plan — Confront the smuggler (trigger TRIGGER DUE — act on it now)
+• Rook: goal — Keep watch | feeling — anxious | plan — Guard the eastern gate (trigger none)
+• Iris: goal — Protect the archive | feeling — wary | plan — Hide the ledger (trigger condition — when the bell tolls)
+
+Failure boundaries exercised by src/lib/services/npcState-block.test.ts:
+- 12 NPCs with deliberately oversized goal, emotion, plan, and condition text stay at
+  eight selected lines, show ellipses, and remain at or below 400 gpt-tokenizer tokens.
+- A persisted malformed time trigger with `at: null` does not throw; a null story time
+  still renders the NPC state line without DUE or imminent status.
+- The real Liquid engine renders the block through both shipped narrative template IDs;
+  the narrative service path derives `actionType` solely from the latest user action's
+  metadata and selects the continue world-resolution branch.
