@@ -30,8 +30,15 @@
   import TagFilter from './TagFilter.svelte'
   import TagManager from '$lib/components/tags/TagManager.svelte'
   import { tagStore } from '$lib/stores/tags.svelte'
+  import { database } from '$lib/services/database'
+  import {
+    anyVaultModalOpen,
+    fingerprintChanged,
+    VAULT_FINGERPRINT_SQL,
+    type VaultFingerprint,
+  } from '$lib/utils/vaultSyncPoller'
   import { fade } from 'svelte/transition'
-  import { tick } from 'svelte'
+  import { onDestroy, onMount, tick } from 'svelte'
   import PromptPackList from './prompts/PromptPackList.svelte'
   import PromptPackEditor from './prompts/PromptPackEditor.svelte'
   import ImportPreviewDialog from './prompts/ImportPreviewDialog.svelte'
@@ -60,6 +67,7 @@
   type VaultType = 'character' | 'lorebook' | 'scenario'
 
   type AnyVaultItem = VaultCharacter | VaultLorebook | VaultScenario
+  const VAULT_POLL_MS = 3000
 
   // State
   let activeTab = $state<VaultTab>(ui.vaultTab)
@@ -105,6 +113,55 @@
   // Export modal state
   let exportEntity = $state<VaultLorebook | VaultCharacter | VaultScenario | null>(null)
   let exportEntityType = $state<'lorebook' | 'character' | 'scenario' | null>(null)
+  let vaultPollTimer: NodeJS.Timeout | undefined
+
+  onMount(() => {
+    void (async () => {
+      const { rows } = await database.rawQuery(VAULT_FINGERPRINT_SQL)
+      let lastFingerprint = rows[0] as VaultFingerprint
+      let polling = false
+
+      vaultPollTimer = setInterval(async () => {
+        if (document.hidden) return
+        if (
+          anyVaultModalOpen({
+            showCharForm,
+            editingCharacter: editingCharacter !== null,
+            editingLorebook: editingLorebook !== null,
+            editingScenarioId: editingScenarioId !== null,
+            showVaultAssistant,
+            showDiscoveryModal,
+            showTagManager,
+            exportEntity: exportEntity !== null,
+            importDialogOpen,
+            showCreatePackDialog,
+          })
+        ) {
+          return
+        }
+        if (polling) return
+
+        polling = true
+        try {
+          const { rows } = await database.rawQuery(VAULT_FINGERPRINT_SQL)
+          const nextFingerprint = rows[0] as VaultFingerprint
+          if (fingerprintChanged(lastFingerprint, nextFingerprint)) {
+            await Promise.all([
+              characterVault.load(),
+              lorebookVault.load(),
+              scenarioVault.load(),
+              tagStore.reload(),
+            ])
+            lastFingerprint = nextFingerprint
+          }
+        } finally {
+          polling = false
+        }
+      }, VAULT_POLL_MS)
+    })()
+  })
+
+  onDestroy(() => clearInterval(vaultPollTimer))
 
   async function openAssistantWithEntity(entity: FocusedEntity) {
     showCharForm = false

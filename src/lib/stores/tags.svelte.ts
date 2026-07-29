@@ -27,6 +27,12 @@ class TagStore {
     this.isLoaded = true
   }
 
+  async reload(): Promise<void> {
+    await database.ensureTagsMigrated()
+    this.tags = await database.getVaultTags()
+    this.isLoaded = true
+  }
+
   getTagsForType(type: VaultType) {
     return this.tags.filter((t) => t.type === type)
   }
