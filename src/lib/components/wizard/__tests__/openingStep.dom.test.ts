@@ -97,15 +97,21 @@ describe('OpeningStep DOM (S6)', () => {
     wizard.character.cardImportedFirstMessage = 'IMPORTED GREETING ALPHA'
     flushSync()
 
+    const greetingCount = () =>
+      (document.body.textContent?.match(/IMPORTED GREETING ALPHA/g) ?? []).length
+
+    // Pre-click: preview only, no generated-opening card yet
     expect(document.querySelectorAll('button[title="Edit the opening text"]').length).toBe(0)
-    expect(document.body.textContent).toContain('IMPORTED GREETING ALPHA')
+    expect(greetingCount()).toBe(1)
 
     const button = findUseThisOpening()
     expect(button).toBeDefined()
     button!.click()
     flushSync()
 
-    expect(document.body.textContent).toContain('IMPORTED GREETING ALPHA')
+    // Post-click: greeting selected as scene AND rendered in the generated card (preview + card = 2)
+    expect(wizard.narrative.generatedOpening?.scene).toBe('IMPORTED GREETING ALPHA')
+    expect(greetingCount()).toBe(2)
     expect(document.querySelectorAll('button[title="Edit the opening text"]').length).toBe(1)
   })
 
