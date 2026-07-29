@@ -110,6 +110,24 @@ export function replaceUserPlaceholders(text: string, name: string): string {
 }
 
 /**
+ * Resolve the opening scene text for a selected greeting index.
+ * Index 0 = the card's first message; index N = alternate greeting N-1,
+ * falling back to the first message when that slot is absent or empty.
+ * Returns null only when no usable text exists at all.
+ */
+export function selectGreetingScene(
+  firstMessage: string | null,
+  alternateGreetings: string[],
+  greetingIndex: number,
+): string | null {
+  const selected =
+    greetingIndex === 0 ? firstMessage : (alternateGreetings[greetingIndex - 1] ?? null)
+  if (selected && selected.trim()) return selected
+  if (firstMessage && firstMessage.trim()) return firstMessage
+  return null
+}
+
+/**
  * Tone presets for writing style
  */
 export const tonePresets = [
