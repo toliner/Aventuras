@@ -9,6 +9,7 @@ import { TranslationService } from '$lib/services/ai/utils/TranslationService'
 import { settings } from '$lib/stores/settings.svelte'
 import type { StoryMode, POV, VaultLorebook } from '$lib/types'
 import type { ImportedLorebookItem } from '$lib/components/wizard/wizardTypes'
+import { selectGreetingScene } from '$lib/components/wizard/wizardTypes'
 import type { GeneratedOpening } from '$lib/services/ai/sdk'
 
 export class NarrativeStore {
@@ -43,11 +44,6 @@ export class NarrativeStore {
   isEditingOpening = $state(false)
   openingDraft = $state('')
   manualOpeningText = $state('')
-
-  // Card Import Integration (for Opening)
-  cardImportedFirstMessage = $state<string | null>(null)
-  cardImportedAlternateGreetings = $state<string[]>([])
-  selectedGreetingIndex = $state<number>(0)
 
   // Derived
   importedEntries = $derived(this.importedLorebooks.flatMap((lb) => lb.entries))
@@ -148,7 +144,6 @@ export class NarrativeStore {
     this.isGeneratingOpening = true
     this.openingError = null
     this.clearOpeningEditState()
-    this.manualOpeningText = ''
 
     const lorebookContext =
       this.importedEntries.length > 0
@@ -166,6 +161,7 @@ export class NarrativeStore {
         settings.servicePresetAssignments['wizard:openingGeneration'],
         lorebookContext,
       )
+      this.manualOpeningText = ''
 
       await this.translateOpening()
     } catch (error) {
@@ -268,11 +264,11 @@ export class NarrativeStore {
   startOpeningEdit() {
     if (!this.generatedOpening || this.isEditingOpening) return
     this.openingError = null
-    this.openingDraft = this.generatedOpening.scene
+    this.openingDraft = (this.generatedOpeningTranslated ?? this.generatedOpening).scene
     this.isEditingOpening = true
   }
 
-  saveOpeningEdit() {
+  async saveOpeningEdit() {
     if (!this.generatedOpening) return
     if (!this.openingDraft?.trim()) {
       this.openingError = 'Opening text cannot be empty'
@@ -284,6 +280,7 @@ export class NarrativeStore {
       scene: this.openingDraft,
     }
     this.clearOpeningEditState()
+    await this.translateOpening()
   }
 
   cancelOpeningEdit() {
@@ -291,21 +288,21 @@ export class NarrativeStore {
     this.clearOpeningEditState()
   }
 
-  useCardOpening() {
-    const selectedScene =
-      this.selectedGreetingIndex === 0
-        ? this.cardImportedFirstMessage
-        : this.cardImportedAlternateGreetings[this.selectedGreetingIndex - 1]
-
-    // Default location if none exists (will be populated from setting if available in orchestrator)
+  useCardOpening(firstMessage: string | null, alternateGreetings: string[], greetingIndex: number) {
+    const scene = selectGreetingScene(firstMessage, alternateGreetings, greetingIndex)
+    if (!scene) {
+      this.openingError = 'No opening greeting available from the imported card'
+      return
+    }
     this.generatedOpening = {
-      title: this.storyTitle,
-      scene: selectedScene || '',
+      title: this.storyTitle.trim() || 'Untitled Story',
+      scene,
       initialLocation: {
         name: 'Starting Location',
         description: 'The scene begins here.',
       },
     }
+    this.generatedOpeningTranslated = null
     this.openingError = null
     this.clearOpeningEditState()
   }

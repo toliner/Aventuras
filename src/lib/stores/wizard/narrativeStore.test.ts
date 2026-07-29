@@ -1,0 +1,138 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { WizardData } from '$lib/services/ai/wizard/ScenarioService'
+import type { GeneratedOpening } from '$lib/services/ai/sdk'
+
+vi.mock('$lib/services/ai/wizard/ScenarioService', () => ({
+  scenarioService: {
+    generateOpening: vi.fn(),
+    refineOpening: vi.fn(),
+  },
+}))
+vi.mock('$lib/services/ai', () => ({
+  aiService: { translateWizardBatch: vi.fn(async () => ({})) },
+}))
+vi.mock('$lib/services/ai/utils/TranslationService', () => ({
+  TranslationService: { shouldTranslate: vi.fn(() => false) },
+}))
+vi.mock('$lib/stores/settings.svelte', () => ({
+  settings: {
+    servicePresetAssignments: {},
+    translationSettings: { enabled: false, targetLanguage: 'es' },
+  },
+}))
+
+const { NarrativeStore } = await import('./narrativeStore.svelte')
+const { scenarioService } = await import('$lib/services/ai/wizard/ScenarioService')
+const { aiService } = await import('$lib/services/ai')
+const { TranslationService } = await import('$lib/services/ai/utils/TranslationService')
+
+const wizardDataFixture = {
+  mode: 'adventure',
+  genre: 'fantasy',
+  settingSeed: 's',
+  writingStyle: { pov: 'first', tense: 'present', tone: 't' },
+  title: 'T',
+} as WizardData
+
+const OPENING: GeneratedOpening = {
+  scene: 'S',
+  title: 'T',
+  initialLocation: { name: 'n', description: 'd' },
+}
+
+const L = { name: 'n', description: 'd' }
+
+describe('NarrativeStore', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(TranslationService.shouldTranslate).mockReturnValue(false)
+  })
+
+  describe('useCardOpening', () => {
+    it('S1.1 useCardOpening selects first message at index 0', () => {
+      const n = new NarrativeStore()
+      n.generatedOpeningTranslated = {
+        scene: 'STALE',
+        title: 't',
+        initialLocation: { name: 'n', description: 'd' },
+      }
+      n.useCardOpening('HELLO', [], 0)
+      expect(n.generatedOpening?.scene).toBe('HELLO')
+      expect(n.generatedOpeningTranslated).toBeNull()
+      expect(n.openingError).toBeNull()
+      expect(n.generatedOpeningDisplay?.scene).toBe('HELLO')
+    })
+
+    it('S1.2 useCardOpening selects alternate at index 2', () => {
+      const n = new NarrativeStore()
+      n.useCardOpening('F', ['A1', 'A2'], 2)
+      expect(n.generatedOpening?.scene).toBe('A2')
+    })
+
+    it('S1.5 useCardOpening falls back to Untitled Story when no title', () => {
+      const n = new NarrativeStore()
+      n.useCardOpening('HELLO', [], 0)
+      expect(n.generatedOpening?.title).toBe('Untitled Story')
+    })
+  })
+
+  describe('opening edit', () => {
+    it('S3.1 saveOpeningEdit clears stale translation when translation disabled', async () => {
+      const n = new NarrativeStore()
+      n.generatedOpening = { scene: 'ORIG', title: 'T', initialLocation: L }
+      n.generatedOpeningTranslated = { scene: 'STALE', title: 'T', initialLocation: L }
+      vi.mocked(TranslationService.shouldTranslate).mockReturnValue(false)
+      n.startOpeningEdit()
+      n.openingDraft = 'EDITED'
+      await n.saveOpeningEdit()
+      expect(n.generatedOpeningTranslated).toBeNull()
+      expect(n.generatedOpeningDisplay?.scene).toBe('EDITED')
+    })
+
+    it('S3.2 saveOpeningEdit re-translates the edited scene', async () => {
+      const n = new NarrativeStore()
+      n.generatedOpening = { scene: 'ORIG', title: 'T', initialLocation: L }
+      n.generatedOpeningTranslated = { scene: 'STALE', title: 'T', initialLocation: L }
+      vi.mocked(TranslationService.shouldTranslate).mockReturnValue(true)
+      vi.mocked(aiService.translateWizardBatch).mockResolvedValue({
+        scene: 'EDITED-ES',
+        title: 'T-ES',
+      })
+      n.startOpeningEdit()
+      n.openingDraft = 'EDITED'
+      await n.saveOpeningEdit()
+      expect(n.generatedOpeningDisplay?.scene).toBe('EDITED-ES')
+      expect(aiService.translateWizardBatch).toHaveBeenCalledWith(
+        expect.objectContaining({ scene: 'EDITED' }),
+        expect.anything(),
+      )
+    })
+
+    it('S3.3 startOpeningEdit seeds draft from displayed scene', () => {
+      const n = new NarrativeStore()
+      n.generatedOpening = { scene: 'ORIG', title: 'T', initialLocation: L }
+      n.generatedOpeningTranslated = { scene: 'SHOWN', title: 'T', initialLocation: L }
+      n.startOpeningEdit()
+      expect(n.openingDraft).toBe('SHOWN')
+    })
+  })
+
+  describe('generateOpeningScene', () => {
+    it('S4.1 failed generation preserves manualOpeningText', async () => {
+      const n = new NarrativeStore()
+      n.manualOpeningText = 'KEEP'
+      vi.mocked(scenarioService.generateOpening).mockRejectedValue(new Error('boom'))
+      await n.generateOpeningScene(wizardDataFixture)
+      expect(n.openingError).toBe('boom')
+      expect(n.manualOpeningText).toBe('KEEP')
+    })
+
+    it('S4.1b successful generation clears manualOpeningText', async () => {
+      const n = new NarrativeStore()
+      n.manualOpeningText = 'KEEP'
+      vi.mocked(scenarioService.generateOpening).mockResolvedValue(OPENING)
+      await n.generateOpeningScene(wizardDataFixture)
+      expect(n.manualOpeningText).toBe('')
+    })
+  })
+})
