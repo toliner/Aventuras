@@ -230,6 +230,12 @@ pub fn run() {
             sql: include_str!("../migrations/035_entry_versions.sql"),
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 36,
+            description: "npc_state",
+            sql: include_str!("../migrations/036_npc_state.sql"),
+            kind: MigrationKind::Up,
+        },
     ];
 
     #[cfg_attr(not(all(debug_assertions, feature = "devtools")), allow(unused_mut))]

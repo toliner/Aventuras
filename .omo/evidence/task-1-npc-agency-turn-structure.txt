@@ -1,0 +1,55 @@
+Task T1 — npc_state persistence layer
+Date: 2026-07-30
+
+Red-first evidence
+------------------
+Command: npx vitest run src/lib/services/npcState.test.ts
+Before persistence wiring: 1 test file failed, 4 tests failed.
+Each failure received `undefined` for npcState, proving the missing insert/update/map wiring rather than a test harness error.
+
+Focused verification
+--------------------
+Command: npx vitest run src/lib/services/npcState.test.ts
+Result: PASS — 1 test file, 4 tests.
+
+Covered named cases:
+1. round-trips an npcState JSON object through addCharacter and getCharactersForBranch
+2. keeps an empty update silent while an npcState-only update persists
+3. persists npcState transitions from null to an object and back to null
+4. maps malformed npc_state JSON to null without throwing
+
+QA scenarios
+------------
+Happy path: a node-environment fake of @tauri-apps/plugin-sql persisted an addCharacter INSERT with npcState, then getCharactersForBranch mapped the JSON back to a deeply equal object.
+Failure guard: updateCharacter(id, {}) made no SQL call, while updateCharacter(id, { npcState }) alone emitted a non-empty UPDATE characters SET npc_state clause and persisted the object. The same fake verified null -> object -> null and a malformed npc_state column mapping to null without throwing.
+
+Project type check
+------------------
+First command: npm run check
+First result: failed only in concurrently edited, untouched files: src/lib/services/prompts/templates/analysis.ts (unterminated template literal) and src/lib/components/wizard/__tests__/ButtonStub.svelte (button type mismatch).
+After the required 60-second wait, command: npm run check
+Result: PASS — svelte-check found 0 errors and 0 warnings.
+
+Rust check
+----------
+Command: export PATH="$HOME/.local/share/mise/shims:$PATH" && cargo check (workdir src-tauri)
+Result: BLOCKED by host dependency discovery, before compiling this migration registration: glib-sys v0.18.1 could not find system library glib-2.0 via pkg-config; glib-2.0.pc is absent and PKG_CONFIG_PATH is unset. No code error was reported.
+
+Diagnostics
+-----------
+TypeScript LSP is unavailable because its installation was previously declined. Rust LSP is unavailable because rust-analyzer is not installed; installation was not authorized and was declined. Static project checking passed after concurrent edits stabilized.
+
+Scope confirmation
+------------------
+Added only migration 036; no scalar columns, separate table, translated_npc_state, mcp mapper, or sync changes.
+Commit deferred because cargo check cannot pass until the host provides glib-2.0 development metadata.
+
+Rust check rerun after host dependency installation
+-----------------------------------------------
+Readiness command: pkg-config --exists glib-2.0 gtk+-3.0 webkit2gtk-4.1 javascriptcoregtk-4.1 libsoup-3.0 librsvg-2.0 && echo PC_ALL_OK
+Readiness result: PC_ALL_OK
+Command: set -o pipefail && export PATH="$HOME/.local/share/mise/shims:$PATH" && cargo check 2>&1 | tail -30 (workdir src-tauri)
+Exit: 0
+Key output: Compiling aventura v0.7.6 (/home/infra/projects/Aventuras/src-tauri)
+Key output: Finished `dev` profile [unoptimized + debuginfo] target(s) in 36.23s
+The only output after success was Cargo's future-incompatibility warning for dependency proc-macro-error2 v2.0.1.

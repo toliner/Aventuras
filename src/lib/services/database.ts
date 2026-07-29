@@ -26,6 +26,7 @@ import type {
   VaultConversation,
   VisualDescriptors,
   WorldStateSnapshot,
+  NpcInnerState,
 } from '$lib/types'
 import type {
   PresetPack,
@@ -109,6 +110,16 @@ function migrateVisualDescriptors(data: unknown): VisualDescriptors {
 
   // Empty or unknown format
   return {}
+}
+
+function safeParseNpcState(npcState: string | null | undefined): NpcInnerState | null {
+  if (!npcState) return null
+
+  try {
+    return JSON.parse(npcState)
+  } catch {
+    return null
+  }
 }
 
 class DatabaseService {
@@ -853,8 +864,8 @@ class DatabaseService {
   async addCharacter(character: Character): Promise<void> {
     const db = await this.getDb()
     await db.execute(
-      `INSERT INTO characters (id, story_id, name, description, relationship, traits, visual_descriptors, portrait, status, metadata, branch_id, overrides_id, deleted, translated_name, translated_description, translated_relationship, translated_traits, translated_visual_descriptors, translation_language)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO characters (id, story_id, name, description, relationship, traits, visual_descriptors, portrait, status, metadata, branch_id, overrides_id, deleted, translated_name, translated_description, translated_relationship, translated_traits, translated_visual_descriptors, translation_language, npc_state)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         character.id,
         character.storyId,
@@ -877,6 +888,7 @@ class DatabaseService {
           ? JSON.stringify(character.translatedVisualDescriptors)
           : null,
         character.translationLanguage || null,
+        character.npcState ? JSON.stringify(character.npcState) : null,
       ],
     )
   }
@@ -946,6 +958,10 @@ class DatabaseService {
     if (updates.translationLanguage !== undefined) {
       setClauses.push('translation_language = ?')
       values.push(updates.translationLanguage || null)
+    }
+    if (updates.npcState !== undefined) {
+      setClauses.push('npc_state = ?')
+      values.push(updates.npcState ? JSON.stringify(updates.npcState) : null)
     }
 
     if (setClauses.length === 0) return
@@ -2691,6 +2707,7 @@ class DatabaseService {
       portrait: row.portrait || null,
       status: row.status,
       metadata: row.metadata ? JSON.parse(row.metadata) : null,
+      npcState: safeParseNpcState(row.npc_state),
       branchId: row.branch_id || null,
       overridesId: row.overrides_id || null,
       deleted: row.deleted === 1,

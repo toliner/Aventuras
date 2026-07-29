@@ -22,6 +22,21 @@ export interface TimeTracker {
   minutes: number
 }
 
+export type PlanTrigger =
+  | {
+      kind: 'time'
+      at: { years?: number; days?: number; hours?: number; minutes?: number }
+    }
+  | { kind: 'condition'; condition: string }
+
+export interface NpcInnerState {
+  goal?: string
+  emotion?: string
+  plan?: string
+  planTrigger?: PlanTrigger
+  updatedAt?: number
+}
+
 export interface Story {
   id: string
   title: string
@@ -177,6 +192,7 @@ export interface Character {
   branchId: string | null // Branch this character belongs to (null = main/inherited)
   overridesId?: string | null // COW: ID of the parent entity this row overrides (null = original)
   deleted?: boolean // COD: tombstone — entity is deleted on this branch (COW only)
+  npcState?: NpcInnerState | null
   // Translation fields
   translatedName?: string | null
   translatedDescription?: string | null
