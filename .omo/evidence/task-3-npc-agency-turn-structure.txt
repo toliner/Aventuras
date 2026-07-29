@@ -1,0 +1,40 @@
+Task 3 — classifier inner-state schema evidence
+
+Scoped test command:
+  npx vitest run src/lib/services/ai/sdk/schemas/classifier-innerstate.test.ts
+
+Happy-parse typed object:
+{
+  "name": "Elena",
+  "changes": {
+    "innerState": {
+      "goal": "Reach the observatory",
+      "emotion": "determined",
+      "plan": "Leave at sunrise",
+      "planTrigger": {
+        "kind": "time",
+        "at": {
+          "years": 2,
+          "days": 14,
+          "hours": 6,
+          "minutes": 30
+        }
+      }
+    }
+  }
+}
+
+Rejected-kind validation failure:
+{
+  "success": false,
+  "error": {
+    "issues": [
+      {
+        "code": "invalid_union_discriminator",
+        "options": ["time", "condition"],
+        "path": ["changes", "innerState", "planTrigger", "kind"],
+        "message": "Invalid discriminator value. Expected 'time' | 'condition'"
+      }
+    ]
+  }
+}

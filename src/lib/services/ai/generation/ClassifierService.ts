@@ -69,6 +69,7 @@ export class ClassifierService extends BaseAIService {
     context: ClassificationContext,
     visibleEntries?: StoryEntry[],
     currentStoryTime?: TimeTracker | null,
+    signal?: AbortSignal,
   ): Promise<ClassificationResult> {
     log('classify', {
       narrativeLength: context.narrativeResponse.length,
@@ -149,6 +150,7 @@ export class ClassifierService extends BaseAIService {
           schema,
           system,
           prompt,
+          signal,
         },
         'classifier',
       )) as ClassificationResult

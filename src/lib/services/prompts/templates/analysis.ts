@@ -20,6 +20,12 @@ Note: The story may be in Adventure mode (player as protagonist) or Creative Wri
 - Example: "Elena, the blacksmith's daughter who offers a task" = YES
 - Example: "the innkeeper who served a drink" = NO
 
+### Inner State - ONLY extract with scene evidence:
+- Emit \`innerState\` only when the scene provides evidence for a character's current goal, emotion, plan, or trigger; do not infer it from general genre expectations.
+- All \`innerState\` subfields are optional; omit any detail the scene does not support.
+- For \`planTrigger.kind: "time"\`, anchor \`at\` values to the provided current story time (\`{{ currentTimeInfo }}\`).
+- The protagonist (\`self\`) MAY carry engine state, but it must never be narrated as the protagonist's thoughts.
+
 ### Visual Descriptors (CRITICAL for image generation)
 Visual descriptors enable consistent character visualization. The goal is to build a COMPLETE PICTURE of each character - someone reading ONLY the descriptors should be able to clearly visualize and draw that character as if they had never seen them before.
 

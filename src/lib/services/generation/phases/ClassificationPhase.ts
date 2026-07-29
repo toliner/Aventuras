@@ -28,6 +28,7 @@ export interface ClassificationDependencies {
     story: Story | null | undefined,
     chatHistoryEntries: StoryEntry[],
     timeTracker: TimeTracker | null | undefined,
+    abortSignal?: AbortSignal,
   ) => Promise<ClassificationResult>
 }
 
@@ -88,6 +89,7 @@ export class ClassificationPhase {
         story,
         chatHistoryEntries,
         story?.timeTracker,
+        abortSignal,
       )
 
       if (abortSignal?.aborted) {

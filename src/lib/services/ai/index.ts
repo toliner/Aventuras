@@ -245,6 +245,7 @@ class AIService {
     story?: Story | null,
     visibleEntries?: StoryEntry[],
     currentStoryTime?: TimeTracker | null,
+    signal?: AbortSignal,
   ): Promise<ClassificationResult> {
     log('classifyResponse called', {
       narrativeLength: narrativeResponse.length,
@@ -286,7 +287,7 @@ class AIService {
       existingStoryBeats: worldState.storyBeats ?? [],
     }
 
-    return classifierService.classify(context, visibleEntries, currentStoryTime)
+    return classifierService.classify(context, visibleEntries, currentStoryTime, signal)
   }
 
   /**

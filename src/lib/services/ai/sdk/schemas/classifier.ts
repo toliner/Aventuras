@@ -50,6 +50,32 @@ export type VisualDescriptors = z.infer<typeof visualDescriptorsSchema>
 // Character Schemas
 // ============================================================================
 
+const innerStateSchema = z.object({
+  goal: z.string().optional().describe('what this character is currently trying to achieve'),
+  emotion: z.string().optional().describe('current emotional state, concise'),
+  plan: z.string().optional().describe('concrete next intended action'),
+  planTrigger: z
+    .discriminatedUnion('kind', [
+      z.object({
+        kind: z.literal('time'),
+        at: z
+          .object({
+            years: z.number().int().optional(),
+            days: z.number().int().optional(),
+            hours: z.number().int().optional(),
+            minutes: z.number().int().optional(),
+          })
+          .describe('plan becomes due when story time >= these fields (missing fields = 0)'),
+      }),
+      z.object({
+        kind: z.literal('condition'),
+        condition: z.string().describe('natural-language condition for the plan to fire'),
+      }),
+    ])
+    .optional()
+    .describe('structured trigger; time triggers resolve deterministically, condition triggers are judged narratively'),
+})
+
 export const characterUpdateSchema = z.object({
   name: z.string().describe('Exact name of existing character to update'),
   changes: z.object({
@@ -63,6 +89,7 @@ export const characterUpdateSchema = z.object({
     visualDescriptors: visualDescriptorsSchema
       .describe('Complete visual appearance - replaces existing descriptors')
       .optional(),
+    innerState: innerStateSchema.optional(),
   }),
 })
 
@@ -78,6 +105,7 @@ export const newCharacterSchema = z.object({
     .enum(['active', 'inactive', 'deceased'])
     .describe('active if present in scene')
     .optional(),
+  innerState: innerStateSchema.optional(),
 })
 
 // ============================================================================
