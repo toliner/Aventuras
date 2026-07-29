@@ -106,7 +106,7 @@ function characterSource(source: string | null): VaultCharacterSource {
 }
 
 function lorebookSource(source: string | null): VaultLorebookSource {
-  if (source === 'story' || source === 'manual') {
+  if (source === 'story' || source === 'manual' || source === 'mcp') {
     return source
   }
   return 'import'

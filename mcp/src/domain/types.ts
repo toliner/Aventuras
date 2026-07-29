@@ -32,8 +32,8 @@ export interface VaultCharacter {
   updatedAt: number
 }
 
-// Duplicated from src/lib/types/index.ts:220.
-export type VaultLorebookSource = 'import' | 'story' | 'manual'
+// Duplicated from src/lib/types/index.ts:220, with 'mcp' for the unconstrained DB source column.
+export type VaultLorebookSource = 'import' | 'story' | 'manual' | 'mcp'
 
 // Duplicated from src/lib/types/index.ts:222-227.
 export interface VaultLorebookMetadata {

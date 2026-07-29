@@ -554,7 +554,7 @@ export function mergeEntries(db: DatabaseHandle, lorebookId: string, merge: Entr
     for (const index of merge.indices) {
       requireIndex('Entry', index, entries.length)
     }
-    const target = merge.indices[0]
+    const target = Math.min(...merge.indices)
     const mergedEntries = entries.flatMap((entry, index) => {
       if (index === target) {
         return [merge.entry]

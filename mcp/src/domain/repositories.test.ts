@@ -14,6 +14,7 @@ import {
   mergeEntries,
   removeNpc,
   scenarioRepository,
+  stampCreate,
   updateNpc,
   withNpcs,
 } from './repositories.js'
@@ -129,6 +130,48 @@ describe('vault repositories', () => {
     expect(lorebookRepository.getById(db, lorebook.id)).toBeNull()
   })
 
+  it('preserves mcp lorebook provenance on readback', () => {
+    // Given
+    const lorebook = createVaultLorebook({
+      name: 'MCP Atlas',
+      description: null,
+      entries: [],
+      tags: [],
+      favorite: false,
+      source: 'mcp',
+      originalFilename: null,
+      originalStoryId: null,
+      metadata: {
+        format: 'unknown',
+        totalEntries: 0,
+        entryBreakdown: {
+          character: 0,
+          location: 0,
+          item: 0,
+          faction: 0,
+          concept: 0,
+          event: 0,
+        },
+        ...stampCreate({}),
+      },
+    })
+    lorebookRepository.insert(db, lorebook)
+
+    // When
+    const stored = db
+      .prepare<
+        [string],
+        { readonly source: string }
+      >('SELECT source FROM lorebook_vault WHERE id = ?')
+      .get(lorebook.id)
+    const readback = lorebookRepository.getById(db, lorebook.id)
+
+    // Then
+    expect(stored?.source).toBe('mcp')
+    expect(readback?.source).toBe('mcp')
+    expect(readback?.metadata).toMatchObject({ createdBy: 'aventuras-mcp' })
+  })
+
   it('round-trips a scenario and bumps updated_at on partial updates', () => {
     // Given
     const clock = vi.spyOn(Date, 'now').mockReturnValue(500)
@@ -235,6 +278,32 @@ describe('vault repositories', () => {
     const malformedMerge = (): void =>
       mergeEntries(db, lorebook.id, { indices: [0], entry: entry('Nope', 'nope') })
     expect(malformedMerge).toThrow(ToolInputError)
+  })
+
+  it('merges reversed indices at their lowest entry position', () => {
+    // Given
+    const lorebook = createVaultLorebook({
+      name: 'Reversed merge',
+      description: null,
+      entries: [entry('A', 'a'), entry('B', 'b'), entry('C', 'c'), entry('D', 'd')],
+      tags: [],
+      favorite: false,
+      source: 'manual',
+      originalFilename: null,
+      originalStoryId: null,
+      metadata: null,
+    })
+    lorebookRepository.insert(db, lorebook)
+
+    // When
+    mergeEntries(db, lorebook.id, { indices: [2, 0], entry: entry('M', 'merged') })
+
+    // Then
+    expect(lorebookRepository.getById(db, lorebook.id)?.entries).toEqual([
+      entry('M', 'merged'),
+      entry('B', 'b'),
+      entry('D', 'd'),
+    ])
   })
 
   it('preserves every interleaved NPC append across two immediate transactions', async () => {
