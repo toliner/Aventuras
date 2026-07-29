@@ -1,0 +1,83 @@
+T7 evidence — Rewrite buildAdventurePriming to D3 asymmetry + priming tests
+Plan: .omo/plans/npc-agency-turn-structure.md (todo 7)
+File: src/lib/services/ai/generation/NarrativeService.ts (buildAdventurePriming, :545-571 post-edit)
+Test: src/lib/services/ai/generation/narrative-priming.test.ts
+
+=====================================================================
+1. HAPPY — third person / present tense priming, full D3 trio
+   (verbatim output of buildAdventurePriming('third', 'present', 'Rowan'),
+   captured from vitest stdout during the scoped test run)
+=====================================================================
+--- adventure priming: third person / present tense ---
+You are the narrator of this interactive adventure. Write in present tense, third person (they/the character name).
+
+Your role:
+- Control all NPCs and the environment - they pursue their own agendas and act on their own initiative   [AGENCY/initiative]
+- Bring NPCs to life fully: you may freely show their actions, dialogue, thoughts, and emotions          [NPC INTERIORITY PERMISSION]
+- NEVER write Rowan's dialogue, decisions, or inner thoughts - I decide those                            [PROTAGONIST BAN - byte-identical to pre-edit]
+- When I say "I do X", describe the results in third person (e.g., "I open the door" -> "Rowan pushes open the heavy door...")
+
+I am the player controlling Rowan. You narrate what happens next.                                        [CALL-NEUTRAL closing - no "first action"]
+--- end ---
+
+D3 trio present: ban + NPC-interiority permission + NPC agency/initiative. PASS.
+
+=====================================================================
+2. FAILURE-SIDE — grep-assert removed perception phrasing ABSENT
+   (source-level: the function has exactly two branch templates, so a
+   clean source grep proves absence in all four pov x tense combos;
+   the scoped vitest run additionally asserts toContain-false per combo)
+=====================================================================
+$ grep -n "see, hear, and experience\|saw, heard, and experienced\|experiences and the world around them\|first action" \
+    src/lib/services/ai/generation/NarrativeService.ts
+(no output; grep exit 1 = zero matches = PASS)
+
+Combos asserted absent individually in narrative-priming.test.ts (REMOVED_PERCEPTION_PHRASES x 4):
+  - second person / present tense  -> PASS
+  - second person / past tense     -> PASS
+  - third person / present tense   -> PASS
+  - third person / past tense      -> PASS
+
+Per-combo positive asserts (all four combos, it.each matrix):
+  - protagonist ban sentence contained (exact spelling per branch)  -> PASS x4
+  - NPC-interiority permission language contained                   -> PASS x4
+  - NPC agency/initiative language contained                        -> PASS x4
+  - 'first action' startup phrasing absent                          -> PASS x4
+  - correct pov/tense framing per combo                             -> PASS x4
+
+=====================================================================
+3. Scoped vitest run
+=====================================================================
+$ npx vitest run src/lib/services/ai/generation/narrative-priming.test.ts
+ RUN  v3.2.7 /home/infra/projects/Aventuras
+ ✓ src/lib/services/ai/generation/narrative-priming.test.ts (5 tests) 3ms
+ Test Files  1 passed (1)
+      Tests  5 passed (5)
+(4 matrix combo tests + 1 third-person-present D3-trio ordering test)
+
+=====================================================================
+4. Creative-writing priming (:577-614 pre-edit) PROVEN byte-identical
+=====================================================================
+$ git diff -- src/lib/services/ai/generation/NarrativeService.ts | grep -c 'fiction writer'
+0   (no creative-priming line appears in the diff)
+
+$ git diff --stat -- src/lib/services/ai/generation/NarrativeService.ts
+ 1 file changed, 6 insertions(+), 10 deletions(-)
+
+Diff is confined to buildAdventurePriming only (hunks @ old :549 descWords removal,
+:558/:569 role bullets, :563/:574 closings). Untouched by construction:
+  - buildCreativeWritingPriming (old :577-614)
+  - buildUserPrompt (old :481-527, owned by T9)
+  - priming call mechanics (stream :289-307, generate :363) - string content only changed
+
+=====================================================================
+5. Project type gate
+=====================================================================
+$ npm run check
+> svelte-kit sync && svelte-check --tsconfig ./tsconfig.json
+svelte-check found 0 errors and 0 warnings   (exit 0)
+
+$ npx eslint src/lib/services/ai/generation/narrative-priming.test.ts  -> clean
+$ npx prettier --check src/lib/services/ai/generation/narrative-priming.test.ts -> clean
+(Pre-existing boundaries/dependencies warning at NarrativeService.ts:17 import predates T7
+ and its line is outside this change.)

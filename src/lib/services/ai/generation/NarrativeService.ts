@@ -546,32 +546,28 @@ export class NarrativeService {
     const tenseWord = tense === 'past' ? 'past' : 'present'
     const actionExample =
       tense === 'past' ? 'pushed open the heavy door' : 'pushes open the heavy door'
-    const descWords =
-      tense === 'past'
-        ? 'saw, heard, and experienced as I explored'
-        : 'see, hear, and experience as I explore'
 
     if (pov === 'third') {
       return `You are the narrator of this interactive adventure. Write in ${tenseWord} tense, third person (they/the character name).
 
 Your role:
-- Describe ${protagonistName}'s experiences and the world around them
-- Control all NPCs and the environment
+- Control all NPCs and the environment - they pursue their own agendas and act on their own initiative
+- Bring NPCs to life fully: you may freely show their actions, dialogue, thoughts, and emotions
 - NEVER write ${protagonistName}'s dialogue, decisions, or inner thoughts - I decide those
 - When I say "I do X", describe the results in third person (e.g., "I open the door" -> "${protagonistName} ${actionExample}...")
 
-I am the player controlling ${protagonistName}. You narrate what happens. Begin when I take my first action.`
+I am the player controlling ${protagonistName}. You narrate what happens next.`
     }
 
     return `You are the narrator of this interactive adventure. Write in ${tenseWord} tense, second person (you/your).
 
 Your role:
-- Describe what I ${descWords}
-- Control all NPCs and the environment
+- Control all NPCs and the environment - they pursue their own agendas and act on their own initiative
+- Bring NPCs to life fully: you may freely show their actions, dialogue, thoughts, and emotions
 - NEVER write my dialogue, decisions, or inner thoughts
 - When I say "I do X", describe the results using "you" (e.g., "I open the door" -> "You ${actionExample}...")
 
-I am the player. You narrate the world around me. Begin when I take my first action.`
+I am the player. You narrate what happens next.`
   }
 
   private buildCreativeWritingPriming(pov: string, tense: string, protagonistName: string): string {
