@@ -9,7 +9,7 @@ import {
 import { scenarioService, type WizardData } from '$lib/services/ai/wizard/ScenarioService'
 import { TranslationService } from '$lib/services/ai/utils/TranslationService'
 import { QUICK_START_SEEDS } from '$lib/services/templates'
-import { replaceUserPlaceholders } from '$lib/components/wizard/wizardTypes'
+import { replaceUserPlaceholders, selectGreetingScene } from '$lib/components/wizard/wizardTypes'
 import type { VaultScenario } from '$lib/types'
 import { lorebookVault } from '$lib/stores/lorebookVault.svelte'
 import { stringToDescriptors } from '$lib/utils/visualDescriptors'
@@ -323,17 +323,24 @@ export class WizardStore {
 
     // Use card imported opening if available
     if (!this.narrative.generatedOpening && this.character.cardImportedFirstMessage) {
-      this.narrative.generatedOpening = {
-        scene: this.character.cardImportedFirstMessage,
-        title: this.character.cardImportedTitle || this.narrative.storyTitle || 'Untitled Story',
-        initialLocation: {
-          name: 'Starting Location',
-          description: 'The place where your journey begins.',
-        },
+      const scene = selectGreetingScene(
+        this.character.cardImportedFirstMessage,
+        this.character.cardImportedAlternateGreetings,
+        this.character.selectedGreetingIndex,
+      )
+      if (scene) {
+        this.narrative.generatedOpening = {
+          scene,
+          title: this.character.cardImportedTitle || this.narrative.storyTitle || 'Untitled Story',
+          initialLocation: {
+            name: 'Starting Location',
+            description: 'The place where your journey begins.',
+          },
+        }
       }
     }
 
-    if (!this.narrative.generatedOpening) {
+    if (!this.narrative.generatedOpening?.scene?.trim()) {
       this.narrative.openingError =
         'Please provide an opening scene (write your own or generate with AI)'
       return
