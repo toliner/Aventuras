@@ -78,7 +78,7 @@
     "eslint-plugin-svelte": "^3.14.0",
     "eslint-plugin-unused-imports": "^4.3.0",
     "globals": "^17.3.0",
-    "happy-dom": "^20.11.1",
+    "happy-dom": "^16.8.1",
     "lefthook": "^2.1.0",
     "picomatch": "^4",
     "postcss": "^8.4.49",
