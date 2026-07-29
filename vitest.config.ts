@@ -13,6 +13,11 @@ export default defineConfig({
     alias: {
       $lib: fileURLToPath(new URL('./src/lib', import.meta.url)),
     },
+    // Required for real-DOM component tests (e.g. the OpeningStep harness under happy-dom): resolve
+    // `svelte` to its browser/client entry so .svelte components compile for client `mount()` instead
+    // of SSR. This is the canonical Svelte+Vitest setup (https://svelte.dev/docs/svelte/testing) and
+    // only affects test runs — this file is vitest-only, never the app build (that uses vite.config.js).
+    conditions: ['browser'],
   },
   test: {
     environment: 'node',
