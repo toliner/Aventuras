@@ -28,6 +28,8 @@
     'retrievedChapterContext',
     'chapterSummaries',
     'styleGuidance',
+    'npcStateBlock',
+    'actionType',
     'inlineImageInstructions',
     'visualProseInstructions',
     'runtimeVars_characters',
@@ -62,6 +64,19 @@
         { name: 'chapterSummaries', desc: 'Summaries of past chapters' },
         { name: 'retrievedChapterContext', desc: 'Retrieved chapter context from memory' },
         { name: 'styleGuidance', desc: 'Style review guidance (when style reviewer is active)' },
+      ],
+    },
+    {
+      group: 'NPC Agency & Turns',
+      vars: [
+        {
+          name: 'npcStateBlock',
+          desc: 'Budgeted current-state briefing for active NPCs (goal, feeling, plan, trigger)',
+        },
+        {
+          name: 'actionType',
+          desc: "Semantic type of the latest player action ('do', 'continue', 'wait', 'time', …)",
+        },
       ],
     },
     {
@@ -309,6 +324,12 @@
         <li>
           For more advanced use cases — multiple template variants or sharing prompts across stories
           — consider creating a <strong>custom prompt pack</strong> in the Vault instead.
+        </li>
+        <li>
+          NPC agency variables <code>{`{{ npcStateBlock }}`}</code> and
+          <code>{`{{ actionType }}`}</code> are available here. A custom prompt that omits them simply
+          renders without that content — it degrades silently rather than erroring. The default pack templates
+          inject both automatically.
         </li>
       </ul>
     </div>

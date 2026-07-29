@@ -111,6 +111,20 @@ Pre-compiled binaries are available on the [Releases](https://github.com/Aventur
 | Linux    | `aventuras_x.x.x_amd64.deb` / `.AppImage` |
 | Android  | `aventuras-release.apk`                   |
 
+## Upgrading
+
+Default template packs refresh automatically when the app upgrades: when a built-in template's
+content changes between versions, the installed **Default** pack is updated to match on the next
+launch. Unsaved edits made directly to a default-pack template are reset by this refresh — copy a
+template into a **custom pack** (Vault → Prompts) to preserve modifications.
+
+Custom packs and story-level custom system prompts are never modified by an upgrade.
+
+Story-level custom system prompts can opt in to the newer template variables `{{ npcStateBlock }}`
+(the budgeted NPC current-state briefing) and `{{ actionType }}` (the semantic type of the latest
+player action). A custom prompt that omits these variables degrades silently — it renders without
+that content and never errors — so existing custom prompts keep working unchanged.
+
 ## Tech Stack
 
 - **Language**: TypeScript (strict mode)
@@ -152,6 +166,8 @@ Available `npm run` scripts:
 - `build`: Build for production
 - `check`: Run `svelte-check` (type checking)
 - `check:watch`: Watch mode type checking
+- `test`: Run the Vitest test suite once (`vitest run`)
+- `test:watch`: Run Vitest in watch mode
 - `tauri`: Tauri CLI commands
 - `release`: Run release script (`node scripts/release.js`)
 - `lint`: Run ESLint
@@ -160,9 +176,15 @@ Available `npm run` scripts:
 
 ### Tests
 
-**Current Status**: No test suite is currently configured.
+Unit and integration tests run on [Vitest](https://vitest.dev).
 
-- TODO: Add testing framework (e.g., Vitest/Playwright) and configure tests.
+```bash
+# Run the full suite once
+npm run test
+
+# Run in watch mode during development
+npm run test:watch
+```
 
 ### Environment Variables
 
