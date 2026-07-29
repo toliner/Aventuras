@@ -17,6 +17,7 @@ import { StyleReviewerService } from './StyleReviewerService'
 import { templateEngine } from '$lib/services/templates/engine'
 import { createLogger } from '$lib/log'
 import { stripPicTags } from '$lib/utils/inlineImageParser'
+import { sentinelKind } from '$lib/utils/sentinelActions'
 import type { StreamChunk } from '../core/types'
 import type {
   Story,
@@ -507,6 +508,7 @@ export class NarrativeService {
         ? lastUserAction.content
         : stripPicTags(lastUserAction.content)
       : ''
+    const currentActionSentinelKind = lastUserAction ? sentinelKind(lastUserAction) : null
 
     // Build final prompt
     let prompt = ''
@@ -518,10 +520,14 @@ export class NarrativeService {
       prompt += '\n\n'
     }
 
-    prompt += '## Current Action:\n'
-    prompt += currentAction
-    prompt += '\n\n'
-    prompt += 'Continue the narrative:'
+    if (currentActionSentinelKind) {
+      prompt += `## The player takes no action this beat (${currentActionSentinelKind}).\n\nResolve the world:`
+    } else {
+      prompt += '## Current Action:\n'
+      prompt += currentAction
+      prompt += '\n\n'
+      prompt += 'Continue the narrative:'
+    }
 
     return prompt
   }

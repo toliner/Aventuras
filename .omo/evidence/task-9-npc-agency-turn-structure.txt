@@ -1,0 +1,32 @@
+# T9 — sentinel-aware prompt and entry serialization
+
+## Scoped test
+
+`npx vitest run src/lib/services/npcState-sentinels.test.ts`
+
+Result: 1 file passed, 6 tests passed.
+
+## Continue sentinel user prompt
+
+Input metadata: `{ actionType: "continue" }`
+
+```text
+## The player takes no action this beat (continue).
+
+Resolve the world:
+```
+
+## Normal action user prompt (legacy footer unchanged)
+
+```text
+## Recent Story:
+[ACTION] Wait and observe.
+
+[NARRATIVE]
+The rain starts falling over the harbor.
+
+## Current Action:
+Open the lighthouse door.
+
+Continue the narrative:
+```

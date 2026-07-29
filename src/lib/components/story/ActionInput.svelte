@@ -37,6 +37,7 @@
   } from '$lib/services/events'
   import { isTouchDevice } from '$lib/utils/swipe'
   import { isAndroid } from '$lib/utils/platform'
+  import { isSentinelAction } from '$lib/utils/sentinelActions'
   import {
     GenerationPipeline,
     retryService,
@@ -648,7 +649,10 @@
                 c.relationship === 'self',
             )
             const imageGenChatHistory = story.visibleEntries
-              .filter((e) => e.type === 'user_action' || e.type === 'narration')
+              .filter(
+                (e) =>
+                  (e.type === 'user_action' || e.type === 'narration') && !isSentinelAction(e),
+              )
               .map((e) => `${e.type === 'user_action' ? 'USER' : 'ASSISTANT'}:\n${e.content}`)
               .join('\n\n')
 

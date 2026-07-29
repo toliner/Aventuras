@@ -19,6 +19,7 @@ import {
 } from '../sdk/schemas/memory'
 import { AI_CONFIG } from '../core/config'
 import { createLogger } from '$lib/log'
+import { isSentinelAction } from '$lib/utils/sentinelActions'
 
 const log = createLogger('Memory')
 
@@ -76,7 +77,10 @@ export class MemoryService extends BaseAIService {
       summaryDetail,
     })
 
-    const entriesText = entries.map((e) => `[${e.type}]: ${e.content}`).join('\n\n')
+    const entriesText = entries
+      .filter((entry) => !isSentinelAction(entry))
+      .map((entry) => `[${entry.type}]: ${entry.content}`)
+      .join('\n\n')
 
     const previousChaptersContext =
       previousChapters && previousChapters.length > 0
@@ -127,7 +131,12 @@ export class MemoryService extends BaseAIService {
     const firstValidMessageId = lastChapterEndIndex + 1
     const lastValidMessageId = firstValidMessageId + entries.length - 1
     const entriesText = entries
-      .map((e, index) => `[Message ${firstValidMessageId + index}] [${e.type}]: ${e.content}`)
+      .map((entry, index) =>
+        isSentinelAction(entry)
+          ? ''
+          : `[Message ${firstValidMessageId + index}] [${entry.type}]: ${entry.content}`,
+      )
+      .filter((entryText) => entryText !== '')
       .join('\n\n')
 
     const ctx = new ContextBuilder()
@@ -247,7 +256,11 @@ export class MemoryService extends BaseAIService {
         const entries = getChapterEntries(chapter)
         if (entries.length > 0) {
           block += entries
-            .map((e) => `[${e.type === 'user_action' ? 'ACTION' : 'NARRATIVE'}]: ${e.content}`)
+            .filter((entry) => !isSentinelAction(entry))
+            .map(
+              (entry) =>
+                `[${entry.type === 'user_action' ? 'ACTION' : 'NARRATIVE'}]: ${entry.content}`,
+            )
             .join('\n\n')
         } else {
           block += chapter.summary

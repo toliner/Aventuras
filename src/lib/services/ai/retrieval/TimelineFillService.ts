@@ -11,6 +11,7 @@ import { ContextBuilder } from '$lib/services/context'
 import { createLogger } from '$lib/log'
 import { generatePlainText } from '../sdk/generate'
 import { timelineQueriesResultSchema, type TimelineQuery } from '../sdk/schemas/timeline'
+import { isSentinelAction } from '$lib/utils/sentinelActions'
 
 const log = createLogger('TimelineFill')
 
@@ -89,7 +90,8 @@ export class TimelineFillService extends BaseAIService {
     // Build chapter history from visible entries
     const chapterHistory = visibleEntries
       .slice(-10)
-      .map((e) => `[${e.type === 'user_action' ? 'ACTION' : 'NARRATIVE'}]: ${e.content}`)
+      .filter((entry) => !isSentinelAction(entry))
+      .map((entry) => `[${entry.type === 'user_action' ? 'ACTION' : 'NARRATIVE'}]: ${entry.content}`)
       .join('\n\n')
 
     // Build timeline from chapters
@@ -157,7 +159,11 @@ export class TimelineFillService extends BaseAIService {
           const entries = getChapterEntries(c)
           if (entries.length > 0) {
             const entriesText = entries
-              .map((e) => `[${e.type === 'user_action' ? 'ACTION' : 'NARRATIVE'}]: ${e.content}`)
+              .filter((entry) => !isSentinelAction(entry))
+              .map(
+                (entry) =>
+                  `[${entry.type === 'user_action' ? 'ACTION' : 'NARRATIVE'}]: ${entry.content}`,
+              )
               .join('\n\n')
             return `${header}\n${entriesText}`
           }
