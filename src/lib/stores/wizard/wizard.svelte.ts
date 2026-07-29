@@ -305,6 +305,15 @@ export class WizardStore {
     await this.narrative.refineOpeningScene(wizardData)
   }
 
+  // Wrapper for Use Imported Card Opening (Cross-store: reads character, writes narrative)
+  useCardOpening() {
+    this.narrative.useCardOpening(
+      this.character.cardImportedFirstMessage,
+      this.character.cardImportedAlternateGreetings,
+      this.character.selectedGreetingIndex,
+    )
+  }
+
   // Create Story
   async createStory() {
     if (!this.narrative.storyTitle.trim()) return

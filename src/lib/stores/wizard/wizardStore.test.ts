@@ -102,3 +102,40 @@ describe('WizardStore.createStory', () => {
     expect(ui.setActivePanel).toHaveBeenCalledWith('story')
   })
 })
+
+describe('WizardStore.useCardOpening', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('S1.3 wizard.useCardOpening reads default greeting from character store', () => {
+    const w = new WizardStore(() => {})
+    w.character.cardImportedFirstMessage = 'CARD-HELLO'
+    w.character.selectedGreetingIndex = 0
+
+    w.useCardOpening()
+
+    expect(w.narrative.generatedOpening?.scene).toBe('CARD-HELLO')
+    expect(w.narrative.openingError).toBeNull()
+  })
+
+  it('S1.4 wizard.useCardOpening honors alternate index', () => {
+    const w = new WizardStore(() => {})
+    w.character.cardImportedFirstMessage = 'F'
+    w.character.cardImportedAlternateGreetings = ['A1', 'A2']
+    w.character.selectedGreetingIndex = 2
+
+    w.useCardOpening()
+
+    expect(w.narrative.generatedOpening?.scene).toBe('A2')
+  })
+
+  it('S2.1 wizard.useCardOpening guards null card data', () => {
+    const w = new WizardStore(() => {})
+
+    w.useCardOpening()
+
+    expect(w.narrative.generatedOpening).toBeNull()
+    expect(w.narrative.openingError).toBeTruthy()
+  })
+})

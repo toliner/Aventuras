@@ -406,7 +406,7 @@
           onCancelEdit={() => wizard.narrative.cancelOpeningEdit()}
           onSaveEdit={() => wizard.narrative.saveOpeningEdit()}
           onDraftChange={(v) => (wizard.narrative.openingDraft = v)}
-          onUseCardOpening={() => wizard.narrative.useCardOpening()}
+          onUseCardOpening={() => wizard.useCardOpening()}
           onClearCardOpening={() => {
             wizard.clearScenarioLinkedLorebook()
             wizard.character.clearCardImport()
