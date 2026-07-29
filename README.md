@@ -236,6 +236,19 @@ apksigner sign --ks release.keystore --ks-key-alias myalias --out app-release.ap
 
 </details>
 
+## External Access (MCP Server)
+
+Any MCP-capable AI agent can read and manage your vault, the characters, scenarios, and lorebooks,
+from outside the app. A self-contained stdio server in the `mcp/` directory operates the vault
+database directly, so it works whether Aventuras is running or not and makes no changes to the
+shipped binaries.
+
+Build it with `cd mcp && npm install && npm run build`, then configure your agent to run `node`
+with the absolute path to `mcp/dist/index.js`. It exposes 29 tools, or 13 under `--read-only`.
+
+See [`mcp/README.md`](mcp/README.md) for installation, client configuration, the full tool
+reference, and honest notes on concurrency and backups.
+
 ## Acknowledgments
 
 - [Tauri](https://tauri.app/) - Desktop/mobile app framework
