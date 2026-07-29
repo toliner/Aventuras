@@ -7,7 +7,9 @@
     "rootDir": "src",
     "outDir": "dist",
     "declaration": false,
-    "skipLibCheck": false
+    "skipLibCheck": false,
+    "typeRoots": ["./node_modules/@types"]
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["src/**/*.test.ts"]
 }
