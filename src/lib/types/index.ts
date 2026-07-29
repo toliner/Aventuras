@@ -159,6 +159,8 @@ export interface EntryMetadata {
   timeEnd?: TimeTracker // Story time after classification applied time progression
   // Translation fields (for backwards compatibility, also stored in columns)
   originalInput?: string // For translateInput: original user text before translation to English
+  // Turn structure: semantic action classification for user_action entries
+  actionType?: 'do' | 'say' | 'think' | 'story' | 'free' | 'wait' | 'observe' | 'time' | 'continue'
 }
 
 export interface Character {

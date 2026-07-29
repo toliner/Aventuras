@@ -1,0 +1,47 @@
+T2 Evidence — actionType in EntryMetadata + sentinel constants + isSentinelAction + tests
+Plan: npc-agency-turn-structure
+
+== Files ==
+- MODIFIED src/lib/types/index.ts — EntryMetadata gains optional
+  actionType?: 'do' | 'say' | 'think' | 'story' | 'free' | 'wait' | 'observe' | 'time' | 'continue'
+  (EntryMetadata block ONLY; Character region untouched; exact-anchor edit)
+- CREATED  src/lib/utils/sentinelActions.ts — NonActionKind, SENTINEL_CONTENT (exact strings),
+  isSentinelAction, sentinelKind (named exports, no default)
+- CREATED  src/lib/utils/sentinelActions.test.ts
+
+== Sentinel content (verbatim; downstream T8/T9/F1 grep targets) ==
+wait:     'Wait and observe.'
+observe:  'Look around carefully.'
+time:     'Let some time pass.'
+continue: 'Let the story continue.'
+
+== Detection contract ==
+isSentinelAction/sentinelKind signature: (entry: Pick<StoryEntry, 'type' | 'metadata'>)
+Keyed EXCLUSIVELY on entry.type === 'user_action' && metadata?.actionType in {wait,observe,time,continue}.
+Content is not a parameter — type-level guarantee that content strings are never inspected.
+
+== Zero-migration persistence proof (no code change in database.ts) ==
+database.ts:625  insert:  entry.metadata ? JSON.stringify(entry.metadata) : null
+database.ts:2663 read:    metadata: row.metadata ? JSON.parse(row.metadata) : null
+actionType rides the existing story_entries metadata JSON column for free.
+
+== Verification ==
+$ npx vitest run src/lib/utils/sentinelActions.test.ts
+ Test Files  1 passed (1)
+      Tests  11 passed (11)
+Cases: 4 kinds true via metadata (it.each); null metadata false; legacy metadata
+(tokenCount/model/source, no actionType) false; non-user_action with sentinel
+actionType false; real actionTypes 'do'/'say' false; FALSE-POSITIVE PROOF:
+metadata without actionType → false; TRANSLATED SIMULATION: full StoryEntry with
+content 'Attendez et observez.' + metadata.actionType 'wait' → true (content never read).
+
+$ npm run check
+My 3 files: 0 errors. Exit code 1 is caused SOLELY by
+src/lib/components/wizard/__tests__/ButtonStub.svelte:12 — a file owned by a
+concurrent workstream, explicitly off-limits (did not touch). Per directive:
+waited 60s, re-ran once, same single foreign error; reported here.
+
+$ npx eslint src/lib/utils/sentinelActions.ts src/lib/utils/sentinelActions.test.ts src/lib/types/index.ts
+LINT_EXIT=0 — zero new warnings (baseline ~183 legacy warnings unaffected).
+
+$ npx prettier --check (3 files) → All matched files use Prettier code style!
