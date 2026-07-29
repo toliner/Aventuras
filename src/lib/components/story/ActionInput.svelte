@@ -22,6 +22,9 @@
     Square,
     ImageIcon,
     Loader2,
+    Eye,
+    Clock,
+    Hourglass,
   } from 'lucide-svelte'
   import Suggestions from './Suggestions.svelte'
   import GrammarCheck from './GrammarCheck.svelte'
@@ -37,7 +40,12 @@
   } from '$lib/services/events'
   import { isTouchDevice } from '$lib/utils/swipe'
   import { isAndroid } from '$lib/utils/platform'
-  import { isSentinelAction } from '$lib/utils/sentinelActions'
+  import {
+    type NonActionKind,
+    SENTINEL_CONTENT,
+    isSentinelAction,
+    sentinelKind,
+  } from '$lib/utils/sentinelActions'
   import {
     GenerationPipeline,
     retryService,
@@ -93,7 +101,7 @@
   // ============================================================================
 
   let inputValue = $state('')
-  let actionType = $state<'do' | 'say' | 'think' | 'story' | 'free'>('do')
+  let actionType = $state<InputActionType>('do')
   let isRawActionChoice = $state(false)
   let stopRequested = false
   let activeAbortController: AbortController | null = null
@@ -127,7 +135,9 @@
   // Action Type Configuration
   // ============================================================================
 
-  type ActionType = 'do' | 'say' | 'think' | 'story' | 'free'
+  type ActionType = 'do' | 'say' | 'think' | 'story' | 'free' | 'wait' | 'observe' | 'time'
+  type AdventureNonActionKind = Exclude<NonActionKind, 'continue'>
+  type InputActionType = Exclude<ActionType, AdventureNonActionKind>
 
   const actionIcons = {
     do: Wand2,
@@ -135,6 +145,9 @@
     think: Brain,
     story: Sparkles,
     free: PenLine,
+    wait: Hourglass,
+    observe: Eye,
+    time: Clock,
   }
   const actionLabels: Record<ActionType, string> = {
     do: 'Do',
@@ -142,6 +155,9 @@
     think: 'Think',
     story: 'Story',
     free: 'Free',
+    wait: 'Wait',
+    observe: 'Observe',
+    time: 'Pass Time',
   }
   const actionBorderColors: Record<ActionType, string> = {
     do: 'border-l-emerald-500',
@@ -149,6 +165,9 @@
     think: 'border-l-purple-500',
     story: 'border-l-amber-500',
     free: 'border-l-surface-600',
+    wait: 'border-l-cyan-500',
+    observe: 'border-l-indigo-500',
+    time: 'border-l-orange-500',
   }
   const actionActiveStyles: Record<ActionType, string> = {
     do: 'bg-emerald-500/15 text-emerald-400',
@@ -156,6 +175,9 @@
     think: 'bg-purple-500/15 text-purple-400',
     story: 'bg-amber-500/15 text-amber-400',
     free: 'bg-surface-600/30 text-surface-300',
+    wait: 'bg-cyan-500/15 text-cyan-400',
+    observe: 'bg-indigo-500/15 text-indigo-400',
+    time: 'bg-orange-500/15 text-orange-400',
   }
   const actionButtonStyles: Record<ActionType, string> = {
     do: 'text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/10',
@@ -163,8 +185,22 @@
     think: 'text-purple-400 hover:text-purple-300 hover:bg-purple-500/10',
     story: 'text-amber-400 hover:text-amber-300 hover:bg-amber-500/10',
     free: 'text-surface-400 hover:text-surface-200 hover:bg-surface-500/10',
+    wait: 'text-cyan-400 hover:text-cyan-300 hover:bg-cyan-500/10',
+    observe: 'text-indigo-400 hover:text-indigo-300 hover:bg-indigo-500/10',
+    time: 'text-orange-400 hover:text-orange-300 hover:bg-orange-500/10',
   }
-  const actionTypes: ActionType[] = ['do', 'say', 'think', 'story', 'free']
+  const actionTypes: ActionType[] = [
+    'do',
+    'say',
+    'think',
+    'story',
+    'free',
+    'wait',
+    'observe',
+    'time',
+  ]
+  const inputActionTypes: ReadonlySet<string> = new Set(['do', 'say', 'think', 'story', 'free'])
+  const adventureNonActionKinds: ReadonlySet<string> = new Set(['wait', 'observe', 'time'])
 
   // POV-based prefixes/suffixes
   const protagonistName = $derived.by(
@@ -181,6 +217,9 @@
           think: `${protagonistName} thinks, "`,
           story: '',
           free: '',
+          wait: '',
+          observe: '',
+          time: '',
         }
       default:
         return {
@@ -189,10 +228,22 @@
           think: 'I think to myself, "',
           story: '',
           free: '',
+          wait: '',
+          observe: '',
+          time: '',
         }
     }
   })
-  const actionSuffixes = { do: '', say: '"', think: '"', story: '', free: '' }
+  const actionSuffixes: Record<ActionType, string> = {
+    do: '',
+    say: '"',
+    think: '"',
+    story: '',
+    free: '',
+    wait: '',
+    observe: '',
+    time: '',
+  }
 
   // ============================================================================
   // Effects
@@ -959,6 +1010,45 @@
     }
   }
 
+  function isInputActionType(value: string | undefined): value is InputActionType {
+    return value !== undefined && inputActionTypes.has(value)
+  }
+
+  function isAdventureNonActionKind(value: ActionType): value is AdventureNonActionKind {
+    return adventureNonActionKinds.has(value)
+  }
+
+  async function submitNonAction(kind: NonActionKind) {
+    if (ui.isGenerating || blockGeneration || !story.currentStory) return
+
+    ui.clearGenerationError()
+    ui.resetScrollBreak()
+    ui.clearSuggestions(story.currentStory.id)
+
+    const content = SENTINEL_CONTENT[kind]
+    const embeddedImageIds = await database.getEmbeddedImageIdsForStory(story.currentStory.id)
+    ui.createRetryBackup(
+      story.currentStory.id,
+      story.entries,
+      story.characters,
+      story.locations,
+      story.items,
+      story.storyBeats,
+      embeddedImageIds,
+      content,
+      content,
+      kind,
+      false,
+      story.currentStory.timeTracker,
+    )
+
+    const userActionEntry = await story.addEntry('user_action', content, { actionType: kind })
+
+    await tick()
+
+    await generateResponse(userActionEntry.id, content)
+  }
+
   async function handleSubmit() {
     if (!inputValue.trim() || ui.isGenerating || !story.currentStory) return
 
@@ -1059,9 +1149,14 @@
 
     if (result.success) {
       await tick()
-      actionType = (result.restoredActionType as ActionType) ?? actionType
+      const safeActionType = isInputActionType(result.restoredActionType)
+        ? result.restoredActionType
+        : 'do'
+      actionType = safeActionType
       isRawActionChoice = result.restoredWasRawActionChoice ?? false
-      inputValue = result.restoredRawInput ?? ''
+      if (!sentinelKind({ type: 'user_action', metadata: { actionType: backup.actionType } })) {
+        inputValue = result.restoredRawInput ?? ''
+      }
     }
     ui.clearRetryBackup(true)
   }
@@ -1137,6 +1232,20 @@
 
     await tick()
 
+    const retrySentinelKind = sentinelKind({
+      type: 'user_action',
+      metadata: { actionType: backup.actionType },
+    })
+    if (retrySentinelKind) {
+      ui.setRetryingLastMessage(true)
+      try {
+        await submitNonAction(retrySentinelKind)
+      } finally {
+        ui.setRetryingLastMessage(false)
+      }
+      return
+    }
+
     const { promptContent, originalInput } = await translateUserInput(
       backup.userActionContent,
       settings.translationSettings,
@@ -1148,7 +1257,14 @@
       await story.refreshEntry(userActionEntry.id)
     }
 
-    emitUserInput(backup.userActionContent, isCreativeMode ? 'direction' : backup.actionType)
+    emitUserInput(
+      backup.userActionContent,
+      isCreativeMode
+        ? 'direction'
+        : isInputActionType(backup.actionType)
+          ? backup.actionType
+          : 'do',
+    )
     await tick()
 
     ui.setRetryingLastMessage(true)
@@ -1264,6 +1380,13 @@
               title="Stop disabled during retry"><Square class="h-6 w-6" /></button
             >{/if}
         {:else}<button
+            onclick={() => submitNonAction('continue')}
+            disabled={ui.isGenerating || blockGeneration}
+            class="text-surface-400 hover:text-surface-200 hover:bg-surface-500/10 flex h-11 flex-shrink-0 -translate-y-0.5 items-center justify-center rounded-lg px-3 text-sm transition-all active:scale-95 disabled:opacity-50 sm:translate-y-0"
+            title={blockGeneration
+              ? 'AI configuration incomplete — check Settings'
+              : 'Continue the story'}>Continue</button
+          ><button
             onclick={handleSubmit}
             disabled={!inputValue.trim() || blockGeneration}
             class="text-accent-400 hover:text-accent-300 hover:bg-accent-500/10 flex h-11 w-11 flex-shrink-0 -translate-y-0.5 items-center justify-center rounded-lg p-0 transition-all active:scale-95 disabled:opacity-50 sm:translate-y-0"
@@ -1297,7 +1420,8 @@
               type
                 ? actionActiveStyles[type]
                 : `text-surface-500 hover:${actionButtonStyles[type]}`}"
-              onclick={() => (actionType = type)}
+              onclick={() =>
+                isAdventureNonActionKind(type) ? submitNonAction(type) : (actionType = type)}
               ><Icon class="h-3 w-3 sm:h-3.5 sm:w-3.5" /><span>{actionLabels[type]}</span></button
             >{/each}
         </div>
@@ -1334,6 +1458,13 @@
               title="Stop disabled during retry"><Square class="h-6 w-6" /></button
             >{/if}
         {:else}<button
+            onclick={() => submitNonAction('continue')}
+            disabled={ui.isGenerating || blockGeneration}
+            class="text-surface-400 hover:text-surface-200 hover:bg-surface-500/10 flex h-11 shrink-0 -translate-y-0.5 items-center justify-center rounded-lg px-3 text-sm transition-all active:scale-95 disabled:opacity-50 sm:translate-y-0"
+            title={blockGeneration
+              ? 'AI configuration incomplete — check Settings'
+              : 'Continue the story'}>Continue</button
+          ><button
             onclick={handleSubmit}
             disabled={!inputValue.trim() || blockGeneration}
             class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg p-0 transition-all active:scale-95 disabled:opacity-50 {actionButtonStyles[

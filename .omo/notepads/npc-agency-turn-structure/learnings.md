@@ -59,3 +59,9 @@ _Auto-scaffolded by /start-work. Append new entries below - never overwrite._
 
 - The rollback undo writer is `RollbackService.restoreUpdatedEntities` (`src/lib/services/rollbackService.ts:196`); its character `database.updateCharacter` call must preserve key absence with an `'npcState' in charBefore` guard, so old persisted deltas do not clear newer NPC state.
 - Snapshot capture at `story.svelte.ts:1997-2006` must normalize a missing current `npcState` to `null`, while the delta type remains optional for backward compatibility with pre-migration JSON.
+
+## [ts] T8
+
+- Sentinel selector entries are submit-only: keep the input action state narrowed to `do|say|think|story|free`, while selector rendering includes the sentinel choices and routes them directly to `submitNonAction`.
+- Retry persistence uses `ActionInputType`, so its union must include all sentinel kinds; otherwise a metadata-correct backup cannot type-check without an unsafe assertion.
+- `sentinelKind({ type: 'user_action', metadata: { actionType } })` safely identifies backup kinds for both input-echo suppression and retry replay without content matching or translation.

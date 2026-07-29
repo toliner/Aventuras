@@ -1,0 +1,48 @@
+Task 8 — Continue + non-action input evidence
+===============================================
+
+Agent trace audit
+-----------------
+Handler: src/lib/components/story/ActionInput.svelte:1021-1049
+
+Command:
+  grep -n -A29 "async function submitNonAction" "src/lib/components/story/ActionInput.svelte" && ! grep -A29 "async function submitNonAction" "src/lib/components/story/ActionInput.svelte" | grep -q "translateUserInput" && grep -n "disabled={ui.isGenerating || blockGeneration}" "src/lib/components/story/ActionInput.svelte"
+
+Output:
+  1021: async function submitNonAction(kind: NonActionKind) {
+  1029: ui.createRetryBackup(
+  1045: const userActionEntry = await story.addEntry('user_action', content, { actionType: kind })
+  1049: await generateResponse(userActionEntry.id, content)
+  1384: disabled={ui.isGenerating || blockGeneration}
+  1462: disabled={ui.isGenerating || blockGeneration}
+
+Result: PASS. The handler performs backup -> user_action addEntry with metadata.actionType -> generateResponse in order. The handler window contains no translateUserInput call. Creative and adventure Continue buttons both explicitly bind disabled={ui.isGenerating || blockGeneration}.
+
+Retry hardening trace
+---------------------
+- Stop restore uses a runtime InputActionType guard with a 'do' fallback at ActionInput.svelte:1152-1155.
+- Stop restore preserves the existing input instead of echoing sentinel content when sentinelKind(backup metadata) is present at :1157-1159.
+- Retry-last-message detects a sentinel from backup metadata and calls submitNonAction before the normal translateUserInput path at :1235-1247.
+
+Record completeness proof
+-------------------------
+Command:
+  npm run check
+
+Output:
+  svelte-check found 0 errors and 0 warnings
+
+Lint note
+---------
+Command:
+  npm run lint
+
+Result: non-zero due to pre-existing formatting errors outside T8, including ActionInput.svelte:704 in T9's image-history filter, which T8 is explicitly forbidden to modify. Targeted lint reports no new T8 error; it reports that same inherited T9 formatting error and four existing import-boundary warnings. No T8 lint error was introduced.
+
+F3 manual checklist
+-------------------
+1. In Creative Writing, click Continue with an empty input. Confirm a new response advances the story and the transcript records the Continue sentinel action.
+2. In Adventure, click Continue with an empty input. Confirm the same world-resolve narration occurs.
+3. After either Continue completes or fails, use Retry Last Message. Confirm the sentinel is re-added directly and a response regenerates without the sentinel appearing in the text box.
+4. In Adventure with action prefixes enabled, confirm Wait, Observe, and Pass Time appear in the selector. Click each and confirm it submits immediately without wrapping or translating the sentinel text.
+5. While generation is active or configuration is blocked, confirm both Continue buttons are disabled.

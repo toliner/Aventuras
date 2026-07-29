@@ -56,7 +56,16 @@ export interface Story {
 }
 
 // Persistent retry state - lightweight version saved to database
-export type ActionInputType = 'do' | 'say' | 'think' | 'story' | 'free'
+export type ActionInputType =
+  | 'do'
+  | 'say'
+  | 'think'
+  | 'story'
+  | 'free'
+  | 'wait'
+  | 'observe'
+  | 'time'
+  | 'continue'
 
 export interface PersistentRetryState {
   timestamp: number
