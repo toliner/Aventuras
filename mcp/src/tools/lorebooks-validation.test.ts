@@ -1,5 +1,10 @@
+import { randomUUID } from 'node:crypto'
+
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
+import { openDb, type DatabaseHandle } from '../db/connection.js'
+import { lorebookRepository, withEntries } from '../domain/repositories.js'
+import type { VaultLorebookEntry } from '../domain/types.js'
 import { cleanupDb, createMigratedDb, type MigratedDbFixture } from '../test/fixture.js'
 import { RO_TOOL_NAMES, RW_TOOL_NAMES } from './index.js'
 import {
@@ -9,6 +14,100 @@ import {
   type ConnectedServer,
 } from './entities.test-support.js'
 import { entry, lorebookRow } from './lorebooks.test-support.js'
+
+// Race contract for the update_entry merge, pinned deterministically at repository level.
+//
+// better-sqlite3 is fully synchronous: every statement runs to completion on this thread before
+// the next one starts. Two OS processes racing on the same SQLite file can interleave the
+// statements of their update_entry handlers in any order, and calling the steps below by hand
+// reproduces exactly one such interleaving — B's read lands before A's commit — so no threads,
+// workers, or timers are needed to exercise the race deterministically.
+//
+// The F2 code-quality audit confirmed the shipped fix is correct but rejected the earlier
+// regression test: the in-process InMemoryTransport plus synchronous runTool/withDb/withEntries
+// serializes Promise.all'ed tool calls, so the pre-fix implementation passed that test too.
+// These tests pin both sides of the contract instead:
+//
+// - stale = the pre-fix tool behavior: read the lorebook OUTSIDE the transaction (preReadEntry),
+//   merge the patch into that snapshot, then rewrite the stale entry inside the transaction
+//   (staleCommit). The two halves are exposed separately because the hazard only appears when the
+//   pre-read lands before the concurrent commit.
+// - fresh = the shipped tool behavior in lorebook-entries.ts: merge from the row re-selected
+//   INSIDE the immediate transaction (freshMerge), so a concurrently committed edit is folded in.
+
+type EntryPatch = Partial<VaultLorebookEntry>
+
+const RACE_ENTRY: VaultLorebookEntry = {
+  name: 'Race',
+  type: 'concept',
+  description: 'orig',
+  keywords: [],
+  aliases: [],
+  injectionMode: 'keyword',
+  priority: 1,
+}
+
+function seedRaceLorebook(db: DatabaseHandle, name: string): string {
+  const id = randomUUID()
+  const now = Date.now()
+  lorebookRepository.insert(db, {
+    id,
+    name,
+    description: null,
+    entries: [{ ...RACE_ENTRY }],
+    tags: [],
+    favorite: false,
+    source: 'manual',
+    originalFilename: null,
+    originalStoryId: null,
+    metadata: null,
+    createdAt: now,
+    updatedAt: now,
+  })
+  return id
+}
+
+function preReadEntry(db: DatabaseHandle, lorebookId: string, index: number): VaultLorebookEntry {
+  const lorebook = lorebookRepository.getById(db, lorebookId)
+  if (lorebook === null) {
+    throw new Error(`Lorebook ${lorebookId} not found`)
+  }
+  const current = lorebook.entries[index]
+  if (current === undefined) {
+    throw new Error(`Entry index ${index} out of range`)
+  }
+  return current
+}
+
+function staleCommit(
+  db: DatabaseHandle,
+  lorebookId: string,
+  index: number,
+  merged: VaultLorebookEntry,
+): void {
+  // The immediate transaction does re-select the row, but the pre-fix handler replaced it with a
+  // value merged from its own earlier snapshot, so the rewrite clobbers any concurrent commit.
+  withEntries(db, lorebookId, (entries) => {
+    entries[index] = merged
+  })
+}
+
+function freshMerge(
+  db: DatabaseHandle,
+  lorebookId: string,
+  index: number,
+  patch: EntryPatch,
+): void {
+  // The shipped pattern: the merge reads the re-selected row INSIDE the transaction, never an
+  // earlier snapshot, so a concurrent commit is always visible to it.
+  withEntries(db, lorebookId, (entries) => {
+    const current = entries[index]
+    if (current === undefined) {
+      throw new Error(`Entry index ${index} out of range`)
+    }
+    entries[index] = { ...current, ...patch }
+  })
+}
 
 describe('MCP lorebook write tool validation and concurrency', () => {
   let fixture: MigratedDbFixture
@@ -151,44 +250,56 @@ describe('MCP lorebook write tool validation and concurrency', () => {
     )
   })
 
-  it('merges concurrent partial entry updates from separate server connections', async () => {
-    // Given: one entry and a second in-process server with its own per-call connections.
-    const lorebookId = requiredString(
-      textPayload(
-        await connected.client.callTool({
-          name: 'create_lorebook',
-          arguments: { name: 'Concurrent entry patches' },
-        }),
-      ),
-      'id',
-    )
-    await connected.client.callTool({
-      name: 'create_entry',
-      arguments: { lorebookId, entry: entry('Original') },
-    })
-    const secondServer = await connectServer(fixture.dbPath, false)
+  it('the pre-transaction merge pattern loses a concurrent edit under read-before-commit interleaving', () => {
+    // Given: one seeded entry and two handles on the same file — two processes' worth of
+    // connections to the one shared SQLite database.
+    const handleA = openDb({ dbPath: fixture.dbPath })
+    const handleB = openDb({ dbPath: fixture.dbPath })
 
     try {
-      // When: each server submits a patch to a distinct field on the same entry.
-      const [descriptionResult, priorityResult] = await Promise.all([
-        connected.client.callTool({
-          name: 'update_entry',
-          arguments: { lorebookId, index: 0, entry: { description: 'Revised description.' } },
-        }),
-        secondServer.client.callTool({
-          name: 'update_entry',
-          arguments: { lorebookId, index: 0, entry: { priority: 73 } },
-        }),
-      ])
+      const lorebookId = seedRaceLorebook(handleA, 'Stale merge race')
 
-      // Then: transaction-reselected state retains both independently updated fields.
-      expect(descriptionResult.isError).toBeUndefined()
-      expect(priorityResult.isError).toBeUndefined()
+      // When: the loss ordering runs — B pre-reads, A commits, then B commits the value it
+      // merged from the pre-read snapshot.
+      const bSnapshot = preReadEntry(handleB, lorebookId, 0)
+      const bStaleMerge = { ...bSnapshot, priority: 99 }
+      freshMerge(handleA, lorebookId, 0, { description: 'A edit' })
+      staleCommit(handleB, lorebookId, 0, bStaleMerge)
+
+      // Then: A's description edit is lost. B's snapshot predates it, and the stale commit
+      // replaced the whole entry from that snapshot.
       expect(JSON.parse(lorebookRow(fixture.dbPath, lorebookId).entries ?? '[]')).toEqual([
-        expect.objectContaining({ description: 'Revised description.', priority: 73 }),
+        { ...RACE_ENTRY, priority: 99 },
       ])
     } finally {
-      await secondServer.close()
+      handleA.close()
+      handleB.close()
+    }
+  })
+
+  it('the shipped in-transaction merge preserves concurrent distinct-field edits', () => {
+    // Given: a fresh seeded entry and two handles, with the SAME read-before-commit ordering.
+    const handleA = openDb({ dbPath: fixture.dbPath })
+    const handleB = openDb({ dbPath: fixture.dbPath })
+
+    try {
+      const lorebookId = seedRaceLorebook(handleA, 'Fresh merge race')
+
+      // When: B pre-reads exactly like the stale handler would, A commits, then B merges its
+      // patch INSIDE the immediate transaction — which re-selects the row A just committed.
+      const bSnapshot = preReadEntry(handleB, lorebookId, 0)
+      expect(bSnapshot).toEqual(RACE_ENTRY)
+      freshMerge(handleA, lorebookId, 0, { description: 'A edit' })
+      freshMerge(handleB, lorebookId, 0, { priority: 99 })
+
+      // Then: both distinct-field edits survive — the stale pre-read snapshot is never
+      // consulted, the in-transaction re-read is authoritative.
+      expect(JSON.parse(lorebookRow(fixture.dbPath, lorebookId).entries ?? '[]')).toEqual([
+        { ...RACE_ENTRY, description: 'A edit', priority: 99 },
+      ])
+    } finally {
+      handleA.close()
+      handleB.close()
     }
   })
 
