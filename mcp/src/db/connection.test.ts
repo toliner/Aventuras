@@ -1,5 +1,6 @@
 import { existsSync, rmSync } from 'node:fs'
 
+import { default as Database } from 'better-sqlite3'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { openDb, openForMode, withDb } from './connection.js'
@@ -34,7 +35,7 @@ describe('database connections', () => {
     },
   )
 
-  it('allows a readonly connection to select from a DELETE-journal database', () => {
+  it('allows a readonly connection to select but not write to a DELETE-journal database', () => {
     // Given
     const fixture = createMigratedDb()
     fixtureDirectories.push(fixture.dir)
@@ -46,6 +47,18 @@ describe('database connections', () => {
     // Then
     try {
       expect(db.prepare('SELECT 1').pluck().get()).toBe(1)
+      const write = (): void => {
+        db.prepare(
+          'INSERT INTO vault_tags (id, name, type, color, created_at) VALUES (?, ?, ?, ?, ?)',
+        ).run('readonly-tag', 'Readonly', 'character', '#000000', 1)
+      }
+      expect(write).toThrow(Database.SqliteError)
+      try {
+        write()
+      } catch (error) {
+        if (!(error instanceof Database.SqliteError)) throw error
+        expect(error.code).toBe('SQLITE_READONLY')
+      }
     } finally {
       db.close()
     }

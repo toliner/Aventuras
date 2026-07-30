@@ -6,7 +6,7 @@ import {
   lorebookRepository,
   mergeEntries,
   removeEntry,
-  updateEntry,
+  withEntries,
 } from '../domain/repositories.js'
 import type { VaultLorebook, VaultLorebookEntry } from '../domain/types.js'
 import type { ServerContext } from '../server.js'
@@ -32,10 +32,14 @@ function lorebookForEntry(
   return lorebook
 }
 
-function entryAt(lorebook: VaultLorebook, index: number): VaultLorebookEntry {
-  const entry = lorebook.entries[index]
+function entryAt(
+  entries: readonly VaultLorebookEntry[],
+  lorebookId: string,
+  index: number,
+): VaultLorebookEntry {
+  const entry = entries[index]
   if (entry === undefined) {
-    throw new ToolInputError(`Entry index ${index} is out of range for lorebook ${lorebook.id}.`)
+    throw new ToolInputError(`Entry index ${index} is out of range for lorebook ${lorebookId}.`)
   }
   return entry
 }
@@ -79,11 +83,20 @@ export function registerLorebookEntryWriteTools(server: McpServer, ctx: ServerCo
         if (!Object.values(entry).some((value) => value !== undefined)) {
           throw new ToolInputError('Provide at least one entry field to update.')
         }
-        const lorebook = lorebookForEntry(db, lorebookId)
-        const updatedEntry = { ...entryAt(lorebook, index), ...entry }
-        updateEntry(db, lorebookId, { index, entry: updatedEntry })
+        const updatedEntry: { entry: VaultLorebookEntry | null } = { entry: null }
+        withEntries(db, lorebookId, (entries) => {
+          const currentEntry = entryAt(entries, lorebookId, index)
+          const mergedEntry = { ...currentEntry, ...entry }
+          entries[index] = mergedEntry
+          updatedEntry.entry = mergedEntry
+        })
+        if (updatedEntry.entry === null) {
+          throw new ToolInputError(
+            `Entry index ${index} is out of range for lorebook ${lorebookId}.`,
+          )
+        }
         stampEntryMutation(db, lorebookId)
-        return { success: true, id: lorebookId, index, entry: updatedEntry }
+        return { success: true, id: lorebookId, index, entry: updatedEntry.entry }
       }),
   )
 
@@ -97,7 +110,8 @@ export function registerLorebookEntryWriteTools(server: McpServer, ctx: ServerCo
     },
     ({ lorebookId, index }) =>
       runTool(ctx, (db) => {
-        const name = entryAt(lorebookForEntry(db, lorebookId), index).name
+        const lorebook = lorebookForEntry(db, lorebookId)
+        const name = entryAt(lorebook.entries, lorebookId, index).name
         removeEntry(db, lorebookId, index)
         stampEntryMutation(db, lorebookId)
         return { success: true, id: lorebookId, index, name, deleted: true }
@@ -108,14 +122,15 @@ export function registerLorebookEntryWriteTools(server: McpServer, ctx: ServerCo
     'merge_entries',
     {
       title: 'Merge lorebook entries',
-      description: 'Replace two or more indexed entries with one merged entry at the lowest index.',
+      description:
+        'Replace two or more indexed entries with one merged entry at the lowest index. The replaced entries are permanently removed and cannot be recovered.',
       inputSchema: entryMergeInputSchema,
       annotations: { destructiveHint: true },
     },
     ({ lorebookId, indices, entry }) =>
       runTool(ctx, (db) => {
         const lorebook = lorebookForEntry(db, lorebookId)
-        const mergedFrom = indices.map((index) => entryAt(lorebook, index).name)
+        const mergedFrom = indices.map((index) => entryAt(lorebook.entries, lorebookId, index).name)
         mergeEntries(db, lorebookId, { indices, entry })
         stampEntryMutation(db, lorebookId)
         return { success: true, mergedIndex: Math.min(...indices), mergedFrom }

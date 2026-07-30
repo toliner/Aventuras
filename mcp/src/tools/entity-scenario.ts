@@ -7,10 +7,9 @@ import {
   removeNpc,
   scenarioRepository,
   stampCreate,
-  stampUpdate,
   updateNpc,
 } from '../domain/repositories.js'
-import type { VaultScenario, VaultScenarioNpc } from '../domain/types.js'
+import type { VaultScenario } from '../domain/types.js'
 import type { ServerContext } from '../server.js'
 import {
   npcAddInputSchema,
@@ -20,16 +19,15 @@ import {
   scenarioDeleteInputSchema,
   scenarioUpdateInputSchema,
 } from './entities-inputs.js'
+import { mergeProvenanceMetadata } from './lorebook-metadata.js'
 import { runTool, scenarioSummary } from './read-result.js'
 
 type ScenarioUpdate = {
   readonly name?: string
   readonly description?: string | null
   readonly settingSeed?: string
-  readonly npcs?: VaultScenarioNpc[]
   readonly primaryCharacterName?: string
   readonly firstMessage?: string | null
-  readonly alternateGreetings?: string[]
   readonly tags?: string[]
   readonly favorite?: boolean
   readonly metadata?: Record<string, unknown>
@@ -40,18 +38,25 @@ function scenarioPatch(input: ScenarioUpdate, existing: VaultScenario) {
     ...(input.name === undefined ? {} : { name: input.name }),
     ...(input.description === undefined ? {} : { description: input.description }),
     ...(input.settingSeed === undefined ? {} : { settingSeed: input.settingSeed }),
-    ...(input.npcs === undefined ? {} : { npcs: input.npcs }),
     ...(input.primaryCharacterName === undefined
       ? {}
       : { primaryCharacterName: input.primaryCharacterName }),
     ...(input.firstMessage === undefined ? {} : { firstMessage: input.firstMessage }),
-    ...(input.alternateGreetings === undefined
-      ? {}
-      : { alternateGreetings: input.alternateGreetings }),
     ...(input.tags === undefined ? {} : { tags: input.tags }),
     ...(input.favorite === undefined ? {} : { favorite: input.favorite }),
-    metadata: stampUpdate({ ...(existing.metadata ?? {}), ...(input.metadata ?? {}) }),
+    metadata: mergeProvenanceMetadata(existing.metadata, input.metadata ?? {}),
   }
+}
+
+function stampScenarioNpcMutation(
+  db: Parameters<typeof scenarioRepository.getById>[0],
+  scenarioId: string,
+): void {
+  const scenario = scenarioRepository.getById(db, scenarioId)
+  if (scenario === null) return
+  scenarioRepository.updatePartial(db, scenarioId, {
+    metadata: mergeProvenanceMetadata(scenario.metadata, {}),
+  })
 }
 
 export function registerScenarioWriteTools(server: McpServer, ctx: ServerContext): void {
@@ -98,7 +103,8 @@ export function registerScenarioWriteTools(server: McpServer, ctx: ServerContext
     'update_scenario',
     {
       title: 'Update scenario',
-      description: 'Update supplied scenario fields and retain MCP provenance.',
+      description:
+        'Update supplied scenario fields and retain MCP provenance. Manage NPCs with add_scenario_npc, update_scenario_npc, and remove_scenario_npc; alternate greetings are set at creation.',
       inputSchema: scenarioUpdateInputSchema,
     },
     (input) =>
@@ -143,6 +149,7 @@ export function registerScenarioWriteTools(server: McpServer, ctx: ServerContext
     ({ scenarioId, npc }) =>
       runTool(ctx, (db) => {
         appendNpc(db, scenarioId, npc)
+        stampScenarioNpcMutation(db, scenarioId)
         return { success: true, id: scenarioId, npc }
       }),
   )
@@ -157,6 +164,7 @@ export function registerScenarioWriteTools(server: McpServer, ctx: ServerContext
     ({ scenarioId, index, npc }) =>
       runTool(ctx, (db) => {
         updateNpc(db, scenarioId, { index, npc })
+        stampScenarioNpcMutation(db, scenarioId)
         return { success: true, id: scenarioId, index, npc }
       }),
   )
@@ -172,6 +180,7 @@ export function registerScenarioWriteTools(server: McpServer, ctx: ServerContext
     ({ scenarioId, index }) =>
       runTool(ctx, (db) => {
         removeNpc(db, scenarioId, index)
+        stampScenarioNpcMutation(db, scenarioId)
         return { success: true, id: scenarioId, index, deleted: true }
       }),
   )

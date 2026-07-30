@@ -47,10 +47,8 @@ const characterFields = {
 const scenarioFields = {
   description: z.string().nullable().optional(),
   settingSeed: z.string().min(1).optional(),
-  npcs: z.array(npcSchema).optional(),
   primaryCharacterName: z.string().optional(),
   firstMessage: z.string().nullable().optional(),
-  alternateGreetings: z.array(z.string()).optional(),
   tags: z.array(z.string()).optional(),
   favorite: z.boolean().optional(),
 }

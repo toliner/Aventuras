@@ -22,13 +22,21 @@ export function createLorebookMetadata(): VaultLorebookMetadata {
   return { ...emptyLorebookMetadata(), ...stampCreate(undefined) }
 }
 
+export function mergeProvenanceMetadata(
+  existing: Record<string, unknown> | null,
+  providedMetadata: Record<string, unknown>,
+): Record<string, unknown> {
+  const mergedMetadata = { ...(existing ?? {}), ...providedMetadata }
+  return { ...mergedMetadata, ...stampUpdate(mergedMetadata) }
+}
+
 export function updateLorebookMetadata(
   existing: VaultLorebookMetadata | null,
   providedMetadata: Record<string, unknown>,
 ): VaultLorebookMetadata {
   // The app database permits arbitrary metadata JSON, so this is the typed boundary.
-  return stampUpdate({
-    ...(existing ?? emptyLorebookMetadata()),
-    ...providedMetadata,
-  }) as VaultLorebookMetadata
+  return mergeProvenanceMetadata(
+    existing ?? emptyLorebookMetadata(),
+    providedMetadata,
+  ) as VaultLorebookMetadata
 }

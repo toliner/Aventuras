@@ -1,7 +1,7 @@
 import { default as Database } from 'better-sqlite3'
 import { type ToolCallback } from '@modelcontextprotocol/sdk/server/mcp.js'
 
-import { withDb, type DatabaseHandle } from '../db/connection.js'
+import { DatabaseOpenError, withDb, type DatabaseHandle } from '../db/connection.js'
 import { ToolInputError, VaultDataError } from '../domain/errors.js'
 import type {
   EntryType,
@@ -14,6 +14,8 @@ import type { ServerContext } from '../server.js'
 
 type CountRow = { readonly count: number }
 type ToolResult = Awaited<ReturnType<ToolCallback>>
+
+let warnedAboutToolEnforcedReadonly = false
 
 function toolSuccess(payload: unknown): ToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(payload) }] }
@@ -48,7 +50,22 @@ function toolError(error: unknown): ToolResult {
 
 export function runTool<T>(ctx: ServerContext, work: (db: DatabaseHandle) => T): ToolResult {
   try {
-    return toolSuccess(withDb({ dbPath: ctx.dbPath }, work))
+    if (!ctx.readOnly) {
+      return toolSuccess(withDb({ dbPath: ctx.dbPath }, work))
+    }
+    try {
+      return toolSuccess(withDb({ dbPath: ctx.dbPath, readOnlyAttempt: true }, work))
+    } catch (error) {
+      if (!(error instanceof DatabaseOpenError) || error.code !== 'SQLITE_CANTOPEN') {
+        throw error
+      }
+      // WAL sidecars absent: read-only is enforced at the tool layer; per-call re-warning floods stderr.
+      if (!warnedAboutToolEnforcedReadonly) {
+        console.warn('WAL sidecars are missing; read-only is enforced at the tool layer.')
+        warnedAboutToolEnforcedReadonly = true
+      }
+      return toolSuccess(withDb({ dbPath: ctx.dbPath }, work))
+    }
   } catch (error) {
     return toolError(error)
   }

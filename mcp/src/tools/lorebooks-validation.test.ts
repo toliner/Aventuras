@@ -151,6 +151,47 @@ describe('MCP lorebook write tool validation and concurrency', () => {
     )
   })
 
+  it('merges concurrent partial entry updates from separate server connections', async () => {
+    // Given: one entry and a second in-process server with its own per-call connections.
+    const lorebookId = requiredString(
+      textPayload(
+        await connected.client.callTool({
+          name: 'create_lorebook',
+          arguments: { name: 'Concurrent entry patches' },
+        }),
+      ),
+      'id',
+    )
+    await connected.client.callTool({
+      name: 'create_entry',
+      arguments: { lorebookId, entry: entry('Original') },
+    })
+    const secondServer = await connectServer(fixture.dbPath, false)
+
+    try {
+      // When: each server submits a patch to a distinct field on the same entry.
+      const [descriptionResult, priorityResult] = await Promise.all([
+        connected.client.callTool({
+          name: 'update_entry',
+          arguments: { lorebookId, index: 0, entry: { description: 'Revised description.' } },
+        }),
+        secondServer.client.callTool({
+          name: 'update_entry',
+          arguments: { lorebookId, index: 0, entry: { priority: 73 } },
+        }),
+      ])
+
+      // Then: transaction-reselected state retains both independently updated fields.
+      expect(descriptionResult.isError).toBeUndefined()
+      expect(priorityResult.isError).toBeUndefined()
+      expect(JSON.parse(lorebookRow(fixture.dbPath, lorebookId).entries ?? '[]')).toEqual([
+        expect.objectContaining({ description: 'Revised description.', priority: 73 }),
+      ])
+    } finally {
+      await secondServer.close()
+    }
+  })
+
   it('exposes exactly the completed 29/13 registry with destructive hints', async () => {
     // Given: read-write and read-only servers for the same vault.
     const readOnly = await connectServer(fixture.dbPath, true)
@@ -169,6 +210,9 @@ describe('MCP lorebook write tool validation and concurrency', () => {
           readWriteTools.find((tool) => tool.name === name)?.annotations?.destructiveHint,
         ).toBe(true)
       }
+      expect(readWriteTools.find((tool) => tool.name === 'merge_entries')?.description).toContain(
+        'permanently',
+      )
     } finally {
       await readOnly.close()
     }

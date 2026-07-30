@@ -5,7 +5,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { openDb } from './db/connection.js'
 import { characterRepository, lorebookRepository } from './domain/repositories.js'
 import { buildServer } from './server.js'
-import { cleanupDb, createMigratedDb, type MigratedDbFixture } from './test/fixture.js'
+import {
+  cleanupDb,
+  createMigratedDb,
+  setJournalMode,
+  type MigratedDbFixture,
+} from './test/fixture.js'
 import { RO_TOOL_NAMES } from './tools/index.js'
 
 type ConnectedServer = {
@@ -84,6 +89,7 @@ describe('MCP read-only server', () => {
     } finally {
       db.close()
     }
+    setJournalMode(fixture.dbPath, 'DELETE')
     connected = await connectReadOnlyServer(fixture.dbPath)
   })
 

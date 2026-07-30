@@ -10,7 +10,12 @@ export type ConnectedServer = {
 }
 
 type CharacterRow = { readonly source: string; readonly metadata: string | null }
-type ScenarioRow = { readonly source: string; readonly metadata: string | null }
+type ScenarioRow = {
+  readonly source: string
+  readonly metadata: string | null
+  readonly npcs: string | null
+  readonly alternateGreetings: string | null
+}
 type NpcsRow = { readonly npcs: string | null }
 type CountRow = { readonly count: number }
 
@@ -77,7 +82,10 @@ export function scenarioRow(dbPath: string, id: string): ScenarioRow {
   const db = openDb({ dbPath })
   try {
     const row = db
-      .prepare<[string], ScenarioRow>('SELECT source, metadata FROM scenario_vault WHERE id = ?')
+      .prepare<
+        [string],
+        ScenarioRow
+      >('SELECT source, metadata, npcs, alternate_greetings AS alternateGreetings FROM scenario_vault WHERE id = ?')
       .get(id)
     if (row === undefined) throw new Error(`Scenario ${id} was not found in raw SQL.`)
     return row

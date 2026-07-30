@@ -6,6 +6,7 @@ import {
   connectServer,
   requiredString,
   scenarioNpcs,
+  scenarioRow,
   textPayload,
   type ConnectedServer,
 } from './entities.test-support.js'
@@ -159,6 +160,94 @@ describe('MCP entity write tools', () => {
     expect(JSON.parse(scenarioNpcs(fixture.dbPath, scenarioId) ?? '[]')).toEqual([
       npc('Two replacement'),
       npc('Three'),
+    ])
+  })
+
+  it('stamps MCP provenance after every scenario NPC mutation', async () => {
+    // Given: an MCP-created scenario and two valid NPC values.
+    const scenarioId = requiredString(
+      textPayload(
+        await connected.client.callTool({
+          name: 'create_scenario',
+          arguments: { name: 'NPC provenance scenario', settingSeed: 'A lighthouse.' },
+        }),
+      ),
+      'id',
+    )
+    const npc = (name: string) => ({
+      name,
+      role: 'watcher',
+      description: `${name} description`,
+      relationship: 'ally',
+      traits: [name],
+    })
+
+    // When: each index-addressed NPC mutation runs in turn.
+    await connected.client.callTool({
+      name: 'add_scenario_npc',
+      arguments: { scenarioId, npc: npc('One') },
+    })
+    const afterAdd = JSON.parse(scenarioRow(fixture.dbPath, scenarioId).metadata ?? '{}')
+    await connected.client.callTool({
+      name: 'update_scenario_npc',
+      arguments: { scenarioId, index: 0, npc: npc('Two') },
+    })
+    const afterUpdate = JSON.parse(scenarioRow(fixture.dbPath, scenarioId).metadata ?? '{}')
+    await connected.client.callTool({
+      name: 'remove_scenario_npc',
+      arguments: { scenarioId, index: 0 },
+    })
+    const afterRemove = JSON.parse(scenarioRow(fixture.dbPath, scenarioId).metadata ?? '{}')
+
+    // Then: every mutation preserves creation provenance and records the MCP editor.
+    for (const metadata of [afterAdd, afterUpdate, afterRemove]) {
+      expect(metadata).toMatchObject({
+        createdBy: 'aventuras-mcp',
+        lastEditedBy: 'aventuras-mcp',
+      })
+    }
+  })
+
+  it('strips scenario JSON-array fields from update_scenario requests', async () => {
+    // Given: a scenario whose creation-time arrays have known values.
+    const originalNpc = {
+      name: 'Keeper',
+      role: 'watcher',
+      description: 'Guards the archive.',
+      relationship: 'ally',
+      traits: ['patient'],
+    }
+    const scenarioId = requiredString(
+      textPayload(
+        await connected.client.callTool({
+          name: 'create_scenario',
+          arguments: {
+            name: 'Creation-only arrays',
+            settingSeed: 'An archive.',
+            npcs: [originalNpc],
+            alternateGreetings: ['Welcome, archivist.'],
+          },
+        }),
+      ),
+      'id',
+    )
+
+    // When: update_scenario receives fields that only creation accepts.
+    const result = await connected.client.callTool({
+      name: 'update_scenario',
+      arguments: {
+        scenarioId,
+        description: 'Updated without replacing arrays.',
+        npcs: [],
+        alternateGreetings: ['This must be ignored.'],
+      },
+    })
+
+    // Then: Zod drops both JSON-array keys before the update handler runs.
+    expect(result.isError).toBeUndefined()
+    expect(JSON.parse(scenarioRow(fixture.dbPath, scenarioId).npcs ?? '[]')).toEqual([originalNpc])
+    expect(JSON.parse(scenarioRow(fixture.dbPath, scenarioId).alternateGreetings ?? '[]')).toEqual([
+      'Welcome, archivist.',
     ])
   })
 

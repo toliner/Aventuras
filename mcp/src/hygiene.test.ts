@@ -89,7 +89,7 @@ describe('repository hygiene gates', () => {
     const transcript = await runHygieneScript()
 
     // Then: every recorded gate reports a zero exit status.
-    process.stdout.write(transcript)
+    console.warn(transcript)
     for (const line of expectedGateLines) {
       expect(transcript).toContain(line)
     }

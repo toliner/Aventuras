@@ -60,7 +60,6 @@ function sidecarsAreMissing(dbPath: string): boolean {
 }
 
 function openWithToolEnforcedReadonly(dbPath: string): OpenForModeResult {
-  console.warn('WAL sidecars are missing; read-only is enforced at the tool layer.')
   return { db: openDb({ dbPath }), readonlyEnforcedBy: 'tools' }
 }
 
@@ -73,6 +72,15 @@ export function openDb(options: OpenDbOptions): DatabaseHandle {
       readonly: !!options.readOnlyAttempt,
     })
     db.pragma('foreign_keys = ON')
+    if (
+      options.readOnlyAttempt &&
+      sidecarsAreMissing(options.dbPath) &&
+      journalMode(db) === 'wal'
+    ) {
+      throw Object.assign(new Error('WAL sidecars are unavailable for a read-only connection.'), {
+        code: 'SQLITE_CANTOPEN',
+      })
+    }
     return withJournalMode(db)
   } catch (error) {
     db?.close()
