@@ -10,21 +10,57 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 
 import { RO_TOOL_NAMES } from './tools/index.js'
-import { cleanupDb, createMigratedDb, setJournalMode, type MigratedDbFixture } from './test/fixture.js'
+import {
+  cleanupDb,
+  createMigratedDb,
+  setJournalMode,
+  type MigratedDbFixture,
+} from './test/fixture.js'
 
-type ExitObserver = { readonly once: (event: 'exit', listener: (code: number | null) => void) => unknown }
-type ConnectedServer = { readonly client: Client; readonly transport: StdioClientTransport; readonly exit: Promise<number | null> }
-type SpawnResult = { readonly code: number | null; readonly stdout: string; readonly stderr: string }
-type ToolRequest<T extends z.ZodType> = { readonly name: string; readonly arguments?: Record<string, unknown>; readonly schema: T }
+type ExitObserver = {
+  readonly once: (event: 'exit', listener: (code: number | null) => void) => unknown
+}
+type ConnectedServer = {
+  readonly client: Client
+  readonly transport: StdioClientTransport
+  readonly exit: Promise<number | null>
+}
+type SpawnResult = {
+  readonly code: number | null
+  readonly stdout: string
+  readonly stderr: string
+}
+type ToolRequest<T extends z.ZodType> = {
+  readonly name: string
+  readonly arguments?: Record<string, unknown>
+  readonly schema: T
+}
 
 const mcpRoot = resolve(import.meta.dirname, '..')
 const temporaryDirectories: string[] = []
 const liveServers = new Set<ConnectedServer>()
 const successSchema = z.object({ success: z.literal(true) })
 const entitySchema = successSchema.extend({ id: z.string().min(1) })
-const infoSchema = z.object({ readonly: z.boolean(), journalMode: z.string(), counts: z.object({ characters: z.number().int(), lorebooks: z.number().int(), lorebookEntries: z.number().int(), scenarios: z.number().int(), scenarioNpcs: z.number().int(), tags: z.number().int() }) })
-const characterListSchema = z.object({ total: z.number().int(), characters: z.array(z.object({ name: z.string(), favorite: z.boolean() })) })
-const entriesSchema = z.object({ total: z.number().int(), entries: z.array(z.object({ index: z.number().int(), name: z.string() })) })
+const infoSchema = z.object({
+  readonly: z.boolean(),
+  journalMode: z.string(),
+  counts: z.object({
+    characters: z.number().int(),
+    lorebooks: z.number().int(),
+    lorebookEntries: z.number().int(),
+    scenarios: z.number().int(),
+    scenarioNpcs: z.number().int(),
+    tags: z.number().int(),
+  }),
+})
+const characterListSchema = z.object({
+  total: z.number().int(),
+  characters: z.array(z.object({ name: z.string(), favorite: z.boolean() })),
+})
+const entriesSchema = z.object({
+  total: z.number().int(),
+  entries: z.array(z.object({ index: z.number().int(), name: z.string() })),
+})
 const toolErrorSchema = z.object({
   isError: z.literal(true),
   content: z.array(z.object({ type: z.literal('text'), text: z.string() })).min(1),
@@ -103,11 +139,15 @@ async function call<T extends z.ZodType>(
 }
 
 function spawnServer(args: readonly string[], env: Record<string, string>): Promise<SpawnResult> {
-  const child: ChildProcessWithoutNullStreams = spawn(process.execPath, ['dist/index.js', ...args], {
-    cwd: mcpRoot,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
+  const child: ChildProcessWithoutNullStreams = spawn(
+    process.execPath,
+    ['dist/index.js', ...args],
+    {
+      cwd: mcpRoot,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  )
   let stdout = ''
   let stderr = ''
   child.stdout.setEncoding('utf8')
@@ -143,7 +183,8 @@ describe('compiled stdio server end to end', () => {
   afterAll(() => {
     cleanupDb(writableFixture.dir)
     cleanupDb(deleteJournalFixture.dir)
-    for (const directory of temporaryDirectories) rmSync(directory, { recursive: true, force: true })
+    for (const directory of temporaryDirectories)
+      rmSync(directory, { recursive: true, force: true })
   })
 
   it('drives the read-write tool surface and persists its side effects', async () => {
@@ -179,10 +220,30 @@ describe('compiled stdio server end to end', () => {
       schema: entitySchema,
     })
     for (const entry of [
-      { name: 'First Age', type: 'event', description: 'The first age.', keywords: ['first'], aliases: [], injectionMode: 'keyword', priority: 10 },
-      { name: 'Second Age', type: 'event', description: 'The second age.', keywords: ['second'], aliases: [], injectionMode: 'keyword', priority: 10 },
+      {
+        name: 'First Age',
+        type: 'event',
+        description: 'The first age.',
+        keywords: ['first'],
+        aliases: [],
+        injectionMode: 'keyword',
+        priority: 10,
+      },
+      {
+        name: 'Second Age',
+        type: 'event',
+        description: 'The second age.',
+        keywords: ['second'],
+        aliases: [],
+        injectionMode: 'keyword',
+        priority: 10,
+      },
     ]) {
-      await call(server, { name: 'create_entry', arguments: { lorebookId: lorebook.id, entry }, schema: successSchema })
+      await call(server, {
+        name: 'create_entry',
+        arguments: { lorebookId: lorebook.id, entry },
+        schema: successSchema,
+      })
     }
     const scenario = await call(server, {
       name: 'create_scenario',
@@ -191,28 +252,76 @@ describe('compiled stdio server end to end', () => {
     })
     await call(server, {
       name: 'add_scenario_npc',
-      arguments: { scenarioId: scenario.id, npc: { name: 'Guide', role: 'guide', description: 'Knows the road.', relationship: 'ally', traits: ['calm'] } },
+      arguments: {
+        scenarioId: scenario.id,
+        npc: {
+          name: 'Guide',
+          role: 'guide',
+          description: 'Knows the road.',
+          relationship: 'ally',
+          traits: ['calm'],
+        },
+      },
       schema: successSchema,
     })
     const populatedInfo = await call(server, { name: 'vault_info', schema: infoSchema })
-    expect(populatedInfo.counts).toEqual({ characters: 2, lorebooks: 1, lorebookEntries: 2, scenarios: 1, scenarioNpcs: 1, tags: 5 })
-    const search = await call(server, { name: 'search_characters', arguments: { query: 'ronic' }, schema: characterListSchema })
+    expect(populatedInfo.counts).toEqual({
+      characters: 2,
+      lorebooks: 1,
+      lorebookEntries: 2,
+      scenarios: 1,
+      scenarioNpcs: 1,
+      tags: 5,
+    })
+    const search = await call(server, {
+      name: 'search_characters',
+      arguments: { query: 'ronic' },
+      schema: characterListSchema,
+    })
     expect(search.total).toBe(1)
     expect(search.characters[0]?.name).toBe('Aster')
 
     const db = new Database(writableFixture.dbPath, { fileMustExist: true })
     try {
-      const beforeUpdate = sourceRowSchema.parse(db.prepare('SELECT source, updated_at FROM character_vault WHERE id = ?').get(brin.id))
-      await call(server, { name: 'update_character', arguments: { characterId: brin.id, favorite: true }, schema: entitySchema })
-      const afterUpdate = sourceRowSchema.parse(db.prepare('SELECT source, updated_at FROM character_vault WHERE id = ?').get(brin.id))
+      const beforeUpdate = sourceRowSchema.parse(
+        db.prepare('SELECT source, updated_at FROM character_vault WHERE id = ?').get(brin.id),
+      )
+      await call(server, {
+        name: 'update_character',
+        arguments: { characterId: brin.id, favorite: true },
+        schema: entitySchema,
+      })
+      const afterUpdate = sourceRowSchema.parse(
+        db.prepare('SELECT source, updated_at FROM character_vault WHERE id = ?').get(brin.id),
+      )
       const ordered = await call(server, { name: 'list_characters', schema: characterListSchema })
       await call(server, {
         name: 'merge_entries',
-        arguments: { lorebookId: lorebook.id, indices: [1, 0], entry: { name: 'Merged Ages', type: 'event', description: 'The merged ages.', keywords: [], aliases: [], injectionMode: 'always', priority: 10 } },
+        arguments: {
+          lorebookId: lorebook.id,
+          indices: [1, 0],
+          entry: {
+            name: 'Merged Ages',
+            type: 'event',
+            description: 'The merged ages.',
+            keywords: [],
+            aliases: [],
+            injectionMode: 'always',
+            priority: 10,
+          },
+        },
         schema: successSchema,
       })
-      const entries = await call(server, { name: 'list_entries', arguments: { lorebookId: lorebook.id }, schema: entriesSchema })
-      await call(server, { name: 'delete_character', arguments: { characterId: aster.id }, schema: successSchema })
+      const entries = await call(server, {
+        name: 'list_entries',
+        arguments: { lorebookId: lorebook.id },
+        schema: entriesSchema,
+      })
+      await call(server, {
+        name: 'delete_character',
+        arguments: { characterId: aster.id },
+        schema: successSchema,
+      })
       const finalInfo = await call(server, { name: 'vault_info', schema: infoSchema })
 
       // Then: listing, merge placement, counters, provenance, tags, and timestamps all reflect the writes.
@@ -221,12 +330,37 @@ describe('compiled stdio server end to end', () => {
       expect(ordered.characters[0]?.favorite).toBe(true)
       expect(entries.total).toBe(1)
       expect(entries.entries).toEqual([{ index: 0, name: 'Merged Ages' }])
-      expect(finalInfo.counts).toEqual({ characters: 1, lorebooks: 1, lorebookEntries: 1, scenarios: 1, scenarioNpcs: 1, tags: 5 })
-      expect(sourceRowSchema.parse(db.prepare('SELECT source, updated_at FROM lorebook_vault WHERE id = ?').get(lorebook.id)).source).toBe('mcp')
-      expect(sourceRowSchema.parse(db.prepare('SELECT source, updated_at FROM scenario_vault WHERE id = ?').get(scenario.id)).source).toBe('mcp')
-      expect(tagRowsSchema.parse(db.prepare('SELECT name, type FROM vault_tags ORDER BY name, type').all())).toEqual(expect.arrayContaining([
-        { name: 'ally', type: 'character' }, { name: 'archive', type: 'lorebook' }, { name: 'chronicle', type: 'character' }, { name: 'journey', type: 'scenario' }, { name: 'scout', type: 'character' },
-      ]))
+      expect(finalInfo.counts).toEqual({
+        characters: 1,
+        lorebooks: 1,
+        lorebookEntries: 1,
+        scenarios: 1,
+        scenarioNpcs: 1,
+        tags: 5,
+      })
+      expect(
+        sourceRowSchema.parse(
+          db.prepare('SELECT source, updated_at FROM lorebook_vault WHERE id = ?').get(lorebook.id),
+        ).source,
+      ).toBe('mcp')
+      expect(
+        sourceRowSchema.parse(
+          db.prepare('SELECT source, updated_at FROM scenario_vault WHERE id = ?').get(scenario.id),
+        ).source,
+      ).toBe('mcp')
+      expect(
+        tagRowsSchema.parse(
+          db.prepare('SELECT name, type FROM vault_tags ORDER BY name, type').all(),
+        ),
+      ).toEqual(
+        expect.arrayContaining([
+          { name: 'ally', type: 'character' },
+          { name: 'archive', type: 'lorebook' },
+          { name: 'chronicle', type: 'character' },
+          { name: 'journey', type: 'scenario' },
+          { name: 'scout', type: 'character' },
+        ]),
+      )
     } finally {
       db.close()
     }
@@ -239,7 +373,9 @@ describe('compiled stdio server end to end', () => {
     const tools = await server.client.listTools()
 
     // When: the client attempts an unregistered write tool then performs a read.
-    const writeError = toolErrorSchema.parse(await server.client.callTool({ name: 'create_character', arguments: { name: 'Blocked' } }))
+    const writeError = toolErrorSchema.parse(
+      await server.client.callTool({ name: 'create_character', arguments: { name: 'Blocked' } }),
+    )
     const info = await call(server, { name: 'vault_info', schema: infoSchema })
 
     // Then: the registry is exact and the failed protocol call does not crash the child.
@@ -257,7 +393,11 @@ describe('compiled stdio server end to end', () => {
 
     // When: the server reports diagnostics and completes a write roundtrip.
     const before = await call(server, { name: 'vault_info', schema: infoSchema })
-    await call(server, { name: 'create_character', arguments: { name: 'Delete Journal' }, schema: entitySchema })
+    await call(server, {
+      name: 'create_character',
+      arguments: { name: 'Delete Journal' },
+      schema: entitySchema,
+    })
     const after = await call(server, { name: 'vault_info', schema: infoSchema })
 
     // Then: journal detection is lowercase DELETE and writes do not depend on WAL sidecars.

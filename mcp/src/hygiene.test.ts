@@ -83,19 +83,15 @@ function runHygieneScript(): Promise<string> {
 }
 
 describe('repository hygiene gates', () => {
-  it(
-    'records every repository gate as successful',
-    async () => {
-      // Given: the executable gate script and built MCP distribution.
-      // When: all package and repository hygiene gates run in sequence.
-      const transcript = await runHygieneScript()
+  it('records every repository gate as successful', async () => {
+    // Given: the executable gate script and built MCP distribution.
+    // When: all package and repository hygiene gates run in sequence.
+    const transcript = await runHygieneScript()
 
-      // Then: every recorded gate reports a zero exit status.
-      process.stdout.write(transcript)
-      for (const line of expectedGateLines) {
-        expect(transcript).toContain(line)
-      }
-    },
-    120_000,
-  )
+    // Then: every recorded gate reports a zero exit status.
+    process.stdout.write(transcript)
+    for (const line of expectedGateLines) {
+      expect(transcript).toContain(line)
+    }
+  }, 120_000)
 })
