@@ -114,15 +114,22 @@
   let exportEntity = $state<VaultLorebook | VaultCharacter | VaultScenario | null>(null)
   let exportEntityType = $state<'lorebook' | 'character' | 'scenario' | null>(null)
   let vaultPollTimer: NodeJS.Timeout | undefined
+  let destroyed = false
 
   onMount(() => {
     void (async () => {
-      const { rows } = await database.rawQuery(VAULT_FINGERPRINT_SQL)
-      let lastFingerprint = rows[0] as VaultFingerprint
+      let lastFingerprint: VaultFingerprint | null = null
+      try {
+        const { rows } = await database.rawQuery(VAULT_FINGERPRINT_SQL)
+        lastFingerprint = rows[0] as VaultFingerprint
+      } catch (error) {
+        console.error('Vault watcher failed to seed its fingerprint.', error)
+      }
+      if (destroyed) return
       let polling = false
 
       vaultPollTimer = setInterval(async () => {
-        if (document.hidden) return
+        if (destroyed || document.hidden) return
         if (
           anyVaultModalOpen({
             showCharForm,
@@ -154,6 +161,8 @@
             ])
             lastFingerprint = nextFingerprint
           }
+        } catch (error) {
+          console.error('Vault watcher failed to poll for external changes.', error)
         } finally {
           polling = false
         }
@@ -161,7 +170,10 @@
     })()
   })
 
-  onDestroy(() => clearInterval(vaultPollTimer))
+  onDestroy(() => {
+    destroyed = true
+    clearInterval(vaultPollTimer)
+  })
 
   async function openAssistantWithEntity(entity: FocusedEntity) {
     showCharForm = false

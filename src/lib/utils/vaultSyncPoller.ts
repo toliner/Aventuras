@@ -1,3 +1,4 @@
+// Fingerprint SQL per .omo/plans/external-vault-access.md (Verification strategy); vault_tags has no updated_at (src-tauri/migrations/022_vault_tags.sql), so its arm uses MAX(created_at)+COUNT(*).
 export const VAULT_FINGERPRINT_SQL =
   'SELECT (SELECT MAX(updated_at) FROM character_vault) AS c_max, (SELECT COUNT(*) FROM character_vault) AS c_n, (SELECT MAX(updated_at) FROM lorebook_vault) AS l_max, (SELECT COUNT(*) FROM lorebook_vault) AS l_n, (SELECT MAX(updated_at) FROM scenario_vault) AS s_max, (SELECT COUNT(*) FROM scenario_vault) AS s_n, (SELECT MAX(created_at) FROM vault_tags) AS t_max, (SELECT COUNT(*) FROM vault_tags) AS t_n'
 
