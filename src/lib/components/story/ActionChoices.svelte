@@ -1,9 +1,25 @@
 <script lang="ts">
+  import { tick } from 'svelte'
+  import { slide } from 'svelte/transition'
   import { story } from '$lib/stores/story.svelte'
   import { ui } from '$lib/stores/ui.svelte'
-  import { Sword, MessageCircle, Search, MapPin, Loader2 } from 'lucide-svelte'
+  import { settings } from '$lib/stores/settings.svelte'
+  import { aiService } from '$lib/services/ai'
+  import { database } from '$lib/services/database'
+  import { ActionChoicesRefreshService } from '$lib/services/generation'
+  import {
+    Sword,
+    MessageCircle,
+    Search,
+    MapPin,
+    Loader2,
+    RefreshCw,
+    Compass,
+    Sparkles,
+  } from 'lucide-svelte'
   import type { ActionChoice } from '$lib/services/ai/sdk/schemas/actionchoices'
   import { Button } from '$lib/components/ui/button'
+  import { Input } from '$lib/components/ui/input'
   import { cn } from '$lib/utils/cn'
 
   // Icon mapping for choice types
@@ -21,6 +37,17 @@
     examine: 'border-l-yellow-500/50 hover:border-l-yellow-400',
     move: 'border-l-green-500/50 hover:border-l-green-400',
   }
+
+  let directionGuidance = $state('')
+  let showDirectionInput = $state(false)
+  let directionInputRef = $state<HTMLInputElement | null>(null)
+
+  const canRefresh = $derived(
+    !ui.isGenerating &&
+      !ui.actionChoicesLoading &&
+      !!story.currentStory &&
+      story.entries.some((e) => e.type === 'narration'),
+  )
 
   function handleChoiceClick(choice: ActionChoice) {
     // Set the pending action choice - ActionInput will pick this up and submit
@@ -45,6 +72,94 @@
       handleChoiceClick(ui.actionChoices[keyNum - 1])
     }
   }
+
+  /**
+   * Regenerate action choices, optionally steered by player-provided direction guidance.
+   * Keeps the previous choices when generation returns nothing.
+   */
+  async function refreshChoices(direction?: string) {
+    if (!story.currentStory || ui.isGenerating || ui.actionChoicesLoading) return
+
+    ui.setActionChoicesLoading(true)
+    try {
+      const protagonist = story.characters.find((c) => c.relationship === 'self')
+      const service = new ActionChoicesRefreshService({
+        generateActionChoices: aiService.generateActionChoices.bind(aiService),
+        translateActionChoices: aiService.translateActionChoices.bind(aiService),
+      })
+      const result = await service.refresh({
+        storyId: story.currentStory.id,
+        entries: story.entries,
+        worldState: {
+          characters: story.characters,
+          locations: story.locations,
+          items: story.items,
+          storyBeats: story.storyBeats,
+        },
+        lorebookEntries: story.lorebookEntries,
+        promptContext: {
+          mode: 'adventure',
+          pov: story.pov,
+          tense: story.tense,
+          protagonistName: protagonist?.name || 'the protagonist',
+          genre: story.currentStory.genre ?? undefined,
+          settingDescription: story.currentStory.description ?? undefined,
+          tone: story.currentStory.settings?.tone ?? undefined,
+          themes: story.currentStory.settings?.themes ?? undefined,
+        },
+        directionGuidance: direction,
+        translationSettings: settings.translationSettings,
+      })
+
+      if (result.choices.length > 0) {
+        ui.setActionChoices(result.choices, story.currentStory.id)
+        // Persist for time-travel restore, matching the pipeline's behavior
+        const lastNarration = [...story.entries].reverse().find((e) => e.type === 'narration')
+        if (lastNarration) {
+          database
+            .updateStoryEntry(lastNarration.id, {
+              suggestedActions: JSON.stringify(result.choices),
+            })
+            .catch((err) =>
+              console.warn('[ActionChoices] Failed to save refreshed action choices:', err),
+            )
+        }
+        showDirectionInput = false
+        directionGuidance = ''
+      } else {
+        ui.showToast('No action choices were generated', 'warning')
+      }
+    } catch (error) {
+      console.warn('[ActionChoices] Failed to refresh action choices:', error)
+      ui.showToast('Failed to regenerate action choices', 'error')
+    } finally {
+      ui.setActionChoicesLoading(false)
+    }
+  }
+
+  async function toggleDirectionInput() {
+    showDirectionInput = !showDirectionInput
+    if (!showDirectionInput) {
+      directionGuidance = ''
+      return
+    }
+    await tick()
+    directionInputRef?.focus()
+  }
+
+  function handleDirectionKeydown(event: KeyboardEvent) {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      const direction = directionGuidance.trim()
+      if (direction && canRefresh) {
+        void refreshChoices(direction)
+      }
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      showDirectionInput = false
+      directionGuidance = ''
+    }
+  }
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
@@ -65,7 +180,65 @@
       <span class="text-muted-foreground/60 hidden sm:inline"
         >(Press 1-{ui.actionChoices.length} to quick select)</span
       >
+
+      <div class="ml-auto flex items-center gap-0.5">
+        <button
+          type="button"
+          class={cn(
+            'hover:bg-secondary/80 hover:text-foreground rounded-md p-1.5 transition-all duration-150 active:scale-90 disabled:pointer-events-none disabled:opacity-50',
+            showDirectionInput ? 'text-primary hover:text-primary' : 'text-muted-foreground',
+          )}
+          onclick={toggleDirectionInput}
+          disabled={!canRefresh}
+          title="Regenerate options with a direction"
+          aria-label="Regenerate options with a direction"
+          aria-expanded={showDirectionInput}
+        >
+          <Compass class="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          class="text-muted-foreground hover:bg-secondary/80 hover:text-foreground rounded-md p-1.5 transition-all duration-150 active:scale-90 disabled:pointer-events-none disabled:opacity-50"
+          onclick={() => void refreshChoices()}
+          disabled={!canRefresh}
+          title="Regenerate options"
+          aria-label="Regenerate options"
+        >
+          <RefreshCw class="h-3.5 w-3.5" />
+        </button>
+      </div>
     </div>
+
+    {#if showDirectionInput}
+      <div
+        transition:slide={{ duration: 150 }}
+        class="border-border/60 bg-background/40 flex items-center gap-1.5 rounded-md border p-1.5"
+      >
+        <Input
+          bind:ref={directionInputRef}
+          bind:value={directionGuidance}
+          onkeydown={handleDirectionKeydown}
+          placeholder="Steer the options… e.g. be more aggressive"
+          class="border-input bg-background focus-visible:border-ring h-8 flex-1 rounded-r-none border-y-0 border-r-0 border-l px-2 text-xs normal-case shadow-none focus-visible:ring-0"
+          disabled={!canRefresh}
+          aria-label="Direction guidance for regeneration"
+        />
+        <Button
+          variant="secondary"
+          size="sm"
+          class="h-8 shrink-0 gap-1.5 rounded-l-none px-2.5 text-xs"
+          onclick={() => {
+            const direction = directionGuidance.trim()
+            if (direction) void refreshChoices(direction)
+          }}
+          disabled={!canRefresh || !directionGuidance.trim()}
+          title="Regenerate options with this direction (Enter)"
+        >
+          <Sparkles class="h-3 w-3" />
+          <span class="hidden sm:inline">Regenerate</span>
+        </Button>
+      </div>
+    {/if}
 
     {#each ui.actionChoices as choice, index (index)}
       {@const Icon = typeIcons[choice.type]}

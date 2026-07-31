@@ -118,6 +118,14 @@ export type {
   SuggestionsRefreshResult,
 } from './SuggestionsRefreshService'
 
+// Action choices refresh service
+export { ActionChoicesRefreshService } from './ActionChoicesRefreshService'
+export type {
+  ActionChoicesRefreshDependencies,
+  ActionChoicesRefreshInput,
+  ActionChoicesRefreshResult,
+} from './ActionChoicesRefreshService'
+
 // Pipeline event handler
 export { handleEvent } from './PipelineEventHandler'
 export type { PipelineUICallbacks, PipelineEventState } from './PipelineEventHandler'

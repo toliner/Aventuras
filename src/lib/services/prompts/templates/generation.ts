@@ -13,6 +13,7 @@ The USER is playing as {{ protagonistName }}{{ protagonistDescription }}. This i
 When generating action choices, you are suggesting what THE USER might want to do next as their character {{ protagonistName }}.
 Do NOT generate actions for {{ protagonistName }} as if they were a separate character - these are suggestions for the user's next move.
 {{ styleGuidance }}
+{{ directionGuidance }}
 
 ## Current Narrative
 """

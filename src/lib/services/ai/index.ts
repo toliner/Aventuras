@@ -330,12 +330,14 @@ class AIService {
     promptContext?: PromptContext,
     pov?: 'first' | 'second' | 'third',
     storyId?: string,
+    directionGuidance?: string,
   ): Promise<ActionChoicesResult> {
     log('generateActionChoices called', {
       entriesCount: entries.length,
       narrativeLength: narrativeResponse.length,
       hasPromptContext: !!promptContext,
       lorebookEntriesCount: lorebookEntries?.length ?? 0,
+      hasDirectionGuidance: !!directionGuidance?.trim(),
     })
 
     const actionChoicesService = serviceFactory.createActionChoicesService()
@@ -372,6 +374,7 @@ class AIService {
         (b) => b.status === 'pending' || b.status === 'active',
       ),
       lorebookEntries,
+      directionGuidance,
     }
 
     const choices = await actionChoicesService.generateChoices(context)

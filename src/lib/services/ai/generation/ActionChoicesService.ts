@@ -30,6 +30,19 @@ export interface ActionChoicesContext {
   inventory?: Item[]
   activeQuests?: StoryBeat[]
   lorebookEntries?: Entry[]
+  /** Optional player-provided direction to steer regeneration (e.g. "lean towards stealth") */
+  directionGuidance?: string | null
+}
+
+/**
+ * Build the prompt block for player-provided direction guidance.
+ * Returns an empty string when no guidance is given, so templates can render
+ * {{ directionGuidance }} unconditionally (same pattern as styleGuidance).
+ */
+export function buildDirectionGuidanceBlock(directionGuidance?: string | null): string {
+  const direction = directionGuidance?.trim()
+  if (!direction) return ''
+  return `\n## Player Direction\nThe player asked for choices leaning in this direction: "${direction}". Honor this direction strongly in every choice you generate, while keeping the options plausible and consistent with the current scene.\n`
 }
 
 /**
@@ -49,6 +62,7 @@ export class ActionChoicesService extends BaseAIService {
       recentEntriesCount: context.recentEntries.length,
       protagonist: context.protagonistName,
       hasStoryId: !!context.storyId,
+      hasDirectionGuidance: !!context.directionGuidance?.trim(),
     })
 
     // Format recent context
@@ -151,6 +165,7 @@ export class ActionChoicesService extends BaseAIService {
       styleGuidance,
       povInstruction,
       lengthInstruction,
+      directionGuidance: buildDirectionGuidanceBlock(context.directionGuidance),
     })
 
     // Render through the action-choices template
