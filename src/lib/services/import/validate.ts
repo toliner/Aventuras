@@ -58,6 +58,10 @@ const FEATURE_HISTORY: { version: string; warning: string }[] = [
     version: '1.8.0',
     warning: 'current background image (v1.8.0). Current background image will not be restored.',
   },
+  {
+    version: '1.9.0',
+    warning: 'card-game state (v1.9.0). Card duel snapshots and rulings will not be restored.',
+  },
 ]
 
 /** Log warnings for imports from older versions that may be missing features. */

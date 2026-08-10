@@ -30,6 +30,7 @@ import type {
   StoryBeat,
   Chapter,
   TimeTracker,
+  StoryMode,
 } from '$lib/types'
 import type { StyleReviewResult } from './StyleReviewerService'
 import type { TimelineFillResult } from '../retrieval/TimelineFillService'
@@ -618,7 +619,12 @@ export class NarrativeService {
       }
       systemPrompt = rendered
     } else {
-      const templateId = mode === 'creative-writing' ? 'creative-writing' : 'adventure'
+      const templateId =
+        mode === 'creative-writing'
+          ? 'creative-writing'
+          : mode === 'card-game'
+            ? 'card-game'
+            : 'adventure'
       const { system } = await ctx.render(templateId)
       systemPrompt = system
     }
@@ -649,7 +655,7 @@ export class NarrativeService {
    */
   private buildUserPrompt(
     entries: StoryEntry[],
-    mode: 'adventure' | 'creative-writing',
+    mode: StoryMode,
     inlineImageMode: boolean = false,
   ): string {
     // Use all entries passed - these are already the visible (non-summarized) entries
@@ -663,7 +669,11 @@ export class NarrativeService {
 
       if (entry.type === 'user_action') {
         const prefix = mode === 'creative-writing' ? '[DIRECTION]' : '[ACTION]'
-        historyParts.push(`${prefix} ${content}`)
+        const cardRuling =
+          mode === 'card-game' && entry.metadata?.cardRulingDraft
+            ? `\n[AUTHORITATIVE CARD RULING]\n${JSON.stringify(entry.metadata.cardRulingDraft)}`
+            : ''
+        historyParts.push(`${prefix} ${content}${cardRuling}`)
       } else if (entry.type === 'narration') {
         historyParts.push(`[NARRATIVE]\n${content}`)
       }
@@ -712,6 +722,9 @@ export class NarrativeService {
   ): string {
     if (mode === 'creative-writing') {
       return this.buildCreativeWritingPriming(pov, tense, protagonistName)
+    }
+    if (mode === 'card-game') {
+      return `You narrate an anime-inspired card duel. The authoritative card ruling in the current action has already resolved every physical game-state change. Dramatize exactly that ruling, preserve hidden information, and never invent extra damage, draws, cards, or outcomes.`
     }
     return this.buildAdventurePriming(pov, tense, protagonistName)
   }

@@ -154,7 +154,12 @@
   function loadCurrentTemplate() {
     if (debounceTimer) clearTimeout(debounceTimer)
     const mode = story.currentStory?.mode ?? 'adventure'
-    const templateId = mode === 'creative-writing' ? 'creative-writing' : 'adventure'
+    const templateId =
+      mode === 'creative-writing'
+        ? 'creative-writing'
+        : mode === 'card-game'
+          ? 'card-game'
+          : 'adventure'
     const template = PROMPT_TEMPLATES.find((t) => t.id === templateId)
     if (template) {
       customPromptDraft = template.content
@@ -171,6 +176,22 @@
     validationResult = null
     unknownVars = []
     await story.updateStorySettings({ customSystemPrompt: undefined })
+  }
+
+  async function replaceDeckCard(index: number, definitionId: string) {
+    const campaign = story.cardGameState
+    if (!campaign || campaign.currentDuel?.status === 'active') return
+    const next = structuredClone(campaign)
+    const existingIndex = next.playerDeck.indexOf(definitionId)
+    if (existingIndex >= 0) {
+      ;[next.playerDeck[index], next.playerDeck[existingIndex]] = [
+        next.playerDeck[existingIndex],
+        next.playerDeck[index],
+      ]
+    } else {
+      next.playerDeck[index] = definitionId
+    }
+    await story.commitCardGameState(next, 'The deck list was updated between duels.')
   }
 </script>
 
@@ -200,6 +221,65 @@
     disabledFields={{ pov: true, tense: true, visualProseMode: true }}
     disabledReason="Cannot be changed mid-story. Set during story creation."
   />
+
+  {#if story.storyMode === 'card-game'}
+    <div class="border-t pt-4">
+      <h4 class="mb-1 font-medium">Card-game rulings</h4>
+      <p class="text-muted-foreground mb-3 text-sm">Changes apply to the next declaration.</p>
+      <label class="space-y-1 text-sm">
+        <span>Ruling style</span>
+        <select
+          class="border-border bg-background w-full rounded-md border px-3 py-2"
+          value={storySettings.cardRulingStyle ?? 'dramatic'}
+          onchange={(event) =>
+            story.updateStorySettings({
+              cardRulingStyle: event.currentTarget.value as import('$lib/types').CardRulingStyle,
+            })}
+        >
+          <option value="permissive">Permissive — make almost anything work</option>
+          <option value="dramatic">Dramatic — accept the idea with costs and counterplay</option>
+          <option value="balanced">Balanced — favor consistency and rough fairness</option>
+        </select>
+      </label>
+      {#if story.cardGameState?.precedents.length}
+        <div class="mt-4 space-y-2">
+          <div class="text-sm font-medium">Established rulings</div>
+          {#each story.cardGameState.precedents as precedent (precedent.id)}
+            <div class="border-border rounded-md border p-2 text-sm">
+              <span class="text-muted-foreground mr-2 text-xs uppercase">{precedent.scope}</span
+              >{precedent.statement}
+            </div>
+          {/each}
+        </div>
+      {/if}
+      {#if story.cardGameState}
+        <div class="mt-4 space-y-2">
+          <div class="text-sm font-medium">20-card deck</div>
+          {#if story.cardGameState.currentDuel?.status === 'active'}
+            <p class="text-muted-foreground text-xs">Deck editing unlocks after the duel.</p>
+          {/if}
+          <div class="grid gap-2 sm:grid-cols-2">
+            {#each story.cardGameState.playerDeck as definitionId, index (`${definitionId}-${index}`)}
+              <select
+                class="border-border bg-background min-w-0 rounded-md border px-2 py-1 text-sm"
+                value={definitionId}
+                disabled={story.cardGameState.currentDuel?.status === 'active'}
+                onchange={(event) => replaceDeckCard(index, event.currentTarget.value)}
+              >
+                {#each story.cardGameState.playerCollection as optionId (optionId)}
+                  {#if story.cardGameState.collection[optionId]}
+                    <option value={optionId}
+                      >{index + 1}. {story.cardGameState.collection[optionId].name}</option
+                    >
+                  {/if}
+                {/each}
+              </select>
+            {/each}
+          </div>
+        </div>
+      {/if}
+    </div>
+  {/if}
 
   <!-- ── Custom System Prompt ─────────────────────────────────────────────── -->
   <div class="border-t pt-4">

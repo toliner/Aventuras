@@ -20,6 +20,7 @@
     Step6Portraits,
     Step7WritingStyle,
     Step8Opening,
+    StepCardDeck,
   } from './steps'
 
   interface Props {
@@ -322,41 +323,57 @@
           }}
         />
       {:else if wizard.currentStep === 7}
-        <Step6Portraits
-          protagonist={wizard.character.protagonist}
-          supportingCharacters={wizard.character.supportingCharacters}
-          {imageGenerationEnabled}
-          protagonistVisualDescriptors={wizard.image.protagonistVisualDescriptors}
-          protagonistPortrait={wizard.image.protagonistPortrait}
-          isGeneratingProtagonistPortrait={wizard.image.isGeneratingProtagonistPortrait}
-          isUploadingProtagonistPortrait={wizard.image.isUploadingProtagonistPortrait}
-          supportingCharacterVisualDescriptors={wizard.image.supportingCharacterVisualDescriptors}
-          supportingCharacterPortraits={wizard.image.supportingCharacterPortraits}
-          generatingPortraitName={wizard.image.generatingPortraitName}
-          uploadingCharacterName={wizard.image.uploadingCharacterName}
-          portraitError={wizard.image.portraitError}
-          onProtagonistDescriptorsChange={(v) => (wizard.image.protagonistVisualDescriptors = v)}
-          onGenerateProtagonistPortrait={() =>
-            wizard.image.generateProtagonistPortrait(wizard.character.protagonist)}
-          onRemoveProtagonistPortrait={() => wizard.image.removeProtagonistPortrait()}
-          onProtagonistPortraitUpload={(e) => wizard.image.handleProtagonistPortraitUpload(e)}
-          onSupportingDescriptorsChange={(name, v) => {
-            wizard.image.supportingCharacterVisualDescriptors[name] = v
-            // Force reactivity if needed, but rune should handle it if object mutation is detected or reassigned
-            wizard.image.supportingCharacterVisualDescriptors = {
-              ...wizard.image.supportingCharacterVisualDescriptors,
-            }
-          }}
-          onGenerateSupportingPortrait={(name) =>
-            wizard.image.generateSupportingCharacterPortrait(
-              name,
-              wizard.character.supportingCharacters,
-            )}
-          onRemoveSupportingPortrait={(name) =>
-            wizard.image.removeSupportingCharacterPortrait(name)}
-          onSupportingPortraitUpload={(e, name) =>
-            wizard.image.handleSupportingCharacterPortraitUpload(e, name)}
-        />
+        {#if wizard.narrative.selectedMode === 'card-game'}
+          <StepCardDeck
+            theme={wizard.card.theme}
+            ace={wizard.card.ace}
+            playStyle={wizard.card.playStyle}
+            opponentName={wizard.card.opponentName}
+            opponentTheme={wizard.card.opponentTheme}
+            deck={wizard.card.playerDeck}
+            isGenerating={wizard.card.isGenerating}
+            regeneratingIndex={wizard.card.regeneratingIndex}
+            error={wizard.card.error}
+            onChange={(field, value) => (wizard.card[field] = value)}
+            onGenerate={() => wizard.card.generate()}
+            onUpdateCard={(index, changes) => wizard.card.updateCard(index, changes)}
+            onRegenerateCard={(index) => wizard.card.regenerateCard(index)}
+          />
+        {:else}<Step6Portraits
+            protagonist={wizard.character.protagonist}
+            supportingCharacters={wizard.character.supportingCharacters}
+            {imageGenerationEnabled}
+            protagonistVisualDescriptors={wizard.image.protagonistVisualDescriptors}
+            protagonistPortrait={wizard.image.protagonistPortrait}
+            isGeneratingProtagonistPortrait={wizard.image.isGeneratingProtagonistPortrait}
+            isUploadingProtagonistPortrait={wizard.image.isUploadingProtagonistPortrait}
+            supportingCharacterVisualDescriptors={wizard.image.supportingCharacterVisualDescriptors}
+            supportingCharacterPortraits={wizard.image.supportingCharacterPortraits}
+            generatingPortraitName={wizard.image.generatingPortraitName}
+            uploadingCharacterName={wizard.image.uploadingCharacterName}
+            portraitError={wizard.image.portraitError}
+            onProtagonistDescriptorsChange={(v) => (wizard.image.protagonistVisualDescriptors = v)}
+            onGenerateProtagonistPortrait={() =>
+              wizard.image.generateProtagonistPortrait(wizard.character.protagonist)}
+            onRemoveProtagonistPortrait={() => wizard.image.removeProtagonistPortrait()}
+            onProtagonistPortraitUpload={(e) => wizard.image.handleProtagonistPortraitUpload(e)}
+            onSupportingDescriptorsChange={(name, v) => {
+              wizard.image.supportingCharacterVisualDescriptors[name] = v
+              // Force reactivity if needed, but rune should handle it if object mutation is detected or reassigned
+              wizard.image.supportingCharacterVisualDescriptors = {
+                ...wizard.image.supportingCharacterVisualDescriptors,
+              }
+            }}
+            onGenerateSupportingPortrait={(name) =>
+              wizard.image.generateSupportingCharacterPortrait(
+                name,
+                wizard.character.supportingCharacters,
+              )}
+            onRemoveSupportingPortrait={(name) =>
+              wizard.image.removeSupportingCharacterPortrait(name)}
+            onSupportingPortraitUpload={(e, name) =>
+              wizard.image.handleSupportingCharacterPortraitUpload(e, name)}
+          />{/if}
       {:else if wizard.currentStep === 8}
         <Step7WritingStyle
           selectedPOV={wizard.narrative.selectedPOV}

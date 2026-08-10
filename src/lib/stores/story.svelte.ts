@@ -87,6 +87,7 @@ class StoryStore {
   currentStory = $state<Story | null>(null)
   entries = $state<StoryEntry[]>([])
   currentBgImage = $state<string | null>(null)
+  selectedCardInstanceIds = $state<string[]>([])
 
   // Lorebook entries (per design doc section 3.2)
   lorebookEntries = $state<Entry[]>([])
@@ -219,6 +220,30 @@ class StoryStore {
 
   get storyMode(): StoryMode {
     return this.currentStory?.mode || 'adventure'
+  }
+
+  get cardGameState(): import('$lib/types').CardCampaignState | null {
+    for (let i = this.entries.length - 1; i >= 0; i--) {
+      if (this.entries[i].cardGameState) return this.entries[i].cardGameState ?? null
+    }
+    return null
+  }
+
+  toggleSelectedCard(instanceId: string): void {
+    this.selectedCardInstanceIds = this.selectedCardInstanceIds.includes(instanceId)
+      ? this.selectedCardInstanceIds.filter((id) => id !== instanceId)
+      : [...this.selectedCardInstanceIds, instanceId]
+  }
+
+  clearSelectedCards(): void {
+    this.selectedCardInstanceIds = []
+  }
+
+  async commitCardGameState(
+    state: import('$lib/types').CardCampaignState,
+    description: string,
+  ): Promise<void> {
+    await this.addEntry('system', description, { source: 'card-game' }, undefined, undefined, state)
   }
 
   get timeTracker(): TimeTracker {
@@ -504,6 +529,7 @@ class StoryStore {
 
   // Load a specific story with all its data
   async loadStory(storyId: string): Promise<void> {
+    this.clearSelectedCards()
     const story = await database.getStory(storyId)
     if (!story) {
       throw new Error(`Story not found: ${storyId}`)
@@ -713,6 +739,8 @@ class StoryStore {
     metadata?: StoryEntry['metadata'],
     reasoning?: string,
     id?: string,
+    cardGameState?: import('$lib/types').CardCampaignState | null,
+    cardRuling?: import('$lib/types').CardRuling | null,
   ): Promise<StoryEntry> {
     if (!this.currentStory) {
       throw new Error('No story loaded')
@@ -742,6 +770,8 @@ class StoryStore {
       metadata: { ...metadata, tokenCount, timeStart, timeEnd },
       branchId: this.currentStory.currentBranchId,
       reasoning,
+      cardGameState,
+      cardRuling,
     })
 
     this.entries = [...this.entries, entry]
@@ -803,6 +833,10 @@ class StoryStore {
    */
   private restoreSuggestedActionsAfterDelete(): boolean {
     if (!this.currentStory) return false
+    if (this.storyMode === 'card-game') {
+      this.clearSelectedCards()
+      return true
+    }
 
     // Find the new last narration entry (actions attach to narration entries)
     const lastNarration = [...this.entries].reverse().find((e) => e.type === 'narration')
@@ -4275,6 +4309,7 @@ class StoryStore {
     openingScene: string
     characters: Partial<Character>[]
     importedEntries?: LorebookImportExport.ImportedEntry[]
+    initialCardState?: import('$lib/types').CardCampaignState
     // Translation data (optional)
     translations?: {
       language: string
@@ -4325,6 +4360,7 @@ class StoryStore {
         imageGenerationMode: data.settings.imageGenerationMode,
         backgroundImagesEnabled: data.settings.backgroundImagesEnabled,
         referenceMode: data.settings.referenceMode,
+        cardRulingStyle: data.mode === 'card-game' ? 'dramatic' : undefined,
       },
       memoryConfig: DEFAULT_MEMORY_CONFIG,
       retryState: null,
@@ -4469,6 +4505,7 @@ class StoryStore {
         translationLanguage: data.translations?.openingScene
           ? (data.translations?.language ?? null)
           : null,
+        cardGameState: data.initialCardState ?? null,
       })
       log('Added opening scene')
     }

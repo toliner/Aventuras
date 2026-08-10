@@ -623,8 +623,8 @@ class DatabaseService {
     const db = await this.getDb()
     const now = Date.now()
     await db.execute(
-      `INSERT INTO story_entries (id, story_id, type, content, parent_id, position, created_at, metadata, branch_id, reasoning, translated_content, translation_language, original_input, world_state_delta, suggested_actions)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO story_entries (id, story_id, type, content, parent_id, position, created_at, metadata, branch_id, reasoning, translated_content, translation_language, original_input, world_state_delta, suggested_actions, card_game_state, card_ruling)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         entry.id,
         entry.storyId,
@@ -641,6 +641,8 @@ class DatabaseService {
         entry.originalInput || null,
         entry.worldStateDelta ? JSON.stringify(entry.worldStateDelta) : null,
         entry.suggestedActions || null,
+        entry.cardGameState ? JSON.stringify(entry.cardGameState) : null,
+        entry.cardRuling ? JSON.stringify(entry.cardRuling) : null,
       ],
     )
     return { ...entry, createdAt: now }
@@ -737,6 +739,14 @@ class DatabaseService {
       setClauses.push('suggested_actions = ?')
       values.push(updates.suggestedActions || null)
     }
+    if (updates.cardGameState !== undefined) {
+      setClauses.push('card_game_state = ?')
+      values.push(updates.cardGameState ? JSON.stringify(updates.cardGameState) : null)
+    }
+    if (updates.cardRuling !== undefined) {
+      setClauses.push('card_ruling = ?')
+      values.push(updates.cardRuling ? JSON.stringify(updates.cardRuling) : null)
+    }
 
     if (setClauses.length === 0) return
     values.push(id)
@@ -786,7 +796,7 @@ class DatabaseService {
   /**
    * Bulk-insert story entries in batched multi-row INSERTs.
    * Reduces IPC round-trips from O(n) to O(n/BATCH_SIZE).
-   * 15 parameters per row × BATCH_SIZE 50 = 750 params/batch,
+   * 17 parameters per row × BATCH_SIZE 50 = 850 params/batch,
    * safely under SQLite's 999-variable limit.
    * All entries share a single createdAt timestamp.
    */
@@ -798,7 +808,7 @@ class DatabaseService {
 
     for (let batchStart = 0; batchStart < entries.length; batchStart += BATCH_SIZE) {
       const batch = entries.slice(batchStart, batchStart + BATCH_SIZE)
-      const valuePlaceholders = batch.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').join(',')
+      const valuePlaceholders = batch.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').join(',')
       const values: unknown[] = []
 
       for (const entry of batch) {
@@ -818,11 +828,13 @@ class DatabaseService {
           entry.originalInput || null,
           entry.worldStateDelta ? JSON.stringify(entry.worldStateDelta) : null,
           entry.suggestedActions || null,
+          entry.cardGameState ? JSON.stringify(entry.cardGameState) : null,
+          entry.cardRuling ? JSON.stringify(entry.cardRuling) : null,
         )
       }
 
       await db.execute(
-        `INSERT INTO story_entries (id, story_id, type, content, parent_id, position, created_at, metadata, branch_id, reasoning, translated_content, translation_language, original_input, world_state_delta, suggested_actions)
+        `INSERT INTO story_entries (id, story_id, type, content, parent_id, position, created_at, metadata, branch_id, reasoning, translated_content, translation_language, original_input, world_state_delta, suggested_actions, card_game_state, card_ruling)
          VALUES ${valuePlaceholders}`,
         values,
       )
@@ -2687,6 +2699,8 @@ class DatabaseService {
       worldStateDelta: row.world_state_delta ? JSON.parse(row.world_state_delta) : null,
       // Persisted action suggestions for time-travel
       suggestedActions: row.suggested_actions || null,
+      cardGameState: row.card_game_state ? JSON.parse(row.card_game_state) : null,
+      cardRuling: row.card_ruling ? JSON.parse(row.card_ruling) : null,
     }
   }
 

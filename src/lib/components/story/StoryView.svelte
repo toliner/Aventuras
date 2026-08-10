@@ -11,6 +11,7 @@
   import ActionChoices from './ActionChoices.svelte'
   import { Button } from '$lib/components/ui/button'
   import EmptyState from '$lib/components/ui/empty-state/empty-state.svelte'
+  import CardGameBoard from './CardGameBoard.svelte'
 
   const storyMaxWidthStyle = $derived.by(() => {
     const maxWidth =
@@ -332,6 +333,9 @@
       style={storyMaxWidthStyle}
       bind:clientHeight={innerHeight}
     >
+      {#if story.storyMode === 'card-game' && story.cardGameState}
+        <CardGameBoard />
+      {/if}
       {#if story.entries.length === 0 && !ui.isStreaming}
         <EmptyState
           icon={BookOpen}

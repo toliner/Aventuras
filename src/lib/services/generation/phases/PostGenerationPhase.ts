@@ -25,13 +25,14 @@ import type {
   Location,
   Item,
   StoryBeat,
+  StoryMode,
 } from '$lib/types'
 import type { Suggestion, ActionChoice } from '$lib/services/ai/sdk/schemas'
 import { TranslationService } from '$lib/services/ai/utils/TranslationService'
 
 /** Prompt context for macro expansion */
 export interface PromptContext {
-  mode: 'adventure' | 'creative-writing'
+  mode: StoryMode
   pov: 'first' | 'second' | 'third'
   tense: 'past' | 'present'
   protagonistName: string

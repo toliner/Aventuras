@@ -262,7 +262,9 @@
           <p class="text-muted-foreground text-xs">
             {selectedMode === 'adventure'
               ? 'Create or describe your character for this adventure.'
-              : 'Define the main character for your story.'}
+              : selectedMode === 'card-game'
+                ? 'Create the duelist whose declarations and signature cards drive the campaign.'
+                : 'Define the main character for your story.'}
           </p>
         </div>
 

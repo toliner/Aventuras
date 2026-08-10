@@ -63,6 +63,9 @@
     type PipelineEventState,
   } from '$lib/services/generation'
   import { InlineImageTracker } from '$lib/services/ai/image'
+  import { CardRulingService } from '$lib/services/card-game/CardRulingService'
+  import type { CardAdjudicationResult } from '$lib/services/card-game/CardRulingService'
+  import { applyCardRuling } from '$lib/services/card-game/reducer'
 
   function log(...args: any[]) {
     console.log('[ActionInput]', ...args)
@@ -486,6 +489,7 @@
       countStyleReview?: boolean
       styleReviewSource?: string
       cachedRetrievalResult?: RetrievalResult | null
+      cardAdjudication?: CardAdjudicationResult | null
     },
   ) {
     const countStyleReview = options?.countStyleReview ?? true
@@ -588,7 +592,8 @@
           tone: currentStoryRef.settings?.tone ?? undefined,
           themes: currentStoryRef.settings?.themes ?? undefined,
         },
-        disableSuggestions: settings.uiSettings.disableSuggestions,
+        disableSuggestions:
+          settings.uiSettings.disableSuggestions || currentStoryRef.mode === 'card-game',
         activeThreads: story.pendingQuests,
         cachedRetrievalResult: options?.cachedRetrievalResult ?? null,
       }
@@ -678,6 +683,8 @@
             generationMeta,
             fullReasoning || undefined,
             narrationEntryId,
+            options?.cardAdjudication?.state,
+            options?.cardAdjudication?.ruling,
           )
           ui.endStreaming()
           emitNarrativeResponse(narrationEntry.id, fullResponse)
@@ -1060,7 +1067,8 @@
     const forceFreeMode = settings.uiSettings.disableActionPrefixes
 
     let content: string
-    if (isCreativeMode || wasRawActionChoice || forceFreeMode) content = rawInput
+    if (isCreativeMode || story.storyMode === 'card-game' || wasRawActionChoice || forceFreeMode)
+      content = rawInput
     else content = actionPrefixes[actionType] + rawInput + actionSuffixes[actionType]
 
     isRawActionChoice = false
@@ -1088,7 +1096,37 @@
       settings.translationSettings,
     )
 
-    const userActionEntry = await story.addEntry('user_action', promptContent)
+    let cardAdjudication: CardAdjudicationResult | null = null
+    const activeDuel = story.cardGameState?.currentDuel
+    if (story.storyMode === 'card-game' && activeDuel?.status === 'active') {
+      ui.setGenerating(true)
+      ui.setGenerationStatus('Adjudicating card effects...')
+      try {
+        cardAdjudication = await new CardRulingService().adjudicate(
+          promptContent,
+          story.selectedCardInstanceIds,
+          story.cardGameState!,
+          story.currentStory.settings?.cardRulingStyle ?? 'dramatic',
+        )
+      } catch (error) {
+        inputValue = rawInput
+        ui.showToast(
+          error instanceof Error ? `Card ruling failed: ${error.message}` : 'Card ruling failed',
+          'error',
+        )
+        return
+      } finally {
+        ui.setGenerating(false)
+        ui.setGenerationStatus('')
+      }
+    }
+
+    const userActionEntry = await story.addEntry(
+      'user_action',
+      promptContent,
+      cardAdjudication ? { cardRulingDraft: cardAdjudication.ruling } : undefined,
+    )
+    if (cardAdjudication) story.clearSelectedCards()
 
     if (originalInput) {
       await database.updateStoryEntry(userActionEntry.id, { originalInput })
@@ -1098,7 +1136,7 @@
     emitUserInput(content, isCreativeMode ? 'direction' : forceFreeMode ? 'free' : actionType)
     await tick()
 
-    await generateResponse(userActionEntry.id, content)
+    await generateResponse(userActionEntry.id, content, { cardAdjudication })
   }
 
   async function handleStopGeneration() {
@@ -1173,9 +1211,15 @@
     await story.deleteEntry(error.errorEntryId)
     ui.clearGenerationError()
 
+    const draft = userActionEntry.metadata?.cardRulingDraft
+    const cardAdjudication =
+      draft && story.cardGameState
+        ? { ruling: draft, state: applyCardRuling(story.cardGameState, draft) }
+        : null
     await generateResponse(userActionEntry.id, userActionEntry.content, {
       countStyleReview: false,
       styleReviewSource: 'retry-error',
+      cardAdjudication,
     })
   }
 
@@ -1249,7 +1293,27 @@
       backup.userActionContent,
       settings.translationSettings,
     )
-    const userActionEntry = await story.addEntry('user_action', promptContent)
+    let cardAdjudication: CardAdjudicationResult | null = null
+    if (story.storyMode === 'card-game' && story.cardGameState?.currentDuel?.status === 'active') {
+      ui.setGenerating(true)
+      ui.setGenerationStatus('Adjudicating card effects...')
+      try {
+        cardAdjudication = await new CardRulingService().adjudicate(
+          promptContent,
+          [],
+          story.cardGameState,
+          story.currentStory.settings?.cardRulingStyle ?? 'dramatic',
+        )
+      } finally {
+        ui.setGenerating(false)
+        ui.setGenerationStatus('')
+      }
+    }
+    const userActionEntry = await story.addEntry(
+      'user_action',
+      promptContent,
+      cardAdjudication ? { cardRulingDraft: cardAdjudication.ruling } : undefined,
+    )
 
     if (originalInput) {
       await database.updateStoryEntry(userActionEntry.id, { originalInput })
@@ -1272,6 +1336,7 @@
         countStyleReview: false,
         styleReviewSource: 'retry-last-message',
         cachedRetrievalResult: ui.lastRetrievalResult,
+        cardAdjudication,
       })
     } finally {
       ui.setRetryingLastMessage(false)
@@ -1410,7 +1475,7 @@
             {story.wordCount} words
           </div>
         </div>{/if}
-      {#if !settings.uiSettings.disableActionPrefixes}
+      {#if !settings.uiSettings.disableActionPrefixes && story.storyMode !== 'card-game'}
         <div
           class="border-surface-700/30 flex items-center gap-1 px-1 pt-0 pb-0 sm:border-b sm:px-2 sm:py-1"
         >
@@ -1432,15 +1497,19 @@
             bind:this={textareaRef}
             use:autoResize={inputValue}
             onkeydown={handleKeydown}
-            placeholder={actionType === 'story'
-              ? 'Describe what happens...'
-              : actionType === 'say'
-                ? 'What do you say?'
-                : actionType === 'think'
-                  ? 'What are you thinking?'
-                  : actionType === 'free'
-                    ? 'Write anything...'
-                    : 'What do you do?'}
+            placeholder={story.storyMode === 'card-game'
+              ? story.cardGameState?.currentDuel?.status === 'active'
+                ? 'Declare a play, combo, hidden effect, or attack...'
+                : 'Continue the story between duels...'
+              : actionType === 'story'
+                ? 'Describe what happens...'
+                : actionType === 'say'
+                  ? 'What do you say?'
+                  : actionType === 'think'
+                    ? 'What are you thinking?'
+                    : actionType === 'free'
+                      ? 'Write anything...'
+                      : 'What do you do?'}
             class="text-surface-200 placeholder-surface-500 max-h-[160px] min-h-[24px] w-full resize-none border-none bg-transparent px-2 text-base leading-relaxed focus:ring-0 focus:outline-none sm:min-h-[24px]"
             rows="1"
           ></textarea>
@@ -1456,14 +1525,14 @@
               class="flex h-11 w-11 shrink-0 cursor-not-allowed items-center justify-center rounded-lg p-0 text-red-400 opacity-50"
               title="Stop disabled during retry"><Square class="h-6 w-6" /></button
             >{/if}
-        {:else}<button
-            onclick={() => submitNonAction('continue')}
-            disabled={ui.isGenerating || blockGeneration}
-            class="text-surface-400 hover:text-surface-200 hover:bg-surface-500/10 flex h-11 shrink-0 -translate-y-0.5 items-center justify-center rounded-lg px-3 text-sm transition-all active:scale-95 disabled:opacity-50 sm:translate-y-0"
-            title={blockGeneration
-              ? 'AI configuration incomplete — check Settings'
-              : 'Continue the story'}>Continue</button
-          ><button
+        {:else}{#if story.storyMode !== 'card-game' || story.cardGameState?.currentDuel?.status !== 'active'}<button
+              onclick={() => submitNonAction('continue')}
+              disabled={ui.isGenerating || blockGeneration}
+              class="text-surface-400 hover:text-surface-200 hover:bg-surface-500/10 flex h-11 shrink-0 -translate-y-0.5 items-center justify-center rounded-lg px-3 text-sm transition-all active:scale-95 disabled:opacity-50 sm:translate-y-0"
+              title={blockGeneration
+                ? 'AI configuration incomplete — check Settings'
+                : 'Continue the story'}>Continue</button
+            >{/if}<button
             onclick={handleSubmit}
             disabled={!inputValue.trim() || blockGeneration}
             class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg p-0 transition-all active:scale-95 disabled:opacity-50 {actionButtonStyles[

@@ -99,6 +99,12 @@
       description: 'Generates RPG choices',
     },
     {
+      id: 'cardRuling',
+      label: 'Card Duel Rulings',
+      icon: ListChecks,
+      description: 'Adjudicates free-form card effects and state changes',
+    },
+    {
       id: 'styleReviewer',
       label: 'Style Reviewer',
       icon: Sparkles,
@@ -183,6 +189,12 @@
       label: 'Opening Refinement',
       icon: Wand2,
       description: 'Refines story opening',
+    },
+    {
+      id: 'cardDeckGeneration',
+      label: 'Card Deck Generation',
+      icon: Wand2,
+      description: 'Builds 20-card player and rival decks',
     },
     // Translation tasks
     {

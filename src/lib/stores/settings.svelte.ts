@@ -1144,6 +1144,8 @@ export const DEFAULT_SERVICE_PRESET_ASSIGNMENTS: Record<string, string> = {
   timelineFill: 'memory',
   suggestions: 'suggestions',
   actionChoices: 'suggestions',
+  cardRuling: 'suggestions',
+  cardDeckGeneration: 'wizard',
   styleReviewer: 'suggestions',
   loreManagement: 'agentic',
   agenticRetrieval: 'agentic',

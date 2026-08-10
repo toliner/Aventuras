@@ -1,5 +1,8 @@
 // Core entity types for Aventura
-export type StoryMode = 'adventure' | 'creative-writing'
+export * from './card-game'
+import type { CardCampaignState, CardRuling, CardRulingStyle } from './card-game'
+
+export type StoryMode = 'adventure' | 'creative-writing' | 'card-game'
 export type POV = 'first' | 'second' | 'third'
 export type Tense = 'past' | 'present'
 
@@ -146,6 +149,7 @@ export interface StorySettings {
   backgroundImagesEnabled?: boolean
   referenceMode?: boolean
   customSystemPrompt?: string // Per-story Liquid template override; bypasses pack template when set
+  cardRulingStyle?: CardRulingStyle
 }
 
 export interface StoryEntry {
@@ -167,6 +171,8 @@ export interface StoryEntry {
   worldStateDelta?: WorldStateDelta | null // World state changes caused by this entry's classification
   // Persisted action suggestions/choices for time-travel restore
   suggestedActions?: string | null // JSON blob: ActionChoice[] or Suggestion[] depending on story mode
+  cardGameState?: CardCampaignState | null
+  cardRuling?: CardRuling | null
 }
 
 export interface EntryMetadata {
@@ -185,6 +191,7 @@ export interface EntryMetadata {
   originalInput?: string // For translateInput: original user text before translation to English
   // Turn structure: semantic action classification for user_action entries
   actionType?: 'do' | 'say' | 'think' | 'story' | 'free' | 'wait' | 'observe' | 'time' | 'continue'
+  cardRulingDraft?: CardRuling
 }
 
 export interface Character {

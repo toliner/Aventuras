@@ -28,4 +28,16 @@ export abstract class BaseAIService {
       templateId,
     )
   }
+
+  protected async generateSensitive<T>(
+    schema: import('zod').ZodType<T>,
+    system: string,
+    prompt: string,
+    templateId: string,
+  ): Promise<T> {
+    return generateStructured(
+      { presetId: this.presetId, schema, system, prompt, sensitive: true },
+      templateId,
+    )
+  }
 }

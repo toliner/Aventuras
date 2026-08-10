@@ -344,7 +344,9 @@ class ScenarioService {
     const modeContext =
       mode === 'adventure'
         ? 'This is for an interactive adventure where, reader makes choices as this character.'
-        : 'This is for a creative writing project where this character drives the narrative.'
+        : mode === 'card-game'
+          ? 'This is for an anime-inspired card-game campaign where the reader plays this character as a creative duelist.'
+          : 'This is for a creative writing project where this character drives the narrative.'
 
     const povInstruction = `${povContext}\n${modeContext}`
     const settingDescription = `${setting.description}\n\nATMOSPHERE: ${setting.atmosphere}\n\nTHEMES: ${setting.themes.join(', ')}`
@@ -544,7 +546,9 @@ class ScenarioService {
     const openingInstruction =
       mode === 'creative-writing'
         ? ''
-        : `\nDescribe the environment and situation. Do NOT write anything ${protagonistName} does, says, thinks, or perceives. End with a moment that invites action.`
+        : mode === 'card-game'
+          ? `\nOpen on a charged card-duel challenge. Establish the rival and arena without deciding ${protagonistName}'s first play. End as the opening hand is drawn.`
+          : `\nDescribe the environment and situation. Do NOT write anything ${protagonistName} does, says, thinks, or perceives. End with a moment that invites action.`
 
     const ctx = new ContextBuilder()
     ctx.add({

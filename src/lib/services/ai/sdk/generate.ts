@@ -57,6 +57,8 @@ interface BaseGenerateOptions {
   system: string
   prompt: string
   signal?: AbortSignal
+  /** Skip full prompt logging when the request contains hidden game state or other secrets. */
+  sensitive?: boolean
 }
 
 interface GenerateObjectOptions<T extends z.ZodType> extends BaseGenerateOptions {
@@ -398,6 +400,7 @@ function buildStructuredMiddleware(
   useThinkTag: boolean,
   reasoningEnabled: boolean,
   thinkingNudge: boolean,
+  includeLogging: boolean = true,
 ): LanguageModelV3Middleware[] {
   // retryOn429Middleware is intentionally outermost: it re-invokes the whole
   // inner chain (including patchResponseMiddleware) on each retry. Do not
@@ -422,7 +425,7 @@ function buildStructuredMiddleware(
     }
   }
 
-  base.push(loggingMiddleware())
+  if (includeLogging) base.push(loggingMiddleware())
   return base
 }
 
@@ -447,7 +450,7 @@ export async function generateStructured<T extends z.ZodType>(
   options: GenerateObjectOptions<T>,
   serviceId: string,
 ): Promise<z.infer<T>> {
-  const { presetId, schema, system, prompt, signal } = options
+  const { presetId, schema, system, prompt, signal, sensitive } = options
   const config = resolveConfig(presetId, serviceId)
   const { preset, providerType, model, providerOptions, supportsStructuredOutput, useThinkTag } =
     config
@@ -467,6 +470,7 @@ export async function generateStructured<T extends z.ZodType>(
         useThinkTag,
         !!preset.reasoningEffort && preset.reasoningEffort !== 'off',
         !!preset.thinkingNudgePrompt,
+        !sensitive,
       ),
     }),
     system,

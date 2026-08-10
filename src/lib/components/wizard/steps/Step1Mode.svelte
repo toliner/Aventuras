@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Sword, Feather } from 'lucide-svelte'
+  import { Sword, Feather, PanelsTopLeft } from 'lucide-svelte'
   import * as Card from '$lib/components/ui/card'
   import type { StoryMode } from '$lib/types'
 
@@ -13,7 +13,7 @@
 
 <div class="space-y-4">
   <p class="text-muted-foreground">How do you want to experience your story?</p>
-  <div class="grid gap-4 sm:grid-cols-2">
+  <div class="grid gap-4 sm:grid-cols-3">
     <!-- Adventure Mode -->
     <button
       class="group w-full text-left focus:outline-none"
@@ -37,6 +37,33 @@
           <p class="text-muted-foreground text-sm">
             <strong>You are the protagonist.</strong> Explore the world, interact with characters, and
             make choices that shape your story. The AI narrates the consequences of your actions.
+          </p>
+        </Card.Content>
+      </Card.Root>
+    </button>
+
+    <button
+      class="group w-full text-left focus:outline-none"
+      onclick={() => onModeChange('card-game')}
+    >
+      <Card.Root
+        class="border-border hover:border-primary hover:shadow-primary/5 h-full transition-all duration-200 hover:shadow-md {selectedMode ===
+        'card-game'
+          ? 'ring-primary border-primary ring-2'
+          : ''}"
+      >
+        <Card.Header>
+          <div class="flex items-center gap-4">
+            <div class="bg-primary/10 rounded-lg p-3">
+              <PanelsTopLeft class="text-primary h-6 w-6" />
+            </div>
+            <Card.Title>Card Game Campaign</Card.Title>
+          </div>
+        </Card.Header>
+        <Card.Content>
+          <p class="text-muted-foreground text-sm">
+            <strong>You are the duelist.</strong> Declare imaginative card effects while the AI acts as
+            a dramatic, flexible arbiter.
           </p>
         </Card.Content>
       </Card.Root>

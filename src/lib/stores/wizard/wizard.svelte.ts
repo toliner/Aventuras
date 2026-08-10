@@ -22,6 +22,8 @@ import { NarrativeStore } from './narrativeStore.svelte'
 import { SettingStore } from './settingStore.svelte'
 import { CharacterStore } from './characterStore.svelte'
 import { ImageStore } from './imageStore.svelte'
+import { CardSetupStore } from './cardSetupStore.svelte'
+import { createCardCampaign } from '$lib/services/card-game/factory'
 import { SvelteSet } from 'svelte/reactivity'
 
 export class WizardStore {
@@ -30,6 +32,7 @@ export class WizardStore {
   setting = new SettingStore()
   character = new CharacterStore()
   image = new ImageStore()
+  card = new CardSetupStore()
 
   // Wizard State
   currentStep = $state(1)
@@ -68,7 +71,7 @@ export class WizardStore {
       case 6: // Lorebook (optional)
         return true
       case 7: // Portraits (optional)
-        return true
+        return this.narrative.selectedMode !== 'card-game' || this.card.playerDeck.length === 20
       case 8: // Writing Style
         return true
       case 9: // Opening
@@ -274,7 +277,10 @@ export class WizardStore {
         tone: this.narrative.tone,
       },
       title: this.narrative.storyTitle,
-      openingGuidance: this.narrative.openingGuidance.trim() || undefined,
+      openingGuidance:
+        this.narrative.selectedMode === 'card-game'
+          ? `${this.narrative.openingGuidance.trim()}\nThe first rival is ${this.card.opponentName}, using a ${this.card.opponentTheme} deck.`.trim()
+          : this.narrative.openingGuidance.trim() || undefined,
     }
 
     await this.narrative.generateOpeningScene(wizardData)
@@ -299,7 +305,10 @@ export class WizardStore {
         tone: this.narrative.tone,
       },
       title: this.narrative.storyTitle,
-      openingGuidance: this.narrative.openingGuidance.trim() || undefined,
+      openingGuidance:
+        this.narrative.selectedMode === 'card-game'
+          ? `${this.narrative.openingGuidance.trim()}\nThe first rival is ${this.card.opponentName}, using a ${this.card.opponentTheme} deck.`.trim()
+          : this.narrative.openingGuidance.trim() || undefined,
     }
 
     await this.narrative.refineOpeningScene(wizardData)
@@ -586,6 +595,15 @@ export class WizardStore {
       ...storyData,
       importedEntries: processedEntries.length > 0 ? processedEntries : undefined,
       translations,
+      initialCardState:
+        this.narrative.selectedMode === 'card-game'
+          ? createCardCampaign(
+              protagonistName,
+              this.card.opponentName,
+              this.card.playerDeck,
+              this.card.opponentDeck,
+            )
+          : undefined,
     })
 
     // Assign pack and save custom variable values

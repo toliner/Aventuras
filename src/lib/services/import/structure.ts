@@ -15,6 +15,7 @@ import type {
   Chapter,
   Entry,
   Branch,
+  CardCampaignState,
 } from '$lib/types'
 import type { AventuraExport, IdMaps } from './types'
 import { createMappers } from './idMaps'
@@ -35,6 +36,16 @@ export async function importStructure(
   const { newStoryId, oldToNewId, branchIdMap, checkpointIdMap } = maps
   const { mapBranchId, mapEntryId, mapOverridesId, remapEntityId } = createMappers(maps)
   const { skipImportedSuffix = false } = options
+  const remapCardState = (state: CardCampaignState | null | undefined) => {
+    if (!state) return state ?? null
+    const copy = structuredClone(state)
+    for (const precedent of copy.precedents) {
+      if (precedent.createdAtEntryId) {
+        precedent.createdAtEntryId = mapEntryId(precedent.createdAtEntryId) ?? undefined
+      }
+    }
+    return copy
+  }
 
   const importedStory: Omit<Story, 'createdAt' | 'updatedAt'> = {
     id: newStoryId,
@@ -127,6 +138,10 @@ export async function importStructure(
       translatedContent: entry.translatedContent ?? null,
       translationLanguage: entry.translationLanguage ?? null,
       originalInput: entry.originalInput ?? null,
+      worldStateDelta: entry.worldStateDelta ?? null,
+      suggestedActions: entry.suggestedActions ?? null,
+      cardGameState: remapCardState(entry.cardGameState),
+      cardRuling: entry.cardRuling ?? null,
     })
   }
 
@@ -266,6 +281,7 @@ export async function importStructure(
       storyId: newStoryId,
       parentId: entry.parentId ? (remapEntityId(entry.parentId) ?? entry.parentId) : null,
       branchId: mapBranchId(entry.branchId ?? null),
+      cardGameState: remapCardState(entry.cardGameState),
     })
     const remapCharacter = (char: Character): Character => ({
       ...char,

@@ -58,8 +58,9 @@ export interface AventuraExport {
  * - v1.6.0 Added checkpoints and branches
  * - v1.7.0 Added chapters (memory system)
  * - v1.8.0 Added currentBgImage (carried on the story record)
+ * - v1.9.0 Added card-game snapshots and rulings to story entries
  */
-export const EXPORT_FORMAT_VERSION = '1.8.0'
+export const EXPORT_FORMAT_VERSION = '1.9.0'
 
 export interface ImportResult {
   success: boolean

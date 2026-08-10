@@ -236,6 +236,12 @@ pub fn run() {
             sql: include_str!("../migrations/036_npc_state.sql"),
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 37,
+            description: "card_game_mode",
+            sql: include_str!("../migrations/037_card_game_mode.sql"),
+            kind: MigrationKind::Up,
+        },
     ];
 
     #[cfg_attr(not(all(debug_assertions, feature = "devtools")), allow(unused_mut))]

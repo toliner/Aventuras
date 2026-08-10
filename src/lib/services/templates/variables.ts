@@ -69,7 +69,7 @@ export const SYSTEM_VARIABLES: VariableDefinition[] = [
     category: 'system',
     description: 'Story mode',
     required: true,
-    enumValues: ['adventure', 'creative-writing'],
+    enumValues: ['adventure', 'creative-writing', 'card-game'],
   },
   {
     name: 'pov',

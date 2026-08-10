@@ -18,6 +18,7 @@ const TEMPLATE_GROUP_MAP: Record<string, string> = {
   // Story Generation
   adventure: 'Story Generation',
   'creative-writing': 'Story Generation',
+  'card-game': 'Story Generation',
 
   // Analysis
   classifier: 'Analysis',
