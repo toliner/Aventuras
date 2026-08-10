@@ -7,6 +7,7 @@ import { generationTemplates } from './generation'
 import { wizardTemplates } from './wizard'
 import { translationTemplates } from './translation'
 import { imageTemplates } from './image'
+import { cardGameTemplates } from './card-game'
 
 export const PROMPT_TEMPLATES: PromptTemplate[] = [
   ...storyTemplates,
@@ -17,4 +18,5 @@ export const PROMPT_TEMPLATES: PromptTemplate[] = [
   ...wizardTemplates,
   ...translationTemplates,
   ...imageTemplates,
+  ...cardGameTemplates,
 ]

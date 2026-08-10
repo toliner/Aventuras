@@ -277,13 +277,12 @@ export class WizardStore {
         tone: this.narrative.tone,
       },
       title: this.narrative.storyTitle,
-      openingGuidance:
-        this.narrative.selectedMode === 'card-game'
-          ? `${this.narrative.openingGuidance.trim()}\nThe first rival is ${this.card.opponentName}, using a ${this.card.opponentTheme} deck.`.trim()
-          : this.narrative.openingGuidance.trim() || undefined,
+      openingGuidance: this.narrative.openingGuidance.trim() || undefined,
+      firstOpponentName: this.card.opponentName,
+      opponentDeckTheme: this.card.opponentTheme,
     }
 
-    await this.narrative.generateOpeningScene(wizardData)
+    await this.narrative.generateOpeningScene(wizardData, this.selectedPackId)
   }
 
   // Wrapper for Refine Opening
@@ -305,13 +304,12 @@ export class WizardStore {
         tone: this.narrative.tone,
       },
       title: this.narrative.storyTitle,
-      openingGuidance:
-        this.narrative.selectedMode === 'card-game'
-          ? `${this.narrative.openingGuidance.trim()}\nThe first rival is ${this.card.opponentName}, using a ${this.card.opponentTheme} deck.`.trim()
-          : this.narrative.openingGuidance.trim() || undefined,
+      openingGuidance: this.narrative.openingGuidance.trim() || undefined,
+      firstOpponentName: this.card.opponentName,
+      opponentDeckTheme: this.card.opponentTheme,
     }
 
-    await this.narrative.refineOpeningScene(wizardData)
+    await this.narrative.refineOpeningScene(wizardData, this.selectedPackId)
   }
 
   // Wrapper for Use Imported Card Opening (Cross-store: reads character, writes narrative)

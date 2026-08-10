@@ -9,7 +9,7 @@ const classifierPromptTemplate: PromptTemplate = {
 
 ## Your Role
 Extract ONLY significant, named entities that matter to the ongoing story. Be precise and conservative.
-Note: The story may be in Adventure mode (player as protagonist) or Creative Writing mode (author directing characters).
+Note: The story may be in Adventure mode (player as protagonist), Creative Writing mode (author directing characters), or Card Game mode (a campaign containing narrated duels). In Card Game mode, do not extract summoned cards or temporary duel manifestations as persistent characters or items unless the narrative explicitly establishes them in the wider world.
 
 ## What to Extract
 

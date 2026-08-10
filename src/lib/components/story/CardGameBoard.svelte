@@ -5,6 +5,7 @@
   import { Input } from '$lib/components/ui/input'
   import { CardDeckService } from '$lib/services/card-game/CardDeckService'
   import { createCardCampaign } from '$lib/services/card-game/factory'
+  import { database } from '$lib/services/database'
   import { ChevronDown, ChevronUp, Loader2, Swords } from 'lucide-svelte'
 
   let collapsed = $state(false)
@@ -55,7 +56,10 @@
     if (!campaign || startingNext) return
     startingNext = true
     try {
-      const generated = await new CardDeckService().generateDeck(
+      const packId = story.currentStory
+        ? ((await database.getStoryPackId(story.currentStory.id)) ?? 'default-pack')
+        : 'default-pack'
+      const generated = await new CardDeckService(packId).generateDeck(
         nextTheme,
         `a signature card embodying ${nextOpponent}`,
         'dramatic counterplay',

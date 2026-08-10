@@ -82,6 +82,7 @@ export class CharacterStore {
     selectedMode: StoryMode,
     selectedPOV: POV,
     customGenre?: string,
+    packId: string = 'default-pack',
   ) {
     if (!expandedSetting || this.isGeneratingProtagonist) return
 
@@ -96,6 +97,7 @@ export class CharacterStore {
         selectedPOV,
         customGenre || undefined,
         settings.servicePresetAssignments['wizard:protagonistGeneration'],
+        packId,
       )
 
       await this.translateProtagonist()

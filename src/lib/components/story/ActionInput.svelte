@@ -1102,7 +1102,7 @@
       ui.setGenerating(true)
       ui.setGenerationStatus('Adjudicating card effects...')
       try {
-        cardAdjudication = await new CardRulingService().adjudicate(
+        cardAdjudication = await new CardRulingService(story.currentStory.id).adjudicate(
           promptContent,
           story.selectedCardInstanceIds,
           story.cardGameState!,
@@ -1298,7 +1298,7 @@
       ui.setGenerating(true)
       ui.setGenerationStatus('Adjudicating card effects...')
       try {
-        cardAdjudication = await new CardRulingService().adjudicate(
+        cardAdjudication = await new CardRulingService(story.currentStory.id).adjudicate(
           promptContent,
           [],
           story.cardGameState,

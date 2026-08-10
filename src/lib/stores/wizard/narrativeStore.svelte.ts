@@ -139,7 +139,7 @@ export class NarrativeStore {
   }
 
   // Opening Actions
-  async generateOpeningScene(wizardData: WizardData) {
+  async generateOpeningScene(wizardData: WizardData, packId: string = 'default-pack') {
     if (this.isGeneratingOpening) return
 
     this.isGeneratingOpening = true
@@ -161,6 +161,7 @@ export class NarrativeStore {
         wizardData,
         settings.servicePresetAssignments['wizard:openingGeneration'],
         lorebookContext,
+        packId,
       )
       if (!result?.scene?.trim()) {
         throw new Error('The generated opening was empty — please try again')
@@ -177,7 +178,7 @@ export class NarrativeStore {
     }
   }
 
-  async refineOpeningScene(wizardData: WizardData) {
+  async refineOpeningScene(wizardData: WizardData, packId: string = 'default-pack') {
     if (!this.generatedOpening || this.isRefiningOpening) return
 
     this.isRefiningOpening = true
@@ -203,6 +204,7 @@ export class NarrativeStore {
         currentOpening,
         settings.servicePresetAssignments['wizard:openingRefinement'],
         lorebookContext,
+        packId,
       )
       if (!result?.scene?.trim()) {
         throw new Error('The refined opening was empty — please try again')

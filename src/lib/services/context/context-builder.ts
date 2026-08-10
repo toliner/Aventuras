@@ -97,6 +97,13 @@ export class ContextBuilder {
     return builder
   }
 
+  /** Create a builder for wizard/service prompts before a story exists. */
+  static async forPack(packId: string = 'default-pack'): Promise<ContextBuilder> {
+    const builder = new ContextBuilder(packId)
+    await builder.loadCustomVariables()
+    return builder
+  }
+
   /**
    * Merge variables into context. Returns this for chaining.
    */

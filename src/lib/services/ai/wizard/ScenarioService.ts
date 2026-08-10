@@ -53,6 +53,8 @@ export interface WizardData {
   }
   title: string
   openingGuidance?: string
+  firstOpponentName?: string
+  opponentDeckTheme?: string
 }
 
 class ScenarioService {
@@ -328,37 +330,22 @@ class ScenarioService {
     pov: POV,
     customGenre?: string,
     presetId?: string,
+    packId: string = 'default-pack',
   ): Promise<GeneratedProtagonist> {
     log('generateProtagonist called', { settingName: setting.name, genre, mode, pov, presetId })
 
     const presetConfig = settings.getPresetConfig(presetId || '', 'Protagonist Generation')
     const genreLabel = genre === 'custom' && customGenre ? customGenre : genre
 
-    const povContext =
-      pov === 'first'
-        ? 'The reader will be this character, narrated in first person (I...).'
-        : pov === 'second'
-          ? 'The reader will be this character, narrated in second person (You...).'
-          : 'This is the main viewpoint character for a third person narrative.'
-
-    const modeContext =
-      mode === 'adventure'
-        ? 'This is for an interactive adventure where, reader makes choices as this character.'
-        : mode === 'card-game'
-          ? 'This is for an anime-inspired card-game campaign where the reader plays this character as a creative duelist.'
-          : 'This is for a creative writing project where this character drives the narrative.'
-
-    const povInstruction = `${povContext}\n${modeContext}`
     const settingDescription = `${setting.description}\n\nATMOSPHERE: ${setting.atmosphere}\n\nTHEMES: ${setting.themes.join(', ')}`
 
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPack(packId)
     ctx.add({
       mode,
       pov,
       genreLabel,
       settingName: setting.name,
       settingDescription,
-      povInstruction,
     })
     const { system, user: prompt } = await ctx.render('protagonist-generation')
 
@@ -428,6 +415,7 @@ class ScenarioService {
     wizardData: WizardData,
     presetId?: string,
     lorebookEntries?: { name: string; type: string; description: string; hiddenInfo?: string }[],
+    packId: string = 'default-pack',
   ): Promise<GeneratedOpening> {
     log('generateOpening called', {
       settingName: wizardData.expandedSetting?.name,
@@ -442,6 +430,7 @@ class ScenarioService {
       wizardData,
       lorebookEntries,
       'json',
+      packId,
     )
 
     const result = await generateStructured(
@@ -468,6 +457,7 @@ class ScenarioService {
     currentOpening: GeneratedOpening,
     presetId?: string,
     lorebookEntries?: { name: string; type: string; description: string; hiddenInfo?: string }[],
+    packId: string = 'default-pack',
   ): Promise<GeneratedOpening> {
     log('refineOpening called', {
       title: currentOpening.title,
@@ -482,6 +472,7 @@ class ScenarioService {
       currentOpening,
       lorebookEntries,
       'json',
+      packId,
     )
 
     const result = await generateStructured(
@@ -503,6 +494,7 @@ class ScenarioService {
     wizardData: WizardData,
     lorebookEntries?: { name: string; type: string; description: string; hiddenInfo?: string }[],
     outputMode: 'json' | 'stream' = 'json',
+    packId: string = 'default-pack',
   ): Promise<{ system: string; prompt: string; templateId: string }> {
     const {
       mode,
@@ -517,7 +509,11 @@ class ScenarioService {
     const genreLabel = genre === 'custom' && customGenre ? customGenre : genre
     const protagonistName = protagonist?.name || 'the protagonist'
     const templateId =
-      mode === 'creative-writing' ? 'opening-generation-creative' : 'opening-generation-adventure'
+      mode === 'creative-writing'
+        ? 'opening-generation-creative'
+        : mode === 'card-game'
+          ? 'opening-generation-card-game'
+          : 'opening-generation-adventure'
 
     const tenseInstruction =
       writingStyle.tense === 'present' ? 'Use present tense.' : 'Use past tense.'
@@ -546,14 +542,14 @@ class ScenarioService {
     const openingInstruction =
       mode === 'creative-writing'
         ? ''
-        : mode === 'card-game'
-          ? `\nOpen on a charged card-duel challenge. Establish the rival and arena without deciding ${protagonistName}'s first play. End as the opening hand is drawn.`
-          : `\nDescribe the environment and situation. Do NOT write anything ${protagonistName} does, says, thinks, or perceives. End with a moment that invites action.`
+        : `\nDescribe the environment and situation. Do NOT write anything ${protagonistName} does, says, thinks, or perceives. End with a moment that invites action.`
 
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPack(packId)
     ctx.add({
       genreLabel,
       mode,
+      pov: writingStyle.pov,
+      tense: writingStyle.tense,
       tenseInstruction,
       tone,
       outputFormat,
@@ -570,6 +566,8 @@ class ScenarioService {
       guidanceSection,
       lorebookContext,
       openingInstruction,
+      firstOpponentName: wizardData.firstOpponentName ?? '',
+      opponentDeckTheme: wizardData.opponentDeckTheme ?? '',
     })
     const { system, user: prompt } = await ctx.render(templateId)
 
@@ -581,6 +579,7 @@ class ScenarioService {
     currentOpening: GeneratedOpening,
     lorebookEntries?: { name: string; type: string; description: string; hiddenInfo?: string }[],
     outputMode: 'json' | 'stream' = 'json',
+    packId: string = 'default-pack',
   ): Promise<{ system: string; prompt: string; templateId: string }> {
     const {
       mode,
@@ -595,7 +594,11 @@ class ScenarioService {
     const genreLabel = genre === 'custom' && customGenre ? customGenre : genre
     const protagonistName = protagonist?.name || 'the protagonist'
     const templateId =
-      mode === 'creative-writing' ? 'opening-refinement-creative' : 'opening-refinement-adventure'
+      mode === 'creative-writing'
+        ? 'opening-refinement-creative'
+        : mode === 'card-game'
+          ? 'opening-refinement-card-game'
+          : 'opening-refinement-adventure'
 
     const tenseInstruction =
       writingStyle.tense === 'present' ? 'Use present tense.' : 'Use past tense.'
@@ -636,10 +639,12 @@ class ScenarioService {
       currentOpening.scene,
     ].join('\n')
 
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPack(packId)
     ctx.add({
       genreLabel,
       mode,
+      pov: writingStyle.pov,
+      tense: writingStyle.tense,
       tenseInstruction,
       tone,
       outputFormat,
@@ -656,6 +661,8 @@ class ScenarioService {
       guidanceSection,
       lorebookContext,
       openingInstruction,
+      firstOpponentName: wizardData.firstOpponentName ?? '',
+      opponentDeckTheme: wizardData.opponentDeckTheme ?? '',
       currentOpening: currentOpeningBlock,
     })
     const { system, user: prompt } = await ctx.render(templateId)

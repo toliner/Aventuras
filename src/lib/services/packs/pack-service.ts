@@ -68,6 +68,24 @@ class PackService {
     // custom packs (which are never auto-updated).
     await this.refreshDefaultPackTemplates(existingByTemplateId)
 
+    // Existing custom packs predate newly shipped templates. Add only missing template IDs so
+    // every prompt remains editable and selectable without overwriting user customizations.
+    const packs = await database.getAllPacks()
+    for (const pack of packs) {
+      if (pack.id === 'default-pack') continue
+      const packTemplates = await database.getPackTemplates(pack.id)
+      const packTemplateIds = new Set(packTemplates.map((template) => template.templateId))
+      for (const template of PROMPT_TEMPLATES) {
+        if (!packTemplateIds.has(template.id)) {
+          await database.setPackTemplateContent(pack.id, template.id, template.content)
+        }
+        const userTemplateId = `${template.id}-user`
+        if (template.userContent && !packTemplateIds.has(userTemplateId)) {
+          await database.setPackTemplateContent(pack.id, userTemplateId, template.userContent)
+        }
+      }
+    }
+
     this.initialized = true
   }
 

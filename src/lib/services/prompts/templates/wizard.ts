@@ -49,7 +49,14 @@ Create a protagonist that fits naturally into the setting and has interesting st
 SETTING: {{ settingName }}
 {{ settingDescription }}
 
-{{ povInstruction }}
+{% if pov == 'first' %}The reader will be this character, narrated in first person (I...).
+{% elsif pov == 'second' %}The reader will be this character, narrated in second person (you...).
+{% else %}This is the main viewpoint character for a third-person narrative.
+{% endif %}
+{% if mode == 'adventure' %}This is an interactive adventure where the reader makes choices as this character.
+{% elsif mode == 'card-game' %}This is an anime-inspired card-game campaign where the reader plays this character as a creative duelist.
+{% else %}This is a creative-writing project where this character drives the narrative.
+{% endif %}
 
 Create a compelling protagonist who fits naturally into this world.`,
 }

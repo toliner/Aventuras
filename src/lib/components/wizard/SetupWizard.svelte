@@ -228,6 +228,7 @@
               wizard.narrative.selectedMode,
               wizard.narrative.selectedPOV,
               wizard.narrative.customGenre,
+              wizard.selectedPackId,
             )}
           onSaveToVault={() =>
             wizard.character.handleSaveProtagonistToVault(
@@ -335,9 +336,9 @@
             regeneratingIndex={wizard.card.regeneratingIndex}
             error={wizard.card.error}
             onChange={(field, value) => (wizard.card[field] = value)}
-            onGenerate={() => wizard.card.generate()}
+            onGenerate={() => wizard.card.generate(wizard.selectedPackId)}
             onUpdateCard={(index, changes) => wizard.card.updateCard(index, changes)}
-            onRegenerateCard={(index) => wizard.card.regenerateCard(index)}
+            onRegenerateCard={(index) => wizard.card.regenerateCard(index, wizard.selectedPackId)}
           />
         {:else}<Step6Portraits
             protagonist={wizard.character.protagonist}

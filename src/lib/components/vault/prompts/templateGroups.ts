@@ -19,6 +19,12 @@ const TEMPLATE_GROUP_MAP: Record<string, string> = {
   adventure: 'Story Generation',
   'creative-writing': 'Story Generation',
   'card-game': 'Story Generation',
+  'card-ruling': 'Card Game',
+  'card-ruling-repair': 'Card Game',
+  'card-deck-generation': 'Card Game',
+  'card-generation': 'Card Game',
+  'opening-generation-card-game': 'Card Game',
+  'opening-refinement-card-game': 'Card Game',
 
   // Analysis
   classifier: 'Analysis',
@@ -81,6 +87,7 @@ const GROUP_ORDER = [
   'Image',
   'Translation',
   'Wizard',
+  'Card Game',
 ]
 
 /**

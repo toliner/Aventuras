@@ -456,7 +456,8 @@ export class NarrativeService {
     // Build the user prompt from entries
     const mode = story?.mode ?? 'adventure'
     const inlineImageMode = story?.settings?.imageGenerationMode === 'inline'
-    const userPrompt = this.buildUserPrompt(entries, mode, inlineImageMode)
+    const userPrompt =
+      mode === 'card-game' ? '' : this.buildUserPrompt(entries, mode, inlineImageMode)
 
     try {
       // Stream using the main narrative profile
@@ -515,7 +516,8 @@ export class NarrativeService {
 
     const mode = story?.mode ?? 'adventure'
     const inlineImageMode = story?.settings?.imageGenerationMode === 'inline'
-    const userPrompt = this.buildUserPrompt(entries, mode, inlineImageMode)
+    const userPrompt =
+      mode === 'card-game' ? '' : this.buildUserPrompt(entries, mode, inlineImageMode)
 
     return generateNarrative({
       system: systemPrompt,
@@ -607,9 +609,24 @@ export class NarrativeService {
       ctx.add({ visualProseInstructions: VISUAL_PROSE_INSTRUCTIONS })
     }
 
+    if (mode === 'card-game') {
+      ctx.add(
+        this.buildCardNarrativeContext(entries, story?.settings?.imageGenerationMode === 'inline'),
+      )
+    }
+
     // Render system prompt — use per-story override when set, otherwise fall back to pack template
     let systemPrompt: string
+    let cardUserPrompt = ''
     const customPrompt = story?.settings?.customSystemPrompt
+    const templateId =
+      mode === 'creative-writing'
+        ? 'creative-writing'
+        : mode === 'card-game'
+          ? 'card-game'
+          : 'adventure'
+    const renderedPackPrompt =
+      mode === 'card-game' || !customPrompt ? await ctx.render(templateId) : null
     if (customPrompt) {
       const rendered = templateEngine.render(customPrompt, ctx.getContext())
       if (rendered === null) {
@@ -619,24 +636,21 @@ export class NarrativeService {
       }
       systemPrompt = rendered
     } else {
-      const templateId =
-        mode === 'creative-writing'
-          ? 'creative-writing'
-          : mode === 'card-game'
-            ? 'card-game'
-            : 'adventure'
-      const { system } = await ctx.render(templateId)
-      systemPrompt = system
+      systemPrompt = renderedPackPrompt?.system ?? ''
     }
+    if (mode === 'card-game') cardUserPrompt = renderedPackPrompt?.user ?? ''
 
     // Build priming message based on mode/pov/tense
     const context = ctx.getContext()
-    const primingMessage = this.buildPrimingMessage(
-      mode,
-      (context.pov as string) ?? 'second',
-      (context.tense as string) ?? 'present',
-      (context.protagonistName as string) ?? 'the protagonist',
-    )
+    const primingMessage =
+      mode === 'card-game'
+        ? cardUserPrompt
+        : this.buildPrimingMessage(
+            mode,
+            (context.pov as string) ?? 'second',
+            (context.tense as string) ?? 'present',
+            (context.protagonistName as string) ?? 'the protagonist',
+          )
 
     log('buildPrompts complete', {
       mode,
@@ -646,6 +660,40 @@ export class NarrativeService {
     })
 
     return { systemPrompt, primingMessage }
+  }
+
+  private buildCardNarrativeContext(
+    entries: StoryEntry[],
+    inlineImageMode: boolean,
+  ): Record<string, unknown> {
+    const lastUserAction = [...entries].reverse().find((entry) => entry.type === 'user_action')
+    const cardHistoryEntries: Array<{ type: string; content: string; ruling: string }> = []
+    for (const entry of entries) {
+      if (entry.id === lastUserAction?.id) continue
+      const content = inlineImageMode ? entry.content : stripPicTags(entry.content)
+      if (entry.type === 'user_action') {
+        cardHistoryEntries.push({
+          type: entry.type,
+          content,
+          ruling: entry.metadata?.cardRulingDraft
+            ? JSON.stringify(entry.metadata.cardRulingDraft)
+            : '',
+        })
+      } else if (entry.type === 'narration') {
+        cardHistoryEntries.push({ type: entry.type, content, ruling: '' })
+      }
+    }
+    return {
+      cardHistoryEntries,
+      currentAction: lastUserAction
+        ? inlineImageMode
+          ? lastUserAction.content
+          : stripPicTags(lastUserAction.content)
+        : '',
+      authoritativeCardRuling: lastUserAction?.metadata?.cardRulingDraft
+        ? JSON.stringify(lastUserAction.metadata.cardRulingDraft)
+        : '',
+    }
   }
 
   /**
@@ -669,11 +717,7 @@ export class NarrativeService {
 
       if (entry.type === 'user_action') {
         const prefix = mode === 'creative-writing' ? '[DIRECTION]' : '[ACTION]'
-        const cardRuling =
-          mode === 'card-game' && entry.metadata?.cardRulingDraft
-            ? `\n[AUTHORITATIVE CARD RULING]\n${JSON.stringify(entry.metadata.cardRulingDraft)}`
-            : ''
-        historyParts.push(`${prefix} ${content}${cardRuling}`)
+        historyParts.push(`${prefix} ${content}`)
       } else if (entry.type === 'narration') {
         historyParts.push(`[NARRATIVE]\n${content}`)
       }
@@ -722,9 +766,6 @@ export class NarrativeService {
   ): string {
     if (mode === 'creative-writing') {
       return this.buildCreativeWritingPriming(pov, tense, protagonistName)
-    }
-    if (mode === 'card-game') {
-      return `You narrate an anime-inspired card duel. The authoritative card ruling in the current action has already resolved every physical game-state change. Dramatize exactly that ruling, preserve hidden information, and never invent extra damage, draws, cards, or outcomes.`
     }
     return this.buildAdventurePriming(pov, tense, protagonistName)
   }

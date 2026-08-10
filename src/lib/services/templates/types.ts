@@ -43,9 +43,16 @@ export interface VariableDefinition {
 /**
  * Template context
  * The flat context object passed to render().
- * Simple values only - no nested objects, no variable references to other variables.
+ * Values may include arrays/objects so Vault templates can format structured runtime context.
  */
-export type TemplateContext = Record<string, string | number | boolean | string[] | undefined>
+export type TemplateValue =
+  | string
+  | number
+  | boolean
+  | undefined
+  | TemplateValue[]
+  | { [key: string]: TemplateValue }
+export type TemplateContext = Record<string, TemplateValue>
 
 /**
  * Validation error type

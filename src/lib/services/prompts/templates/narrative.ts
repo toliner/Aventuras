@@ -384,6 +384,21 @@ When the latest action contains [AUTHORITATIVE CARD RULING], it is the exact acc
 {% if tieredContextBlock != '' %}{{ tieredContextBlock }}{% endif %}
 {% if npcStateBlock != '' %}{{ npcStateBlock }}{% endif %}
 {% if chapterSummaries != '' %}{{ chapterSummaries }}{% endif %}`,
+  userContent: `You narrate an anime-inspired card duel. The authoritative card ruling below has already resolved every physical game-state change. Dramatize exactly that ruling, preserve hidden information, and never invent extra damage, draws, cards, or outcomes.
+
+{% if cardHistoryEntries != empty %}## Recent Story:
+{% for entry in cardHistoryEntries %}{% if entry.type == 'user_action' %}[ACTION] {{ entry.content }}{% if entry.ruling != '' %}
+[AUTHORITATIVE CARD RULING]
+{{ entry.ruling }}{% endif %}{% else %}[NARRATIVE]
+{{ entry.content }}{% endif %}
+
+{% endfor %}{% endif %}## Current Action:
+{{ currentAction }}
+
+{% if authoritativeCardRuling != '' %}[AUTHORITATIVE CARD RULING]
+{{ authoritativeCardRuling }}
+
+{% endif %}Continue the narrative:`,
 }
 
 export const storyTemplates: PromptTemplate[] = [

@@ -277,6 +277,32 @@ export const RUNTIME_VARIABLES: VariableDefinition[] = [
     required: false,
   },
 
+  // === Card Game Services ===
+  ...[
+    ['cardHistoryEntries', 'Visible typed story entries before the current card declaration'],
+    ['currentAction', 'Current free-form card declaration'],
+    ['authoritativeCardRuling', 'Validated structured ruling for narrative generation'],
+    ['cardDeclaration', 'Free-form declaration submitted for adjudication'],
+    ['selectedCardInstanceIds', 'Selected card instance IDs'],
+    ['privateCardState', 'Complete authoritative card state, including hidden information'],
+    ['publicCardState', 'Player-visible card state with hidden information removed'],
+    ['cardRulingStyle', 'Selected permissive, dramatic, or balanced ruling style'],
+    ['previousCardRuling', 'Structured ruling rejected by the reducer'],
+    ['cardValidationError', 'Reducer error used during ruling repair'],
+    ['deckTheme', 'Requested card deck theme'],
+    ['aceCardConcept', 'Requested signature card concept'],
+    ['cardPlayStyle', 'Requested card-game play style'],
+    ['existingCardNames', 'Card names a regenerated card must avoid'],
+    ['firstOpponentName', 'Name of the first card-game opponent'],
+    ['opponentDeckTheme', "Theme of the opponent's deck"],
+  ].map(([name, description]) => ({
+    name,
+    type: 'text' as const,
+    category: 'runtime' as const,
+    description,
+    required: false,
+  })),
+
   // === Classifier Service ===
   {
     name: 'entityCounts',

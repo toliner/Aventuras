@@ -32,6 +32,9 @@
     'actionType',
     'inlineImageInstructions',
     'visualProseInstructions',
+    'cardHistoryEntries',
+    'currentAction',
+    'authoritativeCardRuling',
     'runtimeVars_characters',
     'runtimeVars_locations',
     'runtimeVars_items',
@@ -77,6 +80,17 @@
           name: 'actionType',
           desc: "Semantic type of the latest player action ('do', 'continue', 'wait', 'time', …)",
         },
+      ],
+    },
+    {
+      group: 'Card Game',
+      vars: [
+        {
+          name: 'cardHistoryEntries',
+          desc: 'Visible typed history before the current declaration',
+        },
+        { name: 'currentAction', desc: 'Current free-form card declaration' },
+        { name: 'authoritativeCardRuling', desc: 'Validated ruling to narrate exactly' },
       ],
     },
     {

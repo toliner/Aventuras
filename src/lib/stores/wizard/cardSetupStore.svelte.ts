@@ -13,12 +13,12 @@ export class CardSetupStore {
   regeneratingIndex = $state<number | null>(null)
   error = $state<string | null>(null)
 
-  async generate(): Promise<void> {
+  async generate(packId: string = 'default-pack'): Promise<void> {
     if (this.isGenerating) return
     this.isGenerating = true
     this.error = null
     try {
-      const service = new CardDeckService()
+      const service = new CardDeckService(packId)
       const [player, opponent] = await Promise.all([
         service.generateDeck(this.theme, this.ace, this.playStyle),
         service.generateDeck(
@@ -42,12 +42,12 @@ export class CardSetupStore {
     )
   }
 
-  async regenerateCard(index: number): Promise<void> {
+  async regenerateCard(index: number, packId: string = 'default-pack'): Promise<void> {
     if (this.isGenerating || this.regeneratingIndex !== null || !this.playerDeck[index]) return
     this.regeneratingIndex = index
     this.error = null
     try {
-      const replacement = await new CardDeckService().generateCard(
+      const replacement = await new CardDeckService(packId).generateCard(
         this.theme,
         this.ace,
         this.playStyle,
