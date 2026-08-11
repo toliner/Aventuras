@@ -6,12 +6,17 @@
   import { CardDeckService } from '$lib/services/card-game/CardDeckService'
   import { createCardCampaign } from '$lib/services/card-game/factory'
   import { database } from '$lib/services/database'
-  import { ChevronDown, ChevronUp, Loader2, Swords } from 'lucide-svelte'
+  import { cloneCardData } from '$lib/services/card-game/clone'
+  import * as Dialog from '$lib/components/ui/dialog'
+  import type { CardDefinition } from '$lib/types'
+  import { BookOpen, ChevronDown, ChevronUp, Eye, Loader2, Swords } from 'lucide-svelte'
 
   let collapsed = $state(false)
   let nextOpponent = $state('A New Rival')
   let nextTheme = $state('a deck born from the current story conflict')
   let startingNext = $state(false)
+  let detailCard = $state<CardDefinition | null>(null)
+  let deckListOpen = $state(false)
 
   const campaign = $derived(story.cardGameState)
   const duel = $derived(campaign?.currentDuel ?? null)
@@ -30,6 +35,13 @@
   )
   const opponentCandidates = $derived(
     story.activeCharacters.filter((character) => character.relationship !== 'self'),
+  )
+  const playerDeckCards = $derived(
+    campaign
+      ? campaign.playerDeck
+          .map((definitionId) => campaign.collection[definitionId])
+          .filter((card): card is CardDefinition => card !== undefined)
+      : [],
   )
 
   function definition(instanceId: string | null) {
@@ -50,6 +62,18 @@
     const card = definition(instanceId)
     if (!instance || !card || card.type !== 'monster') return ''
     return `ATK ${(card.attack ?? 0) + instance.attackModifier} / DEF ${(card.defense ?? 0) + instance.defenseModifier}`
+  }
+
+  function printedStats(card: CardDefinition): string {
+    return card.type === 'monster' ? `ATK ${card.attack ?? 0} / DEF ${card.defense ?? 0}` : ''
+  }
+
+  function definitionZone(definitionId: string): string {
+    if (!duel) return 'between duels'
+    const card = Object.values(duel.instances).find(
+      (instance) => instance.definitionId === definitionId,
+    )
+    return card?.zone ?? 'unknown'
   }
 
   async function startNextDuel() {
@@ -99,7 +123,7 @@
 
   async function adoptManifested(definitionId: string) {
     if (!campaign || campaign.playerCollection.includes(definitionId)) return
-    const next = structuredClone(campaign)
+    const next = cloneCardData(campaign)
     next.playerCollection.push(definitionId)
     next.collection[definitionId] = { ...next.collection[definitionId], origin: 'manual' }
     for (const instance of Object.values(next.currentDuel?.instances ?? {})) {
@@ -148,6 +172,13 @@
               Deck {player.deck.length} · Hand {player.hand.length} · Grave {player.graveyard
                 .length}
             </div>
+            <button
+              type="button"
+              class="text-primary mt-1 inline-flex items-center gap-1 text-xs hover:underline"
+              onclick={() => (deckListOpen = true)}
+            >
+              <BookOpen class="h-3 w-3" /> View all 20 cards
+            </button>
           </div>
         </div>
 
@@ -189,18 +220,35 @@
           <div class="flex gap-2 overflow-x-auto pb-1">
             {#each player.hand as id (id)}
               {@const card = definition(id)}
-              <button
-                onclick={() => story.toggleSelectedCard(id)}
-                class="border-border bg-card w-32 shrink-0 rounded-lg border p-2 text-left text-xs {story.selectedCardInstanceIds.includes(
+              <div
+                class="border-border bg-card flex w-40 shrink-0 flex-col rounded-lg border text-left text-xs {story.selectedCardInstanceIds.includes(
                   id,
                 )
                   ? 'ring-primary ring-2'
                   : ''}"
               >
-                <div class="font-semibold">{card?.name}</div>
-                <div class="text-muted-foreground mt-1 line-clamp-3">{card?.printedEffect}</div>
-                {#if card?.type === 'monster'}<div class="mt-1">{stats(id)}</div>{/if}
-              </button>
+                <button
+                  type="button"
+                  onclick={() => story.toggleSelectedCard(id)}
+                  class="min-h-24 flex-1 p-2 text-left"
+                  aria-pressed={story.selectedCardInstanceIds.includes(id)}
+                >
+                  <div class="font-semibold break-words">{card?.name}</div>
+                  <div class="text-muted-foreground mt-1 line-clamp-4 break-words">
+                    {card?.printedEffect}
+                  </div>
+                  {#if card?.type === 'monster'}<div class="mt-1">{stats(id)}</div>{/if}
+                </button>
+                <button
+                  type="button"
+                  class="border-border text-muted-foreground hover:text-foreground flex items-center justify-center gap-1 border-t px-2 py-1.5"
+                  onclick={() => (detailCard = card)}
+                  disabled={!card}
+                  title="View full card text"
+                >
+                  <Eye class="h-3 w-3" /> Full details
+                </button>
+              </div>
             {/each}
           </div>
         </div>
@@ -247,4 +295,74 @@
       </div>
     {/if}
   </section>
+
+  <Dialog.Root
+    open={detailCard !== null}
+    onOpenChange={(open) => {
+      if (!open) detailCard = null
+    }}
+  >
+    <Dialog.Content class="max-h-[85vh] overflow-y-auto sm:max-w-xl">
+      {#if detailCard}
+        <Dialog.Header>
+          <Dialog.Title>{detailCard.name}</Dialog.Title>
+          <Dialog.Description class="capitalize">{detailCard.type} card</Dialog.Description>
+        </Dialog.Header>
+        <div class="space-y-4">
+          <p class="text-sm leading-relaxed break-words whitespace-pre-wrap">
+            {detailCard.printedEffect}
+          </p>
+          {#if detailCard.type === 'monster'}
+            <div class="font-mono text-sm font-semibold">{printedStats(detailCard)}</div>
+          {/if}
+          {#if detailCard.tags.length}
+            <div class="flex flex-wrap gap-1">
+              {#each detailCard.tags as tag (tag)}
+                <span class="bg-muted rounded px-2 py-1 text-xs">{tag}</span>
+              {/each}
+            </div>
+          {/if}
+          {#if campaign.precedents.some((precedent) => precedent.subjectCardId === detailCard?.id)}
+            <div class="space-y-2 border-t pt-3">
+              <div class="text-sm font-medium">Additional rulings</div>
+              {#each campaign.precedents.filter((precedent) => precedent.subjectCardId === detailCard?.id) as precedent (precedent.id)}
+                <p class="rounded bg-amber-500/10 p-2 text-sm">{precedent.statement}</p>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </Dialog.Content>
+  </Dialog.Root>
+
+  <Dialog.Root bind:open={deckListOpen}>
+    <Dialog.Content class="flex max-h-[90vh] max-w-3xl flex-col overflow-hidden">
+      <Dialog.Header>
+        <Dialog.Title>Your deck list</Dialog.Title>
+        <Dialog.Description>
+          All {playerDeckCards.length} cards · {player.deck.length} currently remain in the deck
+        </Dialog.Description>
+      </Dialog.Header>
+      <div class="min-h-0 space-y-2 overflow-y-auto pr-2">
+        {#each playerDeckCards as card, index (`${card.id}-${index}`)}
+          <article class="border-border rounded-lg border p-3">
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div class="font-medium">{index + 1}. {card.name}</div>
+                <div class="text-muted-foreground text-xs capitalize">
+                  {card.type} · {definitionZone(card.id)}
+                </div>
+              </div>
+              {#if card.type === 'monster'}
+                <div class="font-mono text-xs font-semibold">{printedStats(card)}</div>
+              {/if}
+            </div>
+            <p class="text-muted-foreground mt-2 text-sm break-words whitespace-pre-wrap">
+              {card.printedEffect}
+            </p>
+          </article>
+        {/each}
+      </div>
+    </Dialog.Content>
+  </Dialog.Root>
 {/if}

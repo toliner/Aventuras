@@ -1,8 +1,9 @@
 import type { CardCampaignState, CardDuelState } from '$lib/types'
+import { cloneCardData } from './clone'
 
 /** A serialization safe for narration, debug output, and player-facing UI. */
 export function publicCardState(state: CardCampaignState): unknown {
-  const copy = structuredClone(state)
+  const copy = cloneCardData(state)
   const duel = copy.currentDuel
   if (!duel) return copy
   for (const participant of Object.values(duel.participants)) {

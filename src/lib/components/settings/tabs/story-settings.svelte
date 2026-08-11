@@ -8,6 +8,7 @@
   import { Textarea } from '$lib/components/ui/textarea'
   import { Button } from '$lib/components/ui/button'
   import { Label } from '$lib/components/ui/label'
+  import { cloneCardData } from '$lib/services/card-game/clone'
 
   // Static — defined at module scope so they aren't re-created per component instance
   const KNOWN_VARIABLES = new Set([
@@ -195,7 +196,7 @@
   async function replaceDeckCard(index: number, definitionId: string) {
     const campaign = story.cardGameState
     if (!campaign || campaign.currentDuel?.status === 'active') return
-    const next = structuredClone(campaign)
+    const next = cloneCardData(campaign)
     const existingIndex = next.playerDeck.indexOf(definitionId)
     if (existingIndex >= 0) {
       ;[next.playerDeck[index], next.playerDeck[existingIndex]] = [

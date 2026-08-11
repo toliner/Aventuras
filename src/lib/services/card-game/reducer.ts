@@ -7,13 +7,14 @@ import type {
   CardStateOperation,
   CardZone,
 } from '$lib/types'
+import { cloneCardData } from './clone'
 
 const FIELD_SIZE = 5
 
 export class CardStateError extends Error {}
 
 function clone<T>(value: T): T {
-  return structuredClone(value)
+  return cloneCardData(value)
 }
 
 function participant(duel: CardDuelState, id: string): CardParticipant {
