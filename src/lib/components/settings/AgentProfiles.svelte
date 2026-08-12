@@ -28,7 +28,7 @@
     AlertCircle,
     AlertTriangle,
   } from 'lucide-svelte'
-  import { fetchModelsFromProvider, getReasoningExtraction } from '$lib/services/ai/sdk/providers'
+  import { fetchModelsFromProvider } from '$lib/services/ai/sdk/providers'
 
   // Shadcn Components
   import * as Card from '$lib/components/ui/card'
@@ -36,7 +36,6 @@
   import { Input } from '$lib/components/ui/input'
   import { Label } from '$lib/components/ui/label'
   import { Textarea } from '$lib/components/ui/textarea'
-  import { Switch } from '$lib/components/ui/switch'
   import GenerationParamsForm from './GenerationParamsForm.svelte'
 
   // All system services that can be assigned to profiles
@@ -560,56 +559,14 @@
             isManualMode={settings.advancedRequestSettings.manualMode}
           />
 
-          <!-- Structured Output (unchanged) -->
           <div class="grid gap-2">
             <Label>Structured Output</Label>
-            <div class="flex rounded-md border">
-              {#each [['auto', 'Auto'], ['on', 'Force On'], ['off', 'Force Off']] as [val, label] (val)}
-                {@const isActive = (preset.structuredOutputOverride ?? 'auto') === val}
-                <button
-                  type="button"
-                  class="flex-1 px-3 py-1.5 text-xs transition-colors first:rounded-l-md last:rounded-r-md {isActive
-                    ? 'bg-primary text-primary-foreground'
-                    : 'text-muted-foreground hover:bg-muted/50'}"
-                  onclick={() => {
-                    preset.structuredOutputOverride = val as 'auto' | 'on' | 'off'
-                    debouncedSave()
-                  }}
-                >
-                  {label}
-                </button>
-              {/each}
-            </div>
+            <div class="bg-muted/40 rounded-md border px-3 py-2 text-xs font-medium">Required</div>
             <p class="text-muted-foreground text-xs">
-              Auto uses provider/model capability detection. Force On/Off to override. Using
-              structured output can break reasoning when using local model servers.
+              Structured generation always uses the provider's native JSON Schema support. Models
+              and endpoints without Structured Output support are not supported.
             </p>
           </div>
-
-          <!-- Thinking nudge (unchanged — only for openai-compatible / think-tag providers) -->
-          {#if preset.profileId && (() => {
-              const profile = settings.getProfile(preset.profileId)
-              return profile && (profile.providerType === 'openai-compatible' || getReasoningExtraction(profile.providerType) === 'think-tag')
-            })()}
-            <div class="flex flex-row items-center justify-between gap-3">
-              <div class="space-y-0.5">
-                <Label class="text-sm">Thinking nudge</Label>
-                <p class="text-muted-foreground text-xs">
-                  Inject a prompt to encourage the model to use <code>&lt;think&gt;</code> tags properly.
-                  Useful for some local models such as Mistral models, but may cause issues with other
-                  models such as Qwen 3.5. Has no effect when using structured output with local model
-                  servers.
-                </p>
-              </div>
-              <Switch
-                checked={!!preset.thinkingNudgePrompt}
-                onCheckedChange={(v) => {
-                  preset.thinkingNudgePrompt = !!v
-                  debouncedSave()
-                }}
-              />
-            </div>
-          {/if}
 
           <!-- Manual Request Body (unchanged) -->
           {#if settings.advancedRequestSettings.manualMode}

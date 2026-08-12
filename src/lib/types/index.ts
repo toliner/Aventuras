@@ -905,9 +905,9 @@ export interface GenerationPreset {
   maxTokens: number
   reasoningEffort: ReasoningEffort
   manualBody: string
-  /** Override structured output capability detection. 'auto' = use provider default, 'on' = force enable, 'off' = force disable */
+  /** @deprecated Structured Output is now always required; retained for saved-settings compatibility. */
   structuredOutputOverride?: 'auto' | 'on' | 'off'
-  /** Inject a prompt nudge to encourage the model to use thinking tags properly */
+  /** @deprecated Prompt-only structured output fallback was removed. */
   thinkingNudgePrompt?: boolean
 }
 

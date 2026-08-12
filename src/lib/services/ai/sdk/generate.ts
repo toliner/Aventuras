@@ -28,8 +28,8 @@ import type {
 } from '$lib/types'
 import { createLogger } from '$lib/log'
 import { createModelFromProfile } from './providers'
-import { PROVIDERS, getReasoningExtraction, GOOGLE_SAFETY_SETTINGS } from './providers/config'
-import { promptSchemaMiddleware, patchResponseMiddleware, loggingMiddleware } from './middleware'
+import { getReasoningExtraction, GOOGLE_SAFETY_SETTINGS } from './providers/config'
+import { patchResponseMiddleware, loggingMiddleware } from './middleware'
 import { retryOn429Middleware } from './middleware/retryMiddleware'
 import { debug } from '$lib/stores/debug.svelte'
 import type { OpenAICompatibleProviderOptions } from '@ai-sdk/openai-compatible'
@@ -271,24 +271,10 @@ function resolveConfig(presetId: string, serviceId: string, debugId?: string): R
     throw new Error(`Profile not found: ${profileId}`)
   }
 
-  const capabilities = PROVIDERS[profile.providerType].capabilities
-
-  const override = preset.structuredOutputOverride
-  let supportsStructuredOutput: boolean
-  if (override === 'on') {
-    supportsStructuredOutput = true
-  } else if (override === 'off') {
-    supportsStructuredOutput = false
-  } else {
-    // Auto: start with provider-level default, then refine with fetched model data if available
-    const providerDefault = capabilities?.structuredOutput ?? true
-    if (capabilities?.modelCapabilityFetching) {
-      const fetchedModel = settings.getProfileModels(profileId).find((m) => m.id === preset.model)
-      supportsStructuredOutput = !!fetchedModel?.structuredOutput
-    } else {
-      supportsStructuredOutput = providerDefault
-    }
-  }
+  // Structured generation is a core application requirement. OpenAI-compatible
+  // model discovery has no standard capability field, so capability guessing can
+  // silently downgrade a schema-constrained request to unreliable prompt-only JSON.
+  const supportsStructuredOutput = true
 
   const fetchedModel = settings.getProfileModels(profileId).find((m) => m.id === preset.model)
 
@@ -396,10 +382,7 @@ function createJsonExtractMiddleware(): LanguageModelV3Middleware {
 }
 
 function buildStructuredMiddleware(
-  supportsStructuredOutput: boolean,
   useThinkTag: boolean,
-  reasoningEnabled: boolean,
-  thinkingNudge: boolean,
   includeLogging: boolean = true,
 ): LanguageModelV3Middleware[] {
   // retryOn429Middleware is intentionally outermost: it re-invokes the whole
@@ -413,18 +396,6 @@ function buildStructuredMiddleware(
   if (useThinkTag) {
     base.push(thinkTagMiddleware)
   }
-  if (!supportsStructuredOutput) {
-    if (useThinkTag && reasoningEnabled && thinkingNudge) {
-      base.push(
-        promptSchemaMiddleware({
-          instruction: `Respond with your reasoning inside <think> and </think> tags first. Then, output strictly valid JSON compatible with the TypeScript type Response from the following:\n\n{schema}\n\nOutput ONLY the JSON object after the </think> tag, no other text or markdown.`,
-        }),
-      )
-    } else {
-      base.push(promptSchemaMiddleware())
-    }
-  }
-
   if (includeLogging) base.push(loggingMiddleware())
   return base
 }
@@ -465,13 +436,7 @@ export async function generateStructured<T extends z.ZodType>(
   const result = await generateText({
     model: wrapLanguageModel({
       model,
-      middleware: buildStructuredMiddleware(
-        supportsStructuredOutput,
-        useThinkTag,
-        !!preset.reasoningEffort && preset.reasoningEffort !== 'off',
-        !!preset.thinkingNudgePrompt,
-        !sensitive,
-      ),
+      middleware: buildStructuredMiddleware(useThinkTag, !sensitive),
     }),
     system,
     prompt,
@@ -568,12 +533,7 @@ export function streamStructured<T extends z.ZodType>(
   return streamText({
     model: wrapLanguageModel({
       model,
-      middleware: buildStructuredMiddleware(
-        supportsStructuredOutput,
-        useThinkTag,
-        !!preset.reasoningEffort && preset.reasoningEffort !== 'off',
-        !!preset.thinkingNudgePrompt,
-      ),
+      middleware: buildStructuredMiddleware(useThinkTag),
     }),
     system,
     prompt,
