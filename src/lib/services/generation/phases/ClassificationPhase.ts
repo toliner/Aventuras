@@ -16,10 +16,12 @@ import type {
   ClassificationCompleteEvent,
   WorldState,
 } from '../types'
-import type { Story, StoryEntry, TimeTracker } from '$lib/types'
-import type { ClassificationResult } from '$lib/services/ai/sdk/schemas/classifier'
+import type { Story, StoryEntry, TimeTracker } from '#lib/types/index.ts'
+import type { ClassificationResult } from '#lib/services/ai/sdk/schemas/classifier.ts'
 
 /** Dependencies for classification phase - injected to avoid tight coupling */
+import { NO_ACTIVITY, failStep, type ActivityReporter } from '#lib/services/activity/index.ts'
+
 export interface ClassificationDependencies {
   classifyResponse: (
     narrativeResponse: string,
@@ -28,7 +30,8 @@ export interface ClassificationDependencies {
     story: Story | null | undefined,
     chatHistoryEntries: StoryEntry[],
     timeTracker: TimeTracker | null | undefined,
-    abortSignal?: AbortSignal,
+    activityParentId?: string,
+    signal?: AbortSignal,
   ) => Promise<ClassificationResult>
 }
 
@@ -41,6 +44,9 @@ export interface ClassificationInput {
   story: Story | null | undefined
   visibleEntries: StoryEntry[]
   abortSignal?: AbortSignal
+  activity?: ActivityReporter
+  /** Step this phase's own reporting nests under. */
+  activityParentId?: string | null
 }
 
 /** Result from classification phase */
@@ -82,25 +88,43 @@ export class ClassificationPhase {
       // (once in chatHistory, once as narrativeResponse)
       const chatHistoryEntries = visibleEntries.filter((e) => e.id !== narrativeEntryId)
 
-      const classificationResult = await this.deps.classifyResponse(
-        narrativeContent,
-        userActionContent,
-        worldState,
-        story,
-        chatHistoryEntries,
-        story?.timeTracker,
-        abortSignal,
-      )
+      const activity = input.activity ?? NO_ACTIVITY
+      const callId = activity.startStep('Classifying', {
+        parentId: input.activityParentId,
+        isLLM: true,
+      })
+      let classificationResult
+      try {
+        classificationResult = await this.deps.classifyResponse(
+          narrativeContent,
+          userActionContent,
+          worldState,
+          story,
+          chatHistoryEntries,
+          story?.timeTracker,
+          callId,
+          abortSignal,
+        )
+      } catch (error) {
+        failStep(activity, callId, error)
+        throw error
+      }
+
+      // The classifier absorbs its failures into `_error`. A salvaged result is still applied.
+      const failure = classificationResult._error
+      if (!failure) activity.endStep(callId)
+      else if (classificationResult._salvaged) activity.endStep(callId, 'done', undefined, failure)
+      else activity.endStep(callId, 'failed', undefined, failure)
 
       if (abortSignal?.aborted) {
         yield { type: 'aborted', phase: 'classification' } satisfies AbortedEvent
         return null
       }
 
-      // Emit classification complete event
       yield {
         type: 'classification_complete',
         result: classificationResult,
+        activityParentId: input.activityParentId ?? undefined,
       } satisfies ClassificationCompleteEvent
 
       const result: ClassificationPhaseResult = {

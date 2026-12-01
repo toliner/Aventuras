@@ -1,12 +1,12 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import { slide } from 'svelte/transition'
-  import { story } from '$lib/stores/story.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { settings } from '$lib/stores/settings.svelte'
-  import { aiService } from '$lib/services/ai'
-  import { database } from '$lib/services/database'
-  import { ActionChoicesRefreshService } from '$lib/services/generation'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { settings } from '#lib/stores/settings.svelte.ts'
+  import { aiService } from '#lib/services/ai/index.ts'
+  import { database } from '#lib/services/database.ts'
+  import { ActionChoicesRefreshService } from '#lib/services/generation/index.ts'
   import {
     Sword,
     MessageCircle,
@@ -16,11 +16,13 @@
     RefreshCw,
     Compass,
     Sparkles,
-  } from 'lucide-svelte'
-  import type { ActionChoice } from '$lib/services/ai/sdk/schemas/actionchoices'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { cn } from '$lib/utils/cn'
+  } from '@lucide/svelte'
+  import type { ActionChoice } from '#lib/services/ai/sdk/schemas/actionchoices.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
+  import { sameBranchScope } from '#lib/utils/branchScope.ts'
+  import { trailingAction } from '#lib/utils/storyEntries.ts'
 
   // Icon mapping for choice types
   const typeIcons = {
@@ -42,11 +44,16 @@
   let showDirectionInput = $state(false)
   let directionInputRef = $state<HTMLInputElement | null>(null)
 
+  let refreshing = $state(false)
+  const lastNarration = $derived(story.entries.findLast((entry) => entry.type === 'narration'))
   const canRefresh = $derived(
     !ui.isGenerating &&
       !ui.actionChoicesLoading &&
-      !!story.currentStory &&
-      story.entries.some((e) => e.type === 'narration'),
+      !refreshing &&
+      !story.isGenerationLeaseHeld &&
+      !story.isSwitchingBranch &&
+      !trailingAction(story.entries) &&
+      !!lastNarration,
   )
 
   function handleChoiceClick(choice: ActionChoice) {
@@ -78,9 +85,21 @@
    * Keeps the previous choices when generation returns nothing.
    */
   async function refreshChoices(direction?: string) {
-    if (!story.currentStory || ui.isGenerating || ui.actionChoicesLoading) return
+    const currentStory = story.currentStory
+    const scope = story.currentScope
+    const narration = lastNarration
+    if (!canRefresh || !currentStory || !scope || !narration) return
 
-    ui.setActionChoicesLoading(true)
+    const stillCurrent = () =>
+      !story.isSwitchingBranch &&
+      !story.isGenerationLeaseHeld &&
+      !trailingAction(story.entries) &&
+      !!story.currentScope &&
+      sameBranchScope(scope, story.currentScope) &&
+      lastNarration?.id === narration.id &&
+      lastNarration.content === narration.content
+
+    refreshing = true
     try {
       const protagonist = story.characters.find((c) => c.relationship === 'self')
       const service = new ActionChoicesRefreshService({
@@ -88,7 +107,7 @@
         translateActionChoices: aiService.translateActionChoices.bind(aiService),
       })
       const result = await service.refresh({
-        storyId: story.currentStory.id,
+        storyId: scope.storyId,
         entries: story.entries,
         worldState: {
           characters: story.characters,
@@ -102,38 +121,41 @@
           pov: story.pov,
           tense: story.tense,
           protagonistName: protagonist?.name || 'the protagonist',
-          genre: story.currentStory.genre ?? undefined,
-          settingDescription: story.currentStory.description ?? undefined,
-          tone: story.currentStory.settings?.tone ?? undefined,
-          themes: story.currentStory.settings?.themes ?? undefined,
+          genre: currentStory.genre ?? undefined,
+          settingDescription: currentStory.description ?? undefined,
+          tone: currentStory.settings?.tone ?? undefined,
+          themes: currentStory.settings?.themes ?? undefined,
         },
         directionGuidance: direction,
         translationSettings: settings.translationSettings,
       })
 
-      if (result.choices.length > 0) {
-        ui.setActionChoices(result.choices, story.currentStory.id)
-        // Persist for time-travel restore, matching the pipeline's behavior
-        const lastNarration = [...story.entries].reverse().find((e) => e.type === 'narration')
-        if (lastNarration) {
-          database
-            .updateStoryEntry(lastNarration.id, {
-              suggestedActions: JSON.stringify(result.choices),
-            })
-            .catch((err) =>
-              console.warn('[ActionChoices] Failed to save refreshed action choices:', err),
-            )
-        }
-        showDirectionInput = false
-        directionGuidance = ''
-      } else {
+      if (!stillCurrent()) return
+      if (result.choices.length === 0) {
         ui.showToast('No action choices were generated', 'warning')
+        return
       }
+
+      if ((narration.branchId ?? null) === scope.branchId) {
+        try {
+          await database.updateStoryEntry(narration.id, {
+            suggestedActions: JSON.stringify(result.choices),
+          })
+          if (stillCurrent()) await story.refreshEntry(narration.id)
+        } catch (error) {
+          console.warn('[ActionChoices] Failed to save refreshed action choices:', error)
+        }
+      }
+
+      if (!stillCurrent()) return
+      ui.setActionChoices(result.choices, scope.storyId)
+      showDirectionInput = false
+      directionGuidance = ''
     } catch (error) {
       console.warn('[ActionChoices] Failed to refresh action choices:', error)
-      ui.showToast('Failed to regenerate action choices', 'error')
+      if (stillCurrent()) ui.showToast('Failed to regenerate action choices', 'error')
     } finally {
-      ui.setActionChoicesLoading(false)
+      refreshing = false
     }
   }
 
@@ -164,12 +186,12 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
-{#if ui.actionChoicesLoading}
+{#if ui.actionChoicesLoading || refreshing}
   <div class="text-muted-foreground flex items-center justify-center gap-2 py-4">
     <Loader2 class="h-4 w-4 animate-spin" />
     <span class="text-sm">Generating options...</span>
   </div>
-{:else if ui.actionChoices.length > 0}
+{:else if ui.actionChoices.length > 0 || canRefresh}
   <div
     class="border-border border-l-muted-foreground/20 mt-3 space-y-2 rounded-lg border border-l-4 p-3 shadow-sm sm:mt-4 sm:p-4 {story.currentBgImage
       ? 'bg-card/60 backdrop-blur-md'
@@ -177,9 +199,11 @@
   >
     <div class="text-muted-foreground mb-2 flex items-center gap-2 text-xs tracking-wide uppercase">
       <span>What do you do?</span>
-      <span class="text-muted-foreground/60 hidden sm:inline"
-        >(Press 1-{ui.actionChoices.length} to quick select)</span
-      >
+      {#if ui.actionChoices.length > 0}
+        <span class="text-muted-foreground/60 hidden sm:inline"
+          >(Press 1-{ui.actionChoices.length} to quick select)</span
+        >
+      {/if}
 
       <div class="ml-auto flex items-center gap-0.5">
         <button

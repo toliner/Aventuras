@@ -36,7 +36,7 @@ const lorebookVaultColumns = [
   'updated_at',
 ] as const
 
-// from 018_scenario_vault.sql final shape
+// from 018_scenario_vault.sql and 039_scenario_starting_time.sql
 const scenarioVaultColumns = [
   'id',
   'name',
@@ -53,6 +53,7 @@ const scenarioVaultColumns = [
   'metadata',
   'created_at',
   'updated_at',
+  'starting_time',
 ] as const
 
 // from 022_vault_tags.sql final shape

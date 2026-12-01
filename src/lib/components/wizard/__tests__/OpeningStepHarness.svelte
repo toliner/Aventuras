@@ -1,7 +1,7 @@
 <!-- TEST HARNESS: mirrors SetupWizard.svelte step-9 bindings (B1 regression guard) -->
 <script lang="ts">
-  import { WizardStore } from '$lib/stores/wizard/wizard.svelte'
-  import { Step8Opening } from '../steps'
+  import { WizardStore } from '#lib/stores/wizard/wizard.svelte.ts'
+  import Step8Opening from '../steps/Step8Opening.svelte'
 
   let { onWizard }: { onWizard: (w: WizardStore) => void } = $props()
 
@@ -22,7 +22,14 @@
   openingDraft={wizard.narrative.openingDraft}
   openingError={wizard.narrative.openingError}
   manualOpeningText={wizard.narrative.manualOpeningText}
+  importedStartText={wizard.narrative.importedStartText}
+  manualStartText={wizard.narrative.manualStartText}
+  guidanceStartText={wizard.narrative.guidanceStartText}
+  resultStartText={wizard.narrative.resultStartText}
+  resultStartSource={wizard.narrative.resultStartSource}
+  openingReceivesStart={wizard.narrative.openingReceivesStart}
   cardImportedFirstMessage={wizard.character.cardImportedFirstMessage}
+  cardImportedStartingTime={wizard.character.cardImportedStartingTime}
   cardImportedAlternateGreetings={wizard.character.cardImportedAlternateGreetings}
   selectedGreetingIndex={wizard.character.selectedGreetingIndex}
   selectedMode={wizard.narrative.selectedMode}
@@ -35,7 +42,12 @@
   importedEntriesCount={wizard.narrative.importedEntries.length}
   onTitleChange={(v) => (wizard.narrative.storyTitle = v)}
   onGuidanceChange={(v) => (wizard.narrative.openingGuidance = v)}
-  onSelectedGreetingChange={(v) => (wizard.character.selectedGreetingIndex = v)}
+  onSelectedGreetingChange={(v) => wizard.selectGreeting(v)}
+  onImportedStartChange={(v) => (wizard.narrative.importedStartText = v)}
+  onManualStartChange={(v) => (wizard.narrative.manualStartText = v)}
+  onGuidanceStartChange={(v) => (wizard.narrative.guidanceStartText = v)}
+  onResultStartChange={(v) => (wizard.narrative.resultStartText = v)}
+  onCheckStartReception={() => void wizard.narrative.checkOpeningReceivesStart()}
   onGenerateOpening={() => wizard.generateOpeningScene()}
   onRefineOpening={() => wizard.refineOpeningScene()}
   onStartEdit={() => wizard.narrative.startOpeningEdit()}
@@ -43,10 +55,7 @@
   onSaveEdit={() => wizard.narrative.saveOpeningEdit()}
   onDraftChange={(v) => (wizard.narrative.openingDraft = v)}
   onUseCardOpening={() => wizard.useCardOpening()}
-  onClearCardOpening={() => {
-    wizard.clearScenarioLinkedLorebook()
-    wizard.character.clearCardImport()
-  }}
+  onClearCardOpening={() => wizard.clearCardImport()}
   onManualOpeningChange={(v) => (wizard.narrative.manualOpeningText = v)}
   onClearGenerated={() => wizard.narrative.clearGeneratedOpening()}
 />

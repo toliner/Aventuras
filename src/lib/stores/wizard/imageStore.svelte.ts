@@ -1,42 +1,28 @@
-import { settings } from '$lib/stores/settings.svelte'
+import { settings } from '#lib/stores/settings.svelte.ts'
+import { normalizeImageDataUrl } from '#lib/utils/image.ts'
 import {
-  hasRequiredCredentials,
+  missingCredential,
+  portraitCredentialError,
   getProviderDisplayName,
   generatePortrait as sdkGeneratePortrait,
-} from '$lib/services/ai/image'
-import { database } from '$lib/services/database'
-import { ContextBuilder } from '$lib/services/context'
-import { DEFAULT_FALLBACK_STYLE_PROMPT } from '$lib/services/ai/image/constants'
-import { createLogger } from '$lib/log'
-import type { GeneratedCharacter, GeneratedProtagonist } from '$lib/services/ai/sdk'
+  resolveStylePromptForPack,
+} from '#lib/services/ai/image/index.ts'
+import { ContextBuilder } from '#lib/services/context/index.ts'
+import { createLogger } from '#lib/log.ts'
+import type { GeneratedCharacter, GeneratedProtagonist } from '#lib/services/ai/sdk/index.ts'
 
 const log = createLogger('WizardPortrait')
-
-/**
- * Get the style prompt for the selected style ID.
- * Image style templates are external (raw text) -- fetched directly from the database.
- */
-async function getStylePrompt(styleId: string): Promise<string> {
-  try {
-    const template = await database.getPackTemplate('default-pack', styleId)
-    if (template?.content) {
-      return template.content
-    }
-  } catch {
-    // Template not found, use fallback
-  }
-  return DEFAULT_FALLBACK_STYLE_PROMPT
-}
 
 /**
  * Build a portrait generation prompt using ContextBuilder pipeline.
  */
 async function buildPortraitPrompt(
+  packId: string | undefined,
   stylePrompt: string,
   visualDescriptors: string,
   characterName: string,
 ): Promise<string> {
-  const ctx = new ContextBuilder()
+  const ctx = await ContextBuilder.forPackId(packId)
   ctx.add({
     mode: 'adventure',
     pov: 'second',
@@ -51,6 +37,13 @@ async function buildPortraitPrompt(
 }
 
 export class ImageStore {
+  /** The pack the wizard has selected; read live, since the user can change it mid-wizard. */
+  private packId: () => string | undefined
+
+  constructor(packId: () => string | undefined) {
+    this.packId = packId
+  }
+
   protagonistVisualDescriptors = $state('')
   protagonistPortrait = $state<string | null>(null)
   isGeneratingProtagonistPortrait = $state(false)
@@ -63,6 +56,15 @@ export class ImageStore {
   uploadingCharacterName = $state<string | null>(null)
 
   // Actions
+  /** Appearance and portrait are keyed by name, so a renamed character takes them along. */
+  renameSupportingCharacter(from: string, to: string) {
+    const { [from]: descriptors = '', ...otherDescriptors } =
+      this.supportingCharacterVisualDescriptors
+    const { [from]: portrait = null, ...otherPortraits } = this.supportingCharacterPortraits
+    this.supportingCharacterVisualDescriptors = { ...otherDescriptors, [to]: descriptors }
+    this.supportingCharacterPortraits = { ...otherPortraits, [to]: portrait }
+  }
+
   async generateProtagonistPortrait(protagonist: GeneratedProtagonist | null) {
     if (!protagonist || this.isGeneratingProtagonistPortrait) return
 
@@ -74,10 +76,11 @@ export class ImageStore {
       styleId: imageSettings.portraitStyleId,
     })
 
-    if (!hasRequiredCredentials()) {
+    const missing = missingCredential()
+    if (missing) {
       const providerName = getProviderDisplayName()
-      log('Missing credentials for provider', { provider: providerName })
-      this.portraitError = `${providerName} API key required for portrait generation`
+      log('Missing credentials for provider', { provider: providerName, missing })
+      this.portraitError = portraitCredentialError(providerName, missing)
       return
     }
 
@@ -92,8 +95,14 @@ export class ImageStore {
     this.portraitError = null
 
     try {
-      const stylePrompt = await getStylePrompt(imageSettings.styleId)
-      const portraitPrompt = await buildPortraitPrompt(stylePrompt, descriptors, protagonist.name)
+      const packId = this.packId()
+      const stylePrompt = await resolveStylePromptForPack(packId, imageSettings.portraitStyleId)
+      const portraitPrompt = await buildPortraitPrompt(
+        packId,
+        stylePrompt,
+        descriptors,
+        protagonist.name,
+      )
 
       log('Sending protagonist portrait request', {
         promptLength: portraitPrompt.length,
@@ -105,7 +114,7 @@ export class ImageStore {
         protagonistName: protagonist.name,
       })
 
-      this.protagonistPortrait = `data:image/png;base64,${base64}`
+      this.protagonistPortrait = normalizeImageDataUrl(base64)
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Failed to generate portrait'
       log('Protagonist portrait generation failed', {
@@ -133,10 +142,11 @@ export class ImageStore {
       styleId: imageSettings.portraitStyleId,
     })
 
-    if (!hasRequiredCredentials()) {
+    const missing = missingCredential()
+    if (missing) {
       const providerName = getProviderDisplayName()
-      log('Missing credentials for provider', { provider: providerName })
-      this.portraitError = `${providerName} API key required for portrait generation`
+      log('Missing credentials for provider', { provider: providerName, missing })
+      this.portraitError = portraitCredentialError(providerName, missing)
       return
     }
 
@@ -151,8 +161,9 @@ export class ImageStore {
     this.portraitError = null
 
     try {
-      const stylePrompt = await getStylePrompt(imageSettings.portraitStyleId)
-      const portraitPrompt = await buildPortraitPrompt(stylePrompt, descriptors, char.name)
+      const packId = this.packId()
+      const stylePrompt = await resolveStylePromptForPack(packId, imageSettings.portraitStyleId)
+      const portraitPrompt = await buildPortraitPrompt(packId, stylePrompt, descriptors, char.name)
 
       log('Sending supporting character portrait request', {
         characterName: charName,
@@ -165,7 +176,7 @@ export class ImageStore {
         characterName: charName,
       })
 
-      this.supportingCharacterPortraits[charName] = `data:image/png;base64,${base64}`
+      this.supportingCharacterPortraits[charName] = normalizeImageDataUrl(base64)!
       // Force update for reactive map
       this.supportingCharacterPortraits = { ...this.supportingCharacterPortraits }
     } catch (error) {

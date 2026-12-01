@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { RuntimeVariable } from '$lib/services/packs/types'
+import type { RuntimeVariable } from '#lib/services/packs/index.ts'
 import { characterUpdateSchema, newCharacterSchema } from './classifier'
 import { buildExtendedClassificationSchema } from './runtime-variables'
 

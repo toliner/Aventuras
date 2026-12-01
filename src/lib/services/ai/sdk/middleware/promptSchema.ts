@@ -8,7 +8,8 @@
  * Works with extractJsonMiddleware to parse the output.
  */
 
-import type { LanguageModelV3Middleware, LanguageModelV3Prompt } from '@ai-sdk/provider'
+import type { TextPart } from 'ai'
+import type { LanguageModelV4Message, LanguageModelV4Middleware } from '@ai-sdk/provider'
 import type { JSONSchema7, JSONSchema7Type } from 'json-schema'
 
 // ============================================================================
@@ -18,6 +19,17 @@ import type { JSONSchema7, JSONSchema7Type } from 'json-schema'
 function jsonSchemaToTypeScript(schema: JSONSchema7, indent = 0): string {
   const pad = '  '.repeat(indent)
   const padInner = '  '.repeat(indent + 1)
+
+  // Zod spells `.nullable()` as `anyOf: [T, null]`, not as a type array. Everything below
+  // keys off `type`, which is absent here, so without this branch every nullable field
+  // reaches the model as `unknown`.
+  const union = (schema.anyOf ?? schema.oneOf) as JSONSchema7[] | undefined
+  if (union?.length) {
+    const parts = union.map((variant) =>
+      variant.type === 'null' ? 'null' : jsonSchemaToTypeScript(variant, indent),
+    )
+    return [...new Set(parts)].join(' | ')
+  }
 
   const nullable = Array.isArray(schema.type) && schema.type.includes('null')
   const primaryType = Array.isArray(schema.type)
@@ -73,7 +85,7 @@ function jsonSchemaToTypeScript(schema: JSONSchema7, indent = 0): string {
   }
 }
 
-function schemaToTypeScriptBlock(schema: JSONSchema7, name = 'Response'): string {
+export function schemaToTypeScriptBlock(schema: JSONSchema7, name = 'Response'): string {
   const typeBody = jsonSchemaToTypeScript(schema, 0)
   if (schema.type === 'object' && schema.properties) {
     return `interface ${name} ${typeBody}`
@@ -95,9 +107,9 @@ const SIMPLE_JSON_INSTRUCTION =
   'Respond strictly with valid JSON. Output ONLY the JSON, no other text.'
 
 function injectSchemaIntoPrompt(
-  prompt: LanguageModelV3Prompt,
+  prompt: Array<LanguageModelV4Message>,
   instruction: string,
-): LanguageModelV3Prompt {
+): Array<LanguageModelV4Message> {
   const newPrompt = [...prompt]
   const lastUserIdx = newPrompt.findLastIndex((msg) => msg.role === 'user')
 
@@ -106,7 +118,8 @@ function injectSchemaIntoPrompt(
     if (lastUserMsg.role === 'user') {
       const textParts = lastUserMsg.content.filter((p) => p.type === 'text')
       const otherParts = lastUserMsg.content.filter((p) => p.type !== 'text')
-      const combinedText = textParts.map((p) => p.text).join('\n') + '\n\n' + instruction
+      const combinedText =
+        textParts.map((p) => (p as TextPart).text).join('\n') + '\n\n' + instruction
 
       newPrompt[lastUserIdx] = {
         ...lastUserMsg,
@@ -134,13 +147,12 @@ export interface PromptSchemaMiddlewareOptions {
 
 export function promptSchemaMiddleware(
   options: PromptSchemaMiddlewareOptions = {},
-): LanguageModelV3Middleware {
+): LanguageModelV4Middleware {
   const instructionTemplate = options.instruction ?? SCHEMA_INSTRUCTION_TEMPLATE
   const typeName = options.typeName ?? 'Response'
 
   return {
-    specificationVersion: 'v3',
-
+    specificationVersion: 'v4',
     transformParams: async ({ params }) => {
       const { responseFormat } = params
 

@@ -38,7 +38,7 @@ run_mcp_unit_tests() {
 
 run_root_lint() {
   local output
-  output="$(cd "$REPO_ROOT" && npm run lint 2>&1)"
+  output="$(cd "$REPO_ROOT" && npm run lint:ts 2>&1)"
   local status=$?
   printf '%s\n' "$output"
 
@@ -57,9 +57,12 @@ run_root_check() {
 
 run_root_vitest() {
   local output
-  output="$(cd "$REPO_ROOT" && npx vitest run 2>&1)"
+  output="$(cd "$REPO_ROOT" && npx vitest run --reporter=verbose 2>&1)"
   local status=$?
-  printf '%s\n' "$output"
+  if [[ "$status" -ne 0 ]]; then
+    printf '%s\n' "$output"
+    return "$status"
+  fi
 
   if [[ "$output" != *'vaultSyncPoller'* ]]; then
     printf 'root vitest output did not include vaultSyncPoller\n'
@@ -70,7 +73,7 @@ run_root_vitest() {
     return 1
   fi
 
-  return "$status"
+  printf '%s\n' "$output" | tail -n 12
 }
 
 run_prettier_dist_check() {

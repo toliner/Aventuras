@@ -6,8 +6,8 @@
  */
 
 import { tool } from 'ai'
-import { z } from 'zod'
-import type { VaultCharacter, VaultLorebook, VaultScenario } from '$lib/types'
+import * as z from 'zod'
+import type { VaultCharacter, VaultLorebook, VaultScenario } from '#lib/types/index.ts'
 import type { VaultPendingChange } from '../schemas/vault'
 
 /**
@@ -103,6 +103,7 @@ export function createViewerTools(context: ViewerToolContext) {
               primaryCharacterName: scenario.primaryCharacterName,
               firstMessage: scenario.firstMessage,
               alternateGreetings: scenario.alternateGreetings,
+              startingTime: scenario.startingTime ?? null,
               tags: scenario.tags,
               favorite: scenario.favorite,
             },

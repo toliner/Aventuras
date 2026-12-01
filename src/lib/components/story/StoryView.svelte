@@ -1,17 +1,33 @@
 <script lang="ts">
-  import { story } from '$lib/stores/story.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { settings, STORY_WIDTH_OPTIONS } from '$lib/stores/settings.svelte'
-  import { Loader2, BookOpen, ChevronDown, ChevronUp } from 'lucide-svelte'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { settings, STORY_WIDTH_OPTIONS } from '#lib/stores/settings.svelte.ts'
+  import { Loader2, BookOpen } from '@lucide/svelte'
+  import ScrollEdgeButton from '#lib/components/shared/ScrollEdgeButton.svelte'
   import { tick, untrack } from 'svelte'
   import { fade } from 'svelte/transition'
   import StoryEntry from './StoryEntry.svelte'
+  import ChapterBanner from './ChapterBanner.svelte'
+  import ChapterCreationCard from './ChapterCreationCard.svelte'
+  import { chapterCards } from '#lib/stores/chapterCards.svelte.ts'
+  import type { ChapterCard } from '#lib/services/chapterCreation/index.ts'
+  import TimeAnchorModal from '#lib/components/world/TimeAnchorModal.svelte'
+  import EntryTimeModal from '#lib/components/world/EntryTimeModal.svelte'
   import StreamingEntry from './StreamingEntry.svelte'
   import ActionInput from './ActionInput.svelte'
   import ActionChoices from './ActionChoices.svelte'
-  import { Button } from '$lib/components/ui/button'
-  import EmptyState from '$lib/components/ui/empty-state/empty-state.svelte'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import EmptyState from '#lib/components/ui/empty-state/empty-state.svelte'
+  import { eventBus, type BranchSwitchedEvent } from '#lib/services/events.ts'
+  import { repinDecision, type PinSnapshot } from '#lib/utils/storyPin.ts'
+  import { contextLift } from '#lib/utils/storyNavigation.ts'
+  import { normalizeImageDataUrl } from '#lib/utils/image.ts'
+  import DeleteEntryModal from './DeleteEntryModal.svelte'
+  import RegenerateEntryModal from './RegenerateEntryModal.svelte'
+  import CreateCheckpointModal from './CreateCheckpointModal.svelte'
+  import CreateBranchModal from '#lib/components/branch/CreateBranchModal.svelte'
   import CardGameBoard from './CardGameBoard.svelte'
+  import { branchScopeKey } from '#lib/utils/branchScope.ts'
 
   const storyMaxWidthStyle = $derived.by(() => {
     const maxWidth =
@@ -48,7 +64,23 @@
   // Use requestAnimationFrame to batch scroll updates and avoid layout thrashing
   let scrollRAF: number | null = null
   let prevEntryCount = 0
+  let pinSnapshot: PinSnapshot | null = null
   let suppressScrollHandler = false
+  // Identifies the scroll that currently owns suppressScrollHandler. Overlapping
+  // programmatic scrolls would otherwise have the earlier one clear the flag while the
+  // later is still scrolling, and handleScroll would read that as a user scroll and
+  // break auto-scroll. Only the newest owner clears it.
+  let scrollSuppressOwner = 0
+
+  // Suppress handleScroll for a programmatic scroll; returns the release callback.
+  function suppressScrollFor(): () => void {
+    const owner = ++scrollSuppressOwner
+    suppressScrollHandler = true
+    return () => {
+      if (owner !== scrollSuppressOwner) return
+      suppressScrollHandler = false
+    }
+  }
 
   // No reactive reads — runs once on mount, cleanup cancels any in-flight RAF on unmount
   $effect(() => {
@@ -73,8 +105,15 @@
     const currentStoryId = story.currentStory?.id ?? null
 
     if (currentStoryId !== lastStoryId) {
+      const isRemount = lastStoryId === null
       lastStoryId = currentStoryId
       prevEntryCount = story.entries.length
+      // Drop any deferred landing: its branch or entry belongs to the story we just left
+      pendingBranchLanding = false
+      // Only when we actually left a story. This component is destroyed whenever another
+      // panel is up, so every mount arrives here with lastStoryId still null and would
+      // otherwise discard the very request that brought the panel back.
+      if (!isRemount) ui.consumeEntryScroll()
       anchorToBottom(story.entries.length)
       tick().then(() => performScroll())
     }
@@ -92,6 +131,37 @@
       hiddenAtBottom: total - end,
       startIndex: start,
     }
+  })
+
+  const chapterBanners = $derived(
+    settings.uiSettings.showChapterBanners ? story.chapterBanners : null,
+  )
+
+  const afterTurnStatus = $derived.by(() => {
+    const current = story.currentStory
+    if (!current) return ''
+    const checking = ui.chapterCheckActiveFor(current.id, current.currentBranchId ?? null)
+    const reviewing = ui.styleReviewLoading
+    if (checking && reviewing) return 'Checking for a new chapter and reviewing the prose style...'
+    if (checking) return 'Checking for a new chapter...'
+    if (reviewing) return 'Reviewing the prose style...'
+    return ''
+  })
+
+  // Each card sits after the narration of the turn that cut its chapter, on that branch only.
+  // A card whose narration is gone, by a retry or a delete, goes after the last entry instead,
+  // so its controls and the toast pointing at it still lead somewhere.
+  const placedCards = $derived.by(() => {
+    const byAnchor: Record<string, ChapterCard[]> = {}
+    const unanchored: ChapterCard[] = []
+    const current = story.currentStory
+    if (!current) return { byAnchor, unanchored }
+    const present = new Set(story.entries.map((entry) => entry.id))
+    for (const card of chapterCards.forScope(current.id, current.currentBranchId ?? null)) {
+      if (present.has(card.anchorEntryId)) (byAnchor[card.anchorEntryId] ??= []).push(card)
+      else unanchored.push(card)
+    }
+    return { byAnchor, unanchored }
   })
 
   // Load earlier entries above, compensate scroll, then trim the bottom if it's
@@ -175,16 +245,125 @@
 
   async function scrollToTop() {
     ui.setScrollBreak(true)
-    suppressScrollHandler = true
+    const release = suppressScrollFor()
     anchorToTop(story.entries.length)
     await tick()
     performScroll(0)
     // Reset in the frame AFTER performScroll's RAF fires, so the scroll event
     // triggered by scrollTop=0 is still ignored by handleScroll
     requestAnimationFrame(() => {
-      suppressScrollHandler = false
+      release()
     })
   }
+
+  // ===== Branch navigation =====
+
+  // How many entries before the fork point stay in the render window. This is about what
+  // exists in the DOM, not what is on screen — the visible context above the fork entry is
+  // decided by the lift in scrollEntryIntoView. Keeping a few rendered means scrolling up
+  // from the fork point doesn't immediately hit the "earlier entries hidden" divider.
+  const FORK_CONTEXT_BEFORE = 5
+
+  // A branch switch happened while the story panel was hidden; consumed when it returns
+  let pendingBranchLanding = false
+
+  // Scroll an entry to the top of the viewport. When `liftForContext` is set, the scroll is
+  // then pulled up so the preceding entry is partly visible, which is what makes a fork
+  // point read as a divergence from something rather than as the start of the story.
+  // Falls back to the container bottom when the element isn't in the DOM.
+  function scrollEntryIntoView(entryId: string, liftForContext = false) {
+    const release = suppressScrollFor()
+    requestAnimationFrame(() => {
+      const el = storyContainer?.querySelector(`[data-entry-id="${entryId}"]`)
+      if (el) {
+        el.scrollIntoView({ block: 'start' })
+        if (liftForContext && storyContainer) {
+          const prevEl = el.previousElementSibling
+          if (prevEl) {
+            const prevRect = prevEl.getBoundingClientRect()
+            const elTop = el.getBoundingClientRect().top
+            storyContainer.scrollTop -= contextLift({
+              distance: elTop - prevRect.top,
+              aboveHeight: prevRect.height,
+              // Near the end the container cannot scroll the landing to its top, and the
+              // entry above is already in view by that much.
+              offset: elTop - storyContainer.getBoundingClientRect().top,
+              viewportHeight: storyContainer.clientHeight,
+            })
+          }
+        }
+      } else {
+        performScroll()
+      }
+      // Reset in the frame AFTER the scroll, so its scroll event is still ignored
+      requestAnimationFrame(() => {
+        release()
+        if (storyContainer) {
+          userScrolledDown = !isNearEdge('top')
+          isAtPhysicalBottom = isNearEdge('bottom')
+        }
+      })
+    })
+  }
+
+  // Where a branch switch leaves the reader: at the very end of the switched-to branch.
+  // The window is recomputed for this branch's own length — inheriting it from the branch
+  // being left is what clamps it to an empty slice when switching to a shorter one.
+  async function performBranchLanding() {
+    const total = story.entries.length
+    // Claim the current count so the auto-scroll effect doesn't see this as "entries added"
+    prevEntryCount = total
+    ui.setScrollBreak(false)
+    anchorToBottom(total)
+    await tick()
+
+    // The container bottom, not the last entry's top edge: past the entry and the action
+    // choices below it is where writing continues.
+    performScroll()
+  }
+
+  // Window the virtual list around one entry and scroll to it. Returns false, having
+  // changed nothing, when the entry isn't in the current branch's view — the view can
+  // only scroll to what it can render, and the caller decides what to do instead.
+  async function landOnEntry(entryId: string): Promise<boolean> {
+    const entries = story.entries
+    const idx = entries.findIndex((e) => e.id === entryId)
+    if (idx === -1) return false
+
+    const total = entries.length
+    prevEntryCount = total
+    // Landing away from the end is a scroll break: the next narration must not yank
+    // the view back to the bottom while the user reads where they asked to be. Landing on the
+    // last entry is not away from it, so a streaming narration is followed as usual.
+    ui.setScrollBreak(idx !== total - 1)
+    windowStart = Math.max(0, idx - FORK_CONTEXT_BEFORE)
+    windowEnd = Math.min(total, idx + DEFAULT_VISIBLE_ENTRIES)
+    await tick()
+
+    // Lift the scroll so the preceding entry stays partly visible: a fork point should
+    // read as a departure from something, not as the start of the story.
+    scrollEntryIntoView(entryId, true)
+    return true
+  }
+
+  // No reactive reads in the effect bodies — subscribe once, unsubscribe on teardown
+  $effect(() => {
+    // The payload is unread: landing resolves everything from the store when it runs
+    return eventBus.subscribe<BranchSwitchedEvent>('BranchSwitched', (event) => {
+      // The switch is one step of a jump someone else is making: they position the view, and
+      // landing at the end of the branch here would race the entry they are about to request.
+      // Matched on the branch, so a switch already in flight cannot spend someone else's claim.
+      if (ui.consumeBranchLandingClaim(event.branchId)) return
+
+      // Panel hidden: defer until the story panel comes back (see panel effect below)
+      if (ui.activePanel !== 'story' || !storyContainer) {
+        pendingBranchLanding = true
+        return
+      }
+
+      void performBranchLanding()
+    })
+  })
 
   // Check if container is scrolled near a specific edge
   function isNearEdge(edge: 'top' | 'bottom'): boolean {
@@ -218,6 +397,24 @@
     isAtPhysicalBottom = nearBottom
   }
 
+  // Hidden once its entry exists, so scroll anchoring can't strand the view below it.
+  const showStreamingEntry = $derived.by(() => {
+    if (!ui.isStreaming) return false
+    const id = ui.streamingNarrationEntryId
+    return !id || !story.entries.some((e) => e.id === id)
+  })
+
+  // Editing is a focused field inside the story: the entry is as tall as its text, so a
+  // re-pin would chase the caret.
+  function isEditingInStory(): boolean {
+    const active = document.activeElement
+    return (
+      !!active &&
+      !!storyContainer?.contains(active) &&
+      active.matches('textarea, input, [contenteditable]:not([contenteditable="false"])')
+    )
+  }
+
   // Disabled when truly at the very start/end of the entire story
   const atVeryTop = $derived(displayedEntries.hiddenAtTop === 0 && !userScrolledDown)
   const atVeryBottom = $derived(displayedEntries.hiddenAtBottom === 0 && isAtPhysicalBottom)
@@ -240,10 +437,10 @@
     prevEntryCount = currentCount
 
     const lastEntry = story.entries[story.entries.length - 1]
-    // Key entries (user action, narration, retry) must never be hidden behind
+    // Key entries (user action, narration) must never be hidden behind
     // the "N later entries hidden" collapse indicator.
     const isKeyEntry =
-      wasAdded && lastEntry && ['user_action', 'retry', 'narration'].includes(lastEntry.type)
+      wasAdded && lastEntry && ['user_action', 'narration'].includes(lastEntry.type)
 
     if (wasAdded) {
       if (!ui.userScrolledUp) {
@@ -258,6 +455,24 @@
       }
     }
 
+    // Everything else the decision needs is read untracked: this effect writes the window
+    // itself, and the guards must not make it run again.
+    const pin = repinDecision(
+      pinSnapshot,
+      untrack(() => ({
+        height: innerHeight,
+        windowStart,
+        windowEnd,
+        entryCount: currentCount,
+        autoScroll: settings.uiSettings.autoScroll,
+        userScrolledUp: ui.userScrolledUp,
+        hiddenAtBottom: displayedEntries.hiddenAtBottom,
+        editing: isEditingInStory(),
+        switchingBranch: story.isSwitchingBranch,
+      })),
+    )
+    pinSnapshot = pin.snapshot
+
     // Initial story load: entries just went from 0 → N (loaded asynchronously
     // after the story switch). Always scroll to bottom here — autoScroll only
     // applies during generation, not when positioning on story open.
@@ -268,15 +483,16 @@
       return
     }
 
-    // Physical scroll: autoScroll setting must be enabled. user_action/retry
+    // Physical scroll: autoScroll setting must be enabled. user_action
     // additionally override the userScrolledUp check (sending a message always
     // re-engages auto-scroll). Narration does NOT — if the user scrolled up
     // during streaming they stay where they are.
+    // A pinned reader stays pinned when the content resizes in place.
     const shouldScroll =
-      settings.uiSettings.autoScroll &&
-      (ui.isStreaming || wasAdded) &&
-      (!ui.userScrolledUp ||
-        (wasAdded && lastEntry && ['user_action', 'retry'].includes(lastEntry.type)))
+      pin.repin ||
+      (settings.uiSettings.autoScroll &&
+        (ui.isStreaming || wasAdded) &&
+        (!ui.userScrolledUp || (wasAdded && lastEntry?.type === 'user_action')))
 
     if (!shouldScroll) return
 
@@ -289,16 +505,62 @@
   // tracked as a dependency — otherwise this effect would re-fire on every new entry.
   $effect(() => {
     if (ui.activePanel === 'story' && storyContainer) {
-      untrack(() => scrollToBottom())
+      untrack(() => {
+        // A branch switch that happened while the panel was hidden lands now instead
+        const pending = pendingBranchLanding
+        pendingBranchLanding = false
+        // …as does a jump-to-entry request made from another panel, which is why the
+        // request lives on the ui store: this component is destroyed while another
+        // panel is up, so it cannot be waiting on an event when the request is made.
+        // Read untracked — consuming it must not re-run this effect and undo the
+        // landing with the scrollToBottom below.
+        // Consumed before the branch-landing return, so a request that can no longer be
+        // honoured — one made for a story that was closed before the panel came back, or
+        // one a branch landing takes precedence over — doesn't linger and get picked up
+        // by the trailing effect as a second landing competing with this one.
+        const entryId = ui.consumeEntryScroll()
+        if (pending) {
+          void performBranchLanding()
+          return
+        }
+        if (entryId && story.entries.some((e) => e.id === entryId)) {
+          void landOnEntry(entryId)
+          return
+        }
+        scrollToBottom()
+      })
     }
   })
 
-  // Format background image URL (handling raw base64 vs data URL)
+  // A regenerate starts where the discarded narration was; follow it there even with
+  // auto-scroll off, or the removal leaves the view part-way up the entry before it.
+  let lastEndScrollRequest = ui.storyEndScrollRequest
+  $effect(() => {
+    const request = ui.storyEndScrollRequest
+    if (request === lastEndScrollRequest || ui.activePanel !== 'story' || !storyContainer) return
+    lastEndScrollRequest = request
+    untrack(() => {
+      anchorToBottom(story.entries.length)
+      tick().then(() => performScroll())
+    })
+  })
+
+  // The same request, arriving while the story panel is already up — the panel-landing effect
+  // won't re-run, since neither activePanel nor storyContainer changed. Declared after
+  // it so that on a remount the panel effect takes the request first and this one finds
+  // nothing; consumeEntryScroll is atomic, so exactly one of the two ever lands it.
+  $effect(() => {
+    const entryId = ui.pendingEntryScrollId
+    if (!entryId || ui.activePanel !== 'story' || !storyContainer) return
+    untrack(() => {
+      ui.consumeEntryScroll()
+      void landOnEntry(entryId)
+    })
+  })
+
   const bgImageUrl = $derived.by(() => {
-    const raw = story.currentBgImage
-    if (!raw) return null
-    if (raw.startsWith('data:')) return `url(${raw})`
-    return `url(data:image/png;base64,${raw})`
+    const url = normalizeImageDataUrl(story.currentBgImage)
+    return url && `url(${url})`
   })
 </script>
 
@@ -334,7 +596,9 @@
       bind:clientHeight={innerHeight}
     >
       {#if story.storyMode === 'card-game' && story.cardGameState}
-        <CardGameBoard />
+        {#key story.currentScope && branchScopeKey(story.currentScope.storyId, story.currentScope.branchId)}
+          <CardGameBoard />
+        {/key}
       {/if}
       {#if story.entries.length === 0 && !ui.isStreaming}
         <EmptyState
@@ -364,15 +628,35 @@
         {/if}
 
         {#each displayedEntries.entries as entry (entry.id)}
-          <StoryEntry {entry} />
+          {@const banner = chapterBanners?.get(entry.id)}
+          <!-- data-entry-id lets branch-switch landing locate a specific entry element. The
+               banner sits inside it so a jump to the entry lands on the banner above it. -->
+          <div data-entry-id={entry.id}>
+            {#if banner}
+              <div class="mb-2.5 sm:mb-3">
+                <ChapterBanner {banner} onNavigate={(id) => void landOnEntry(id)} />
+              </div>
+            {/if}
+            <StoryEntry {entry} />
+          </div>
+          {#each placedCards.byAnchor[entry.id] ?? [] as card (card.id)}
+            <ChapterCreationCard {card} onNavigate={(id) => void landOnEntry(id)} />
+          {/each}
         {/each}
 
+        {#if displayedEntries.hiddenAtBottom === 0}
+          {#each placedCards.unanchored as card (card.id)}
+            <ChapterCreationCard {card} onNavigate={(id) => void landOnEntry(id)} />
+          {/each}
+        {/if}
+
         <!-- Show streaming entry while generating -->
-        {#if ui.isStreaming}
+        {#if showStreamingEntry}
           <StreamingEntry />
         {/if}
 
-        <!-- Show post-generation status (e.g. Updating world...) -->
+        <!-- Show post-generation status (e.g. Updating world...), then the work that outlives
+             the turn until a chapter card, if any, takes over. -->
         {#if ui.isGenerating && !ui.isStreaming && ui.generationStatus}
           <div
             class="text-muted-foreground animate-fade-in flex items-center justify-center gap-2 py-2"
@@ -380,11 +664,20 @@
             <Loader2 class="h-4 w-4 animate-spin" />
             <span class="text-sm">{ui.generationStatus}</span>
           </div>
+        {:else if !ui.isGenerating && afterTurnStatus}
+          <div
+            class="text-muted-foreground animate-fade-in flex items-center justify-center gap-2 py-2"
+          >
+            <Loader2 class="h-4 w-4 animate-spin" />
+            <span class="text-sm">{afterTurnStatus}</span>
+          </div>
         {/if}
 
         <!-- Show RPG-style action choices after narration (adventure mode only) -->
         {#if !ui.isStreaming && !ui.isGenerating && story.storyMode === 'adventure' && !settings.uiSettings.disableSuggestions}
-          <ActionChoices />
+          {#key story.currentScope && branchScopeKey(story.currentScope.storyId, story.currentScope.branchId)}
+            <ActionChoices />
+          {/key}
         {/if}
 
         <!-- Show collapsed entries indicator if there are hidden entries at bottom -->
@@ -410,38 +703,16 @@
 
     <!-- Scroll navigation buttons (floating at bottom of scroll container) -->
     {#if story.entries.length > 0}
-      {@const buttonClasses = 'h-8 w-8 rounded-full shadow-lg disabled:opacity-50 sm:h-9 sm:w-9'}
-      {@const iconClasses = 'h-4 w-4 sm:h-5 sm:w-5'}
-
       <div class="pointer-events-none sticky right-0 bottom-0 left-0 z-20 flex justify-center py-2">
         <div class="pointer-events-auto flex gap-2">
-          <!-- Scroll to top button -->
           {#if settings.uiSettings.showScrollToTop && !atVeryTop}
             <div transition:fade={{ duration: 150 }}>
-              <Button
-                variant="secondary"
-                size="sm"
-                class={buttonClasses}
-                onclick={scrollToTop}
-                aria-label="Scroll to first message"
-              >
-                <ChevronUp class={iconClasses} />
-              </Button>
+              <ScrollEdgeButton edge="top" label="Scroll to first message" onclick={scrollToTop} />
             </div>
           {/if}
-
-          <!-- Scroll to bottom button -->
           {#if settings.uiSettings.showScrollToBottom && !atVeryBottom}
             <div transition:fade={{ duration: 150 }}>
-              <Button
-                variant="secondary"
-                size="sm"
-                class={buttonClasses}
-                onclick={scrollToBottom}
-                aria-label="Scroll to bottom"
-              >
-                <ChevronDown class={iconClasses} />
-              </Button>
+              <ScrollEdgeButton edge="bottom" label="Scroll to bottom" onclick={scrollToBottom} />
             </div>
           {/if}
         </div>
@@ -460,3 +731,22 @@
     </div>
   </div>
 </div>
+
+{#if ui.timeDialogEntryId}
+  <TimeAnchorModal bind:open={ui.anchorModalOpen} entryId={ui.timeDialogEntryId} />
+  <EntryTimeModal bind:open={ui.entryTimeModalOpen} entryId={ui.timeDialogEntryId} />
+{/if}
+
+<!-- One of each for every entry: an entry asks through `ui` for the one it needs. -->
+<DeleteEntryModal />
+<RegenerateEntryModal />
+<CreateCheckpointModal />
+<CreateBranchModal
+  bind:open={
+    () => ui.branchCheckpointId !== null,
+    (next) => {
+      if (!next) ui.requestBranchFrom(null)
+    }
+  }
+  checkpoint={story.checkpoints.find((cp) => cp.id === ui.branchCheckpointId) ?? null}
+/>

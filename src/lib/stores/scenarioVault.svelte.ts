@@ -1,12 +1,13 @@
-import type { VaultScenario, VaultScenarioNpc } from '$lib/types'
-import { database } from '$lib/services/database'
-import { discoveryService, type DiscoveryCard } from '$lib/services/discovery'
-import { CharacterCardImport } from '$lib/services/characterCardImport'
-import { LorebookImportExport } from '$lib/services/lorebookImportExport'
+import type { VaultScenario, VaultScenarioNpc } from '#lib/types/index.ts'
+import { database } from '#lib/services/database.ts'
+import { discoveryService, type DiscoveryCard } from '#lib/services/discovery/index.ts'
+import { CharacterCardImport } from '#lib/services/characterCardImport/index.ts'
+import { LorebookImportExport } from '#lib/services/lorebookImportExport/index.ts'
+import { exchangeToScenario, parseExchange } from '#lib/services/exchange/index.ts'
 import { lorebookVault } from './lorebookVault.svelte'
-import type { Genre } from '$lib/services/ai/wizard/ScenarioService'
+import type { Genre } from '#lib/services/ai/wizard/ScenarioService.ts'
 import { ui } from './ui.svelte'
-import { createLogger } from '$lib/log'
+import { createLogger } from '#lib/log.ts'
 
 const log = createLogger('ScenarioVault')
 
@@ -93,6 +94,7 @@ class ScenarioVaultStore {
       primaryCharacterName: original.primaryCharacterName,
       firstMessage: original.firstMessage,
       alternateGreetings: [...(original.alternateGreetings || [])],
+      startingTime: original.startingTime ? { ...original.startingTime } : null,
       tags: [...original.tags],
       favorite: false,
       source: original.source,
@@ -280,9 +282,25 @@ class ScenarioVaultStore {
     file: File,
     options: { sourceUrl?: string; tags?: string[]; genre?: Genre },
   ): Promise<void> {
-    // Parse and convert
     const jsonString = await CharacterCardImport.readFile(file)
-    const result = await CharacterCardImport.clean(jsonString, options.genre)
+
+    // An Aventuras export is ours to accept or reject; it never reaches the card cleaner.
+    const exchange = parseExchange(jsonString, 'scenario')
+    if (exchange.kind === 'invalid') throw new Error(exchange.error)
+    if (exchange.kind === 'exchange') {
+      const finalData = exchangeToScenario(exchange.document.data, {
+        id: tempId,
+        originalFilename: file.name,
+      })
+      await database.addVaultScenario(finalData)
+      this.scenarios = this.scenarios.map((s) => (s.id === tempId ? finalData : s))
+      for (const warning of exchange.warnings) ui.showToast(warning, 'warning', 8000)
+      log('Completed Aventura import for:', finalData.name)
+      return
+    }
+
+    // Clean with AI. No pack: the Vault is global, so it renders from `default-pack`.
+    const result = await CharacterCardImport.clean(undefined, jsonString, options.genre)
 
     if (!result.success && result.errors.length > 0 && !result.settingSeed) {
       throw new Error(result.errors.join('; '))

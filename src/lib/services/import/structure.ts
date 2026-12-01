@@ -4,9 +4,9 @@
  * separately so that the heavy base64 can take a different route (see `images.ts`).
  */
 
-import { database } from '$lib/services/database'
+import { database } from '#lib/services/database.ts'
+import type { CreateStoryInput } from '#lib/services/database.ts'
 import type {
-  Story,
   StoryEntry,
   Character,
   Location,
@@ -16,13 +16,43 @@ import type {
   Entry,
   Branch,
   CardCampaignState,
-} from '$lib/types'
-import type { AventuraExport, IdMaps } from './types'
+  CardRuling,
+  CardRulingPrecedent,
+  EntryMetadata,
+  WorldStateDelta,
+  WorldStateMark,
+  WorldStateRecord,
+} from '#lib/types/index.ts'
+import type { AventuraExport, ExportedStoryEntry, IdMaps, PackRuntimeVariableExport } from './types'
+import { remapRuntimeVars } from '#lib/services/packs/index.ts'
+import type { RuntimeVariable, RuntimeEntityType } from '#lib/services/packs/index.ts'
+import type { PackBindingResolution } from './packBinding'
 import { createMappers } from './idMaps'
+import { inWriteOrder, remapMark, remapRecord } from './worldStateRecords'
+import { normalizeTime } from '#lib/services/storyTime/index.ts'
+import { fromWorldStateDelta, markRecord } from '#lib/services/stateTracking/index.ts'
+
+/** The resolved binding, plus both sides' runtime variable definitions for the re-keying. */
+export interface StoryPackBinding extends PackBindingResolution {
+  sourceRuntimeVars: PackRuntimeVariableExport[]
+  targetRuntimeVars: RuntimeVariable[]
+}
 
 export interface ImportStructureOptions {
   /** Sync keeps the original title; a user-facing import marks the copy. */
   skipImportedSuffix?: boolean
+  /**
+   * Which pack the story binds to, and how to re-key its entities' values for that pack. Absent
+   * only in tests that predate the binding step; the pipeline always supplies it.
+   */
+  packBinding?: StoryPackBinding
+  /**
+   * Fired the moment the story row exists, before the rest of the structure is written. Lets a
+   * caller start treating the import as rollback-eligible without waiting for this whole
+   * function to resolve — a failure anywhere below (e.g. a bad chapter row) must still trigger a
+   * cleanup of everything inserted so far, not just of failures after this function returns.
+   */
+  onStoryCreated?: () => void
 }
 
 /**
@@ -35,19 +65,50 @@ export async function importStructure(
 ): Promise<void> {
   const { newStoryId, oldToNewId, branchIdMap, checkpointIdMap } = maps
   const { mapBranchId, mapEntryId, mapOverridesId, remapEntityId } = createMappers(maps)
-  const { skipImportedSuffix = false } = options
-  const remapCardState = (state: CardCampaignState | null | undefined) => {
-    if (!state) return state ?? null
-    const copy = structuredClone(state)
-    for (const precedent of copy.precedents) {
-      if (precedent.createdAtEntryId) {
-        precedent.createdAtEntryId = mapEntryId(precedent.createdAtEntryId) ?? undefined
-      }
-    }
-    return copy
-  }
+  const { skipImportedSuffix = false, packBinding, onStoryCreated } = options
+  const remapPrecedent = (precedent: CardRulingPrecedent): CardRulingPrecedent =>
+    precedent.createdAtEntryId
+      ? { ...precedent, createdAtEntryId: mapEntryId(precedent.createdAtEntryId) ?? undefined }
+      : precedent
 
-  const importedStory: Omit<Story, 'createdAt' | 'updatedAt'> = {
+  const remapCardRuling = (ruling: CardRuling | null | undefined): CardRuling | null =>
+    ruling
+      ? {
+          ...ruling,
+          operations: ruling.operations.map((op) =>
+            op.type === 'add-precedent' ? { ...op, precedent: remapPrecedent(op.precedent) } : op,
+          ),
+        }
+      : null
+
+  const remapCardState = (state: CardCampaignState | null | undefined): CardCampaignState | null =>
+    state
+      ? {
+          ...state,
+          precedents: state.precedents.map(remapPrecedent),
+          lastRuling: remapCardRuling(state.lastRuling),
+        }
+      : null
+
+  const remapEntryMetadata = (metadata: EntryMetadata | null): EntryMetadata | null =>
+    metadata?.cardRulingDraft
+      ? { ...metadata, cardRulingDraft: remapCardRuling(metadata.cardRulingDraft) ?? undefined }
+      : metadata
+
+  /**
+   * Re-key one entity's runtime variable values for the pack the story is being bound to, before
+   * its row is inserted. In memory and in passing: no extra pass over the rows, and nothing new
+   * inside the rollback window.
+   */
+  const remapMetadata = <T>(metadata: T, entityType: RuntimeEntityType): T =>
+    remapRuntimeVars(
+      metadata as Record<string, unknown> | null,
+      entityType,
+      packBinding?.sourceRuntimeVars,
+      packBinding?.targetRuntimeVars,
+    ) as T
+
+  const importedStory: CreateStoryInput = {
     id: newStoryId,
     title: skipImportedSuffix ? data.story.title : `${data.story.title} (Imported)`,
     description: data.story.description,
@@ -61,9 +122,12 @@ export async function importStructure(
     timeTracker: data.story.timeTracker ?? null, // Restore time tracker from export
     currentBranchId: null, // Set after branch import (if available)
     currentBgImage: data.story.currentBgImage || null,
+    packId: packBinding?.packId ?? null,
+    customVariableValues: packBinding?.customVariableValues ?? null,
   }
 
   await database.createStory(importedStory)
+  onStoryCreated?.()
 
   // Branches: parents must exist before children, so insert topologically rather than in
   // array order. Checkpoint links are recorded now and applied once checkpoints exist.
@@ -123,8 +187,70 @@ export async function importStructure(
     }
   }
 
+  // An older file's delta is a graph of entity ids minted by the exporting install, like the
+  // checkpoint snapshots further down, so it is remapped before it becomes change records.
+  const remapWorldStateDelta = (
+    delta: WorldStateDelta | null | undefined,
+  ): WorldStateDelta | null => {
+    if (!delta) return null
+
+    // Rebuilt field by field rather than spread, so a delta written by an older version (or a
+    // hand-edited file) arrives normalised instead of throwing half-way through the import.
+    const previousState = delta.previousState
+    const createdEntities = delta.createdEntities
+
+    return {
+      classificationResult: delta.classificationResult ?? {},
+      previousState: {
+        characters: (previousState?.characters ?? []).map((c) => ({
+          ...c,
+          id: remapEntityId(c.id),
+          metadata: remapMetadata(c.metadata, 'character'),
+        })),
+        locations: (previousState?.locations ?? []).map((l) => ({
+          ...l,
+          id: remapEntityId(l.id),
+          metadata: remapMetadata(l.metadata, 'location'),
+        })),
+        items: (previousState?.items ?? []).map((i) => ({
+          ...i,
+          id: remapEntityId(i.id),
+          metadata: remapMetadata(i.metadata, 'item'),
+          // 'inventory' is a sentinel, not an id — same rule as the item loop below.
+          location: i.location === 'inventory' ? 'inventory' : remapEntityId(i.location),
+        })),
+        storyBeats: (previousState?.storyBeats ?? []).map((b) => ({
+          ...b,
+          id: remapEntityId(b.id),
+          metadata: remapMetadata(b.metadata, 'story_beat'),
+        })),
+        currentLocationId: previousState?.currentLocationId
+          ? remapEntityId(previousState.currentLocationId)
+          : null,
+        timeTracker: previousState?.timeTracker ?? null,
+      },
+      createdEntities: {
+        characterIds: (createdEntities?.characterIds ?? []).map(remapEntityId),
+        locationIds: (createdEntities?.locationIds ?? []).map(remapEntityId),
+        itemIds: (createdEntities?.itemIds ?? []).map(remapEntityId),
+        storyBeatIds: (createdEntities?.storyBeatIds ?? []).map(remapEntityId),
+      },
+    }
+  }
+
+  const legacyRecords: WorldStateRecord[] = []
   for (const entry of data.entries) {
     const newEntryId = oldToNewId.get(entry.id) ?? crypto.randomUUID()
+    const delta = remapWorldStateDelta(entry.worldStateDelta)
+    if (delta) {
+      const scope = {
+        id: newEntryId,
+        storyId: newStoryId,
+        branchId: mapBranchId(entry.branchId ?? null),
+        createdAt: entry.createdAt,
+      } as StoryEntry
+      legacyRecords.push(...fromWorldStateDelta(scope, delta))
+    }
 
     await database.addStoryEntry({
       id: newEntryId,
@@ -133,15 +259,39 @@ export async function importStructure(
       content: entry.content,
       parentId: entry.parentId ? (oldToNewId.get(entry.parentId) ?? null) : null,
       position: entry.position,
-      metadata: entry.metadata,
+      metadata: remapEntryMetadata(entry.metadata),
       branchId: mapBranchId(entry.branchId ?? null),
       translatedContent: entry.translatedContent ?? null,
       translationLanguage: entry.translationLanguage ?? null,
       originalInput: entry.originalInput ?? null,
-      worldStateDelta: entry.worldStateDelta ?? null,
+      // `reasoning` is optional-undefined rather than nullable, unlike the two below;
+      // `addStoryEntry` turns the undefined into a NULL column either way.
+      reasoning: entry.reasoning,
       suggestedActions: entry.suggestedActions ?? null,
       cardGameState: remapCardState(entry.cardGameState),
-      cardRuling: entry.cardRuling ?? null,
+      cardRuling: remapCardRuling(entry.cardRuling),
+    })
+  }
+
+  // After the entries, because the anchor's foreign key points at one. An anchor whose entry
+  // did not survive the import, or whose time cannot be read, is dropped rather than failing
+  // the whole import: an assertion with no position or no time cannot bound a reconciliation.
+  for (const anchor of data.timeAnchors ?? []) {
+    const newEntryId = oldToNewId.get(anchor.entryId)
+    if (!newEntryId) continue
+    const asserted = anchor.assertedTime
+    const readable =
+      !!asserted &&
+      [asserted.years, asserted.days, asserted.hours, asserted.minutes].every(Number.isFinite)
+    if (!readable) continue
+
+    await database.setTimeAnchor({
+      id: crypto.randomUUID(),
+      storyId: newStoryId,
+      entryId: newEntryId,
+      assertedTime: normalizeTime(asserted),
+      note: anchor.note ?? null,
+      createdAt: anchor.createdAt ?? Date.now(),
     })
   }
 
@@ -156,7 +306,8 @@ export async function importStructure(
       relationship: char.relationship,
       traits: char.traits,
       status: char.status,
-      metadata: char.metadata,
+      metadata: remapMetadata(char.metadata, 'character'),
+      npcState: char.npcState ?? null,
       visualDescriptors: char.visualDescriptors ?? {},
       portrait: char.portrait ?? null,
       branchId: mapBranchId(char.branchId ?? null),
@@ -182,7 +333,7 @@ export async function importStructure(
       visited: loc.visited,
       current: loc.current,
       connections: loc.connections.map((c) => oldToNewId.get(c) ?? c),
-      metadata: loc.metadata,
+      metadata: remapMetadata(loc.metadata, 'location'),
       branchId: mapBranchId(loc.branchId ?? null),
       overridesId: mapOverridesId(loc.overridesId),
       deleted: loc.deleted ?? false,
@@ -207,7 +358,7 @@ export async function importStructure(
       quantity: item.quantity,
       equipped: item.equipped,
       location: mappedLocation,
-      metadata: item.metadata,
+      metadata: remapMetadata(item.metadata, 'item'),
       branchId: mapBranchId(item.branchId ?? null),
       overridesId: mapOverridesId(item.overridesId),
       deleted: item.deleted ?? false,
@@ -229,7 +380,7 @@ export async function importStructure(
       status: beat.status,
       triggeredAt: beat.triggeredAt,
       resolvedAt: beat.resolvedAt ?? null,
-      metadata: beat.metadata,
+      metadata: remapMetadata(beat.metadata, 'story_beat'),
       branchId: mapBranchId(beat.branchId ?? null),
       overridesId: mapOverridesId(beat.overridesId),
       deleted: beat.deleted ?? false,
@@ -255,13 +406,6 @@ export async function importStructure(
       adventureState: entry.adventureState,
       creativeState: entry.creativeState,
       injection: entry.injection,
-      firstMentioned: entry.firstMentioned
-        ? (oldToNewId.get(entry.firstMentioned) ?? entry.firstMentioned)
-        : null,
-      lastMentioned: entry.lastMentioned
-        ? (oldToNewId.get(entry.lastMentioned) ?? entry.lastMentioned)
-        : null,
-      mentionCount: entry.mentionCount || 0,
       createdBy: entry.createdBy || 'import',
       createdAt: entry.createdAt || Date.now(),
       updatedAt: Date.now(),
@@ -272,22 +416,109 @@ export async function importStructure(
     })
   }
 
+  // State Tracking records (added in v1.11.0), in their original order so `seq` keeps it. A file
+  // carries these or the older deltas, never both (`validateExport`).
+  const fileRecords = [...(data.worldStateRecords ?? [])]
+    .sort((a, b) => a.seq - b.seq)
+    .map((record) =>
+      remapRecord(record, {
+        newStoryId,
+        mapEntryId: (id) => oldToNewId.get(id),
+        mapBranchId,
+        mapEntityId: remapEntityId,
+        remapMetadata: (metadata, type) => remapMetadata(metadata, type as RuntimeEntityType),
+      }),
+    )
+    .filter((record) => record !== null)
+  const importedEntries = new Map(data.entries.map((e) => [e.id, e]))
+  const fileMarks = (data.worldStateMarks ?? [])
+    .map((mark) =>
+      remapMark(mark, {
+        newStoryId,
+        mapEntryId: (id) => (importedEntries.has(id) ? oldToNewId.get(id) : undefined),
+        mapBranchId,
+        mapMarkedId: (type, id) =>
+          type === 'checkpoint'
+            ? checkpointIdMap.get(id)
+            : type === 'chapter'
+              ? oldToNewId.get(id)
+              : undefined,
+      }),
+    )
+    .filter((mark) => mark !== null)
+    .filter((mark, i, all) => all.findIndex((m) => m.id === mark.id) === i)
+  // A file from before marks: each chapter and checkpoint is placed by when it was made.
+  const unmarked: WorldStateMark[] = []
+  if (!data.worldStateMarks) {
+    // At a fork point a checkpoint may hold a child's state; unmarked, it is never an anchor.
+    const forks = new Set((data.branches ?? []).map((b) => b.forkEntryId))
+    const owners = [
+      ...(data.checkpoints ?? [])
+        .filter((cp) => !forks.has(cp.lastEntryId))
+        .map((cp) => ({
+          type: 'checkpoint' as const,
+          id: checkpointIdMap.get(cp.id),
+          entryId: cp.lastEntryId,
+          // A checkpoint belongs to its entry's branch.
+          branchId: importedEntries.get(cp.lastEntryId)?.branchId ?? null,
+          createdAt: cp.createdAt ?? 0,
+        })),
+      ...(data.chapters ?? []).map((ch) => ({
+        type: 'chapter' as const,
+        id: oldToNewId.get(ch.id),
+        entryId: ch.endEntryId,
+        branchId: ch.branchId ?? null,
+        createdAt: ch.createdAt,
+      })),
+    ]
+    for (const owner of owners) {
+      const entryId = importedEntries.has(owner.entryId) && oldToNewId.get(owner.entryId)
+      if (!entryId || !owner.id) continue
+      const scope = { storyId: newStoryId, branchId: mapBranchId(owner.branchId), entryId }
+      unmarked.push({ ...markRecord(scope, owner.type, owner.id), createdAt: owner.createdAt })
+    }
+  }
+  const positions = new Map(data.entries.map((e) => [oldToNewId.get(e.id), e.position]))
+  const written = inWriteOrder({
+    converted: legacyRecords,
+    records: fileRecords,
+    marks: fileMarks,
+    unmarked,
+    positionOf: (id) => positions.get(id),
+  })
+  if (written.length > 0) {
+    await database.transaction(
+      written.map((w) =>
+        'record' in w
+          ? database.worldStateRecordStatement(w.record)
+          : database.worldStateMarkStatement(w.mark),
+      ),
+    )
+  }
+
   // Checkpoints (added in v1.6.0). Their snapshots are whole entity graphs, each needing the
   // same remapping as the live rows above.
   if (data.checkpoints) {
-    const remapStoryEntry = (entry: StoryEntry): StoryEntry => ({
+    // An older file's copies carry deltas; nothing reads them, so they are dropped.
+    const remapStoryEntry = ({
+      worldStateDelta: _delta,
+      ...entry
+    }: ExportedStoryEntry): StoryEntry => ({
       ...entry,
       id: remapEntityId(entry.id),
       storyId: newStoryId,
       parentId: entry.parentId ? (remapEntityId(entry.parentId) ?? entry.parentId) : null,
       branchId: mapBranchId(entry.branchId ?? null),
+      metadata: remapEntryMetadata(entry.metadata),
       cardGameState: remapCardState(entry.cardGameState),
+      cardRuling: remapCardRuling(entry.cardRuling),
     })
     const remapCharacter = (char: Character): Character => ({
       ...char,
       id: remapEntityId(char.id),
       storyId: newStoryId,
       branchId: mapBranchId(char.branchId ?? null),
+      metadata: remapMetadata(char.metadata, 'character'),
     })
     const remapLocation = (loc: Location): Location => ({
       ...loc,
@@ -295,6 +526,7 @@ export async function importStructure(
       storyId: newStoryId,
       branchId: mapBranchId(loc.branchId ?? null),
       connections: loc.connections.map((id) => oldToNewId.get(id) ?? id),
+      metadata: remapMetadata(loc.metadata, 'location'),
     })
     const remapItem = (item: Item): Item => ({
       ...item,
@@ -305,12 +537,14 @@ export async function importStructure(
         item.location === 'inventory'
           ? 'inventory'
           : (oldToNewId.get(item.location) ?? item.location),
+      metadata: remapMetadata(item.metadata, 'item'),
     })
     const remapStoryBeat = (beat: StoryBeat): StoryBeat => ({
       ...beat,
       id: remapEntityId(beat.id),
       storyId: newStoryId,
       branchId: mapBranchId(beat.branchId ?? null),
+      metadata: remapMetadata(beat.metadata, 'story_beat'),
     })
     const remapChapter = (chapter: Chapter): Chapter => ({
       ...chapter,
@@ -325,12 +559,6 @@ export async function importStructure(
       id: remapEntityId(entry.id),
       storyId: newStoryId,
       branchId: mapBranchId(entry.branchId ?? null),
-      firstMentioned: entry.firstMentioned
-        ? (oldToNewId.get(entry.firstMentioned) ?? entry.firstMentioned)
-        : null,
-      lastMentioned: entry.lastMentioned
-        ? (oldToNewId.get(entry.lastMentioned) ?? entry.lastMentioned)
-        : null,
     })
 
     for (const checkpoint of data.checkpoints) {
@@ -378,24 +606,27 @@ export async function importStructure(
     // Pre-mapped, so this id matches the one checkpoint snapshots above already used.
     const newChapterId = oldToNewId.get(chapter.id) ?? crypto.randomUUID()
 
-    await database.addChapter({
-      id: newChapterId,
-      storyId: newStoryId,
-      number: chapter.number,
-      title: chapter.title,
-      startEntryId: oldToNewId.get(chapter.startEntryId) ?? chapter.startEntryId,
-      endEntryId: oldToNewId.get(chapter.endEntryId) ?? chapter.endEntryId,
-      entryCount: chapter.entryCount,
-      summary: chapter.summary,
-      startTime: chapter.startTime,
-      endTime: chapter.endTime,
-      keywords: chapter.keywords,
-      characters: chapter.characters,
-      locations: chapter.locations,
-      plotThreads: chapter.plotThreads,
-      emotionalTone: chapter.emotionalTone,
-      branchId: chapter.branchId ? (branchIdMap.get(chapter.branchId) ?? null) : null,
-      createdAt: chapter.createdAt,
-    })
+    await database.addChapter(
+      {
+        id: newChapterId,
+        storyId: newStoryId,
+        number: chapter.number,
+        title: chapter.title,
+        startEntryId: oldToNewId.get(chapter.startEntryId) ?? chapter.startEntryId,
+        endEntryId: oldToNewId.get(chapter.endEntryId) ?? chapter.endEntryId,
+        entryCount: chapter.entryCount,
+        summary: chapter.summary,
+        startTime: chapter.startTime,
+        endTime: chapter.endTime,
+        keywords: chapter.keywords,
+        characters: chapter.characters,
+        locations: chapter.locations,
+        plotThreads: chapter.plotThreads,
+        emotionalTone: chapter.emotionalTone,
+        branchId: chapter.branchId ? (branchIdMap.get(chapter.branchId) ?? null) : null,
+        createdAt: chapter.createdAt,
+      },
+      { mark: false },
+    )
   }
 }

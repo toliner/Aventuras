@@ -6,8 +6,8 @@
  * Modules don't call each other directly - they communicate through events and shared state.
  */
 
-import { createLogger } from '$lib/log'
-import type { StoryMode } from '$lib/types'
+import { createLogger } from '#lib/log.ts'
+import type { ActionInputType, StoryMode } from '#lib/types/index.ts'
 
 const log = createLogger('EventBus')
 const logStreamingEvents = false
@@ -35,6 +35,7 @@ export type EventType =
   | 'StoryLoaded' // Story loaded into state
   | 'StoryCreated' // New story created
   | 'ModeChanged' // Story mode changed
+  | 'BranchSwitched' // Active branch changed (entries already reloaded)
   | 'BackgroundImageAnalysisStarted' // Started analyzing narrative for background image
   | 'BackgroundImageAnalysisComplete' // Finished analyzing narrative for background image
   | 'BackgroundImageAnalysisFailed' // Background image analysis or generation failed
@@ -45,7 +46,7 @@ export type EventType =
 export interface UserInputEvent {
   type: 'UserInput'
   text: string
-  actionType?: 'do' | 'say' | 'think' | 'story' | 'direction' | 'free'
+  actionType?: ActionInputType | 'direction'
 }
 
 export interface ContextReadyEvent {
@@ -125,6 +126,12 @@ export interface StoryCreatedEvent {
 export interface ModeChangedEvent {
   type: 'ModeChanged'
   mode: StoryMode
+}
+
+export interface BranchSwitchedEvent {
+  type: 'BranchSwitched'
+  /** The branch now active, or null for the main branch */
+  branchId: string | null
 }
 
 export interface SaveCompleteEvent {
@@ -210,6 +217,7 @@ export type AventuraEvent =
   | StoryLoadedEvent
   | StoryCreatedEvent
   | ModeChangedEvent
+  | BranchSwitchedEvent
   | SaveCompleteEvent
   | ImageAnalysisStartedEvent
   | ImageAnalysisCompleteEvent
@@ -341,10 +349,6 @@ export function emitUserInput(text: string, actionType?: UserInputEvent['actionT
 
 export function emitNarrativeResponse(messageId: string, content: string): void {
   eventBus.emit<NarrativeResponseEvent>({ type: 'NarrativeResponse', messageId, content })
-}
-
-export function emitClassificationComplete(messageId: string, result: any): void {
-  eventBus.emit<ClassificationCompleteEvent>({ type: 'ClassificationComplete', messageId, result })
 }
 
 export function emitStateUpdated(changes: StateUpdatedEvent['changes']): void {

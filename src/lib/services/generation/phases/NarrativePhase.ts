@@ -5,7 +5,7 @@
  * - Coordinate streaming narrative generation via AIService
  * - Yield narrative chunks as they arrive
  * - Handle abort signals properly
- * - Retry on empty responses (up to 3 attempts)
+ * - Retry on empty responses (up to 3 passes)
  */
 
 import type {
@@ -18,23 +18,43 @@ import type {
   WorldState,
   RetrievalResult,
 } from '../types'
-import type { Story, StoryEntry } from '$lib/types'
-import type { StyleReviewResult } from '$lib/services/ai/generation/StyleReviewerService'
-import type { StreamChunk } from '$lib/services/ai/core/types'
+import type { Story, StoryEntry } from '#lib/types/index.ts'
+import type { StyleReviewResult } from '#lib/services/ai/generation/StyleReviewerService.ts'
+import { STREAM_FAILURE, type StreamChunk } from '#lib/services/ai/core/types.ts'
+import { NoOutputGeneratedError } from 'ai'
+import {
+  NO_ACTIVITY,
+  describeActivityError,
+  failStep,
+  type ActivityReporter,
+} from '#lib/services/activity/index.ts'
 
 const MAX_EMPTY_RESPONSE_RETRIES = 3
+const EMPTY_RESPONSE = 'Empty response'
+
+/**
+ * A failure before any text that is worth another pass: one the stream itself reported, or a
+ * stream that produced nothing. Not a refused request, whose transport retries are spent, nor a
+ * fault before any request was sent, which another pass would only repeat.
+ */
+const passesAgain = (error: unknown) =>
+  (error instanceof Error && error.name === STREAM_FAILURE) ||
+  NoOutputGeneratedError.isInstance(error)
 
 /** Dependencies for narrative phase - injected to avoid tight coupling */
 export interface NarrativeDependencies {
+  /** Absent in tests and anywhere reporting is not wired; see NO_ACTIVITY. */
+  activity?: ActivityReporter
   streamNarrative: (
     entries: StoryEntry[],
     worldState: WorldState,
     story: Story | null | undefined,
-    useTieredContext: boolean,
     styleReview: StyleReviewResult | null | undefined,
     retrievedContext: string | null | undefined,
     signal: AbortSignal | undefined,
     timelineFillResult: RetrievalResult['timelineFillResult'],
+    worldStateBlock: string | null | undefined,
+    activityParentId?: string,
   ) => AsyncIterable<StreamChunk>
 }
 
@@ -46,19 +66,20 @@ export interface NarrativeInput {
   retrievalResult: RetrievalResult
   styleReview: StyleReviewResult | null | undefined
   abortSignal?: AbortSignal
+  /** Step this phase nests under. */
+  activityParentId?: string | null
 }
 
 /** Result from narrative phase */
 export interface NarrativeResult {
   content: string
   reasoning: string
-  chunkCount: number
 }
 
 /**
  * NarrativePhase service
  * Streams narrative generation, yielding chunks as they arrive.
- * Handles automatic retry on empty responses (up to 3 attempts).
+ * Handles automatic retry on empty responses (up to 3 passes).
  */
 export class NarrativePhase {
   constructor(private deps: NarrativeDependencies) {}
@@ -68,38 +89,76 @@ export class NarrativePhase {
     yield { type: 'phase_start', phase: 'narrative' } satisfies PhaseStartEvent
 
     const { visibleEntries, worldState, story, retrievalResult, styleReview, abortSignal } = input
+    const activity = this.deps.activity ?? NO_ACTIVITY
+    const narrativeStepId = activity.startStep('Narrative', { parentId: input.activityParentId })
+
     let fullResponse = ''
     let fullReasoning = ''
-    let chunkCount = 0
+    let contentChunks = 0
     let retryCount = 0
+    // Why the last pass failed, when it failed with an error rather than an empty answer.
+    let lastError: unknown = null
 
     while (retryCount < MAX_EMPTY_RESPONSE_RETRIES) {
       if (abortSignal?.aborted) {
+        activity.endStep(narrativeStepId, 'skipped')
         yield { type: 'aborted', phase: 'narrative' } satisfies AbortedEvent
         return null
       }
 
       fullResponse = ''
       fullReasoning = ''
-      chunkCount = 0
+      contentChunks = 0
+
+      // Passes are empty-answer retries; transport attempts nest inside each pass. The first pass
+      // gets a step of its own only once a second follows it.
+      const passId =
+        retryCount > 0
+          ? activity.startStep(`Pass ${retryCount + 1}`, {
+              parentId: narrativeStepId,
+              attempt: true,
+            })
+          : ''
+      const parentId = passId || narrativeStepId
+      // The wait gives way to the response as soon as it starts arriving, content or not, so the
+      // two are consecutive children of the pass and an empty answer still shows as one.
+      let waitId = activity.startStep('Waiting for model', { parentId })
+      let streamId = ''
+      const closePass = (error: string) => {
+        if (passId) activity.endStep(passId, 'failed', undefined, error)
+        else
+          activity.groupChildren?.(narrativeStepId, 'Pass 1', {
+            status: 'failed',
+            error,
+            attempt: true,
+          })
+      }
 
       try {
         for await (const chunk of this.deps.streamNarrative(
           visibleEntries,
           worldState,
           story,
-          true, // useTieredContext
           styleReview,
           retrievalResult.combinedContext,
           abortSignal,
           retrievalResult.timelineFillResult,
+          retrievalResult.worldStateBlock,
+          parentId,
         )) {
           if (abortSignal?.aborted) {
+            for (const id of [waitId, streamId, passId, narrativeStepId])
+              activity.endStep(id, 'skipped')
             yield { type: 'aborted', phase: 'narrative' } satisfies AbortedEvent
             return null
           }
 
-          chunkCount++
+          if (waitId && (chunk.started || chunk.content || chunk.reasoning)) {
+            activity.endStep(waitId)
+            waitId = ''
+            streamId = activity.startStep('Generating', { parentId, isLLM: true })
+          }
+          if (chunk.started) continue
 
           // Accumulate content and reasoning
           if (chunk.content) {
@@ -111,6 +170,7 @@ export class NarrativePhase {
 
           // Yield chunk if there's any content or reasoning to display
           if (chunk.content || chunk.reasoning) {
+            contentChunks++
             yield {
               type: 'narrative_chunk',
               content: chunk.content || '',
@@ -123,12 +183,32 @@ export class NarrativePhase {
           }
         }
 
+        activity.endStep(waitId, 'done', 'no response')
+        activity.endStep(
+          streamId,
+          'done',
+          contentChunks ? `${contentChunks} chunk${contentChunks === 1 ? '' : 's'}` : 'no content',
+        )
         if (fullResponse.trim()) {
+          activity.endStep(passId)
           break // Success
         }
+        closePass(EMPTY_RESPONSE)
+        lastError = null
         retryCount++
       } catch (error) {
-        if (error instanceof Error && error.name === 'AbortError') {
+        const aborted = error instanceof Error && error.name === 'AbortError'
+        // Text streamed before the error is kept as the narration: it was paid for.
+        const partial = !!fullResponse.trim()
+        if (!aborted && !partial && passesAgain(error)) {
+          for (const id of [waitId, streamId]) failStep(activity, id, error)
+          closePass(describeActivityError(error))
+          lastError = error
+          retryCount++
+          continue
+        }
+        for (const id of [waitId, streamId, passId, narrativeStepId]) failStep(activity, id, error)
+        if (aborted) {
           yield { type: 'aborted', phase: 'narrative' } satisfies AbortedEvent
           return null
         }
@@ -136,22 +216,28 @@ export class NarrativePhase {
           type: 'error',
           phase: 'narrative',
           error: error instanceof Error ? error : new Error(String(error)),
-          fatal: true,
+          fatal: !partial,
         } satisfies ErrorEvent
-        return null
+        if (!partial) return null
+        break
       }
     }
 
     if (abortSignal?.aborted) {
+      activity.endStep(narrativeStepId, 'skipped')
       yield { type: 'aborted', phase: 'narrative' } satisfies AbortedEvent
       return null
     }
 
     if (!fullResponse.trim()) {
+      const reason = lastError
+        ? `Failed after ${MAX_EMPTY_RESPONSE_RETRIES} passes: ${describeActivityError(lastError)}`
+        : `${EMPTY_RESPONSE} after ${MAX_EMPTY_RESPONSE_RETRIES} passes`
+      activity.endStep(narrativeStepId, 'failed', undefined, reason)
       yield {
         type: 'error',
         phase: 'narrative',
-        error: new Error(`Empty response after ${MAX_EMPTY_RESPONSE_RETRIES} attempts`),
+        error: new Error(reason),
         fatal: true,
       } satisfies ErrorEvent
       return null
@@ -160,8 +246,9 @@ export class NarrativePhase {
     const result: NarrativeResult = {
       content: fullResponse,
       reasoning: fullReasoning,
-      chunkCount,
     }
+
+    activity.endStep(narrativeStepId)
 
     yield {
       type: 'phase_complete',

@@ -1,9 +1,52 @@
+import { normalizeImageDataUrl } from '#lib/utils/image.ts'
+
 /**
  * Inline Image Parser
  *
  * Parses and extracts <pic> tags from narrative content for inline image generation.
  * Similar to the st-image-auto-generation SillyTavern plugin approach.
  */
+
+/**
+ * One `<pic ... />` or `<pic ...></pic>` tag, attributes captured.
+ *
+ * `[^>]*?` was used here for years and gets the attribute section wrong twice over:
+ *
+ * - A prompt containing `>` ("a sign reading 10 > 9") ends the match early, so *no* rule
+ *   fires. The consequence is not a missing image but the literal `<pic ...>` string
+ *   surviving into rendered narration, with `stripPicTags` agreeing there is nothing
+ *   there to strip.
+ * - It cannot tell a quote that closes an attribute from one inside its value.
+ *
+ * Matching quoted runs explicitly fixes both: `"[^"]*"` and `'[^']*'` consume a whole
+ * value including any `>` in it, and anything outside a quoted run still may not contain
+ * `>`, so a genuinely unterminated tag does not swallow the rest of the narration.
+ */
+const PIC_TAG = String.raw`<pic\s+((?:"[^"]*"|'[^']*'|[^>"'])*?)(?:\/>|>\s*<\/pic>)`
+
+/**
+ * A fresh regex for the pic-tag pattern.
+ *
+ * A function, not a shared constant: with the `g` flag a shared instance carries
+ * `lastIndex` between callers, and this pattern is used by six of them across two modules.
+ * Exported so `ImageEmbeddingService` -- which does the actual placeholder swap during
+ * rendering -- cannot drift from the parser. It had its own copy of the old pattern, so a
+ * tag the parser accepted could still be left un-swapped in the rendered narration.
+ */
+export const picTagRegex = (flags = 'gi') => new RegExp(PIC_TAG, flags)
+
+/**
+ * Read one attribute's value, tolerating the other quote character inside it.
+ *
+ * `["']([^"']+)["']` could not: `prompt="a knight's blade"` captured `a knight`, which then
+ * fell under the ten-character floor, so the tag was dropped and the image never generated
+ * -- silently, mid-narration, for any prompt containing an apostrophe.
+ */
+function readAttribute(attributes: string, name: string): string | null {
+  const match = attributes.match(new RegExp(`${name}\\s*=\\s*("([^"]*)"|'([^']*)')`, 'i'))
+  if (!match) return null
+  return match[2] ?? match[3] ?? null
+}
 
 export interface ParsedPicTag {
   /** Full original tag text */
@@ -28,10 +71,9 @@ export interface ParsedPicTag {
 export function extractPicTags(content: string): ParsedPicTag[] {
   const tags: ParsedPicTag[] = []
 
-  // Match <pic ... /> or <pic ...></pic>
-  // Handles multiline prompts and various attribute orders
-  // Captures: full match, attributes section
-  const regex = /<pic\s+([^>]*?)(?:\/>|>\s*<\/pic>)/gi
+  // Match <pic ... /> or <pic ...></pic>. Handles multiline prompts, various attribute
+  // orders, and quotes or angle brackets inside a value -- see PIC_TAG.
+  const regex = picTagRegex()
 
   let match
   while ((match = regex.exec(content)) !== null) {
@@ -39,17 +81,13 @@ export function extractPicTags(content: string): ParsedPicTag[] {
     const attributes = match[1]
 
     // Extract prompt attribute (required)
-    const promptMatch = attributes.match(/prompt=["']([^"']+)["']/i)
-    const prompt = promptMatch ? promptMatch[1] : ''
+    const prompt = readAttribute(attributes, 'prompt') ?? ''
 
     // Extract characters attribute (optional)
-    const charsMatch = attributes.match(/characters=["']([^"']*)["']/i)
-    const characters = charsMatch
-      ? charsMatch[1]
-          .split(',')
-          .map((c) => c.trim())
-          .filter((c) => c)
-      : []
+    const characters = (readAttribute(attributes, 'characters') ?? '')
+      .split(',')
+      .map((c) => c.trim())
+      .filter((c) => c)
 
     // Only include tags with valid prompts
     if (prompt && prompt.length >= 10) {
@@ -80,11 +118,20 @@ export function hasIncompletePicTag(content: string): { incomplete: boolean; saf
     return { incomplete: false, safeEnd: content.length }
   }
 
-  // Check if there's a closing after the last open
-  const afterOpen = content.slice(lastPicOpen)
-  const hasClose = afterOpen.includes('/>') || afterOpen.includes('</pic>')
+  // Whether the last opener has actually closed, decided by the same pattern every other
+  // rule uses rather than by looking for the closing characters anywhere after it.
+  //
+  // The old test was `afterOpen.includes('/>') || afterOpen.includes('</pic>')`, which
+  // cannot tell a terminator from the same characters inside an attribute value. A prompt
+  // still mid-stream at `<pic prompt="the sign read 10 /> 9` was declared complete, the
+  // renderer ran on it, and half a tag reached the page. The same held for a bare `>`.
+  //
+  // `lastIndexOf` guarantees there is no further opener, so a match can only start at 0:
+  // anything else means the text after this opener merely resembles a tag.
+  const rest = content.slice(lastPicOpen)
+  const match = picTagRegex('i').exec(rest)
 
-  if (hasClose) {
+  if (match && match.index === 0) {
     return { incomplete: false, safeEnd: content.length }
   }
 
@@ -94,7 +141,7 @@ export function hasIncompletePicTag(content: string): { incomplete: boolean; saf
 /**
  * Escape HTML special characters for safe attribute values.
  */
-function escapeHtml(str: string): string {
+export function escapeHtml(str: string): string {
   return str
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -123,7 +170,10 @@ function buildPlaceholder(
   innerContent: string,
 ): string {
   const shimmer = status !== 'failed' ? '<div class="placeholder-shimmer"></div>' : ''
-  return `<div class="inline-image-placeholder ${status}" data-image-id="${imageId}" data-prompt="${escapeHtml(prompt)}">
+  // No id while streaming and none for a missing record: the attribute is a click target,
+  // and an empty one resolves to no image at all.
+  const idAttribute = imageId ? ` data-image-id="${imageId}"` : ''
+  return `<div class="inline-image-placeholder ${status}"${idAttribute} data-prompt="${escapeHtml(prompt)}">
     ${shimmer}
     <div class="placeholder-content">${innerContent}</div>
   </div>`
@@ -146,15 +196,44 @@ function errorWithInfo(errorMsg: string, shortPrompt: string, imageId: string): 
     ${retryButton(imageId)}`
 }
 
+/**
+ * A tag whose image record is gone: the generation never reached the database, or the
+ * record was removed under it. Offering the rescan is the difference between a narration
+ * that lost a paragraph's worth of markup for no stated reason and one the reader can fix.
+ *
+ * A tag with no prompt gets the notice without the button. There is nothing to generate
+ * from it, and the placeholder still has to appear: silently rendering it as the empty
+ * string is how the markup went missing from the narration in the first place.
+ */
+/** A tag past the per-message budget: no record, and none is coming. */
+function overBudgetInfo(shortPrompt: string): string {
+  return `<div class="placeholder-error-icon">${errorIconSvg}</div>
+    <div class="placeholder-info">
+      <span class="placeholder-status error">Past the per-message image limit</span>
+      <span class="placeholder-prompt">${escapeHtml(shortPrompt)}</span>
+    </div>`
+}
+
+function missingRecordInfo(prompt: string, shortPrompt: string): string {
+  const action = prompt
+    ? `\n    <button class="inline-image-btn create-missing-btn" data-action="create-missing" data-prompt="${escapeHtml(prompt)}" title="Recreate this image">Generate</button>`
+    : ''
+  return `<div class="placeholder-error-icon">${errorIconSvg}</div>
+    <div class="placeholder-info">
+      <span class="placeholder-status error">Image record missing</span>
+      <span class="placeholder-prompt">${escapeHtml(shortPrompt)}</span>
+    </div>${action}`
+}
+
 // ─── Completed image renderers ───
 
 function renderCompleteImage(imageId: string, prompt: string, imageData: string): string {
-  return `<div class="inline-generated-image" data-image-id="${imageId}" data-prompt="${escapeHtml(prompt)}" data-action="view" role="button" tabindex="0"><img src="data:image/png;base64,${imageData}" alt="${escapeHtml(prompt)}" loading="lazy" /></div>`
+  return `<div class="inline-generated-image" data-image-id="${imageId}" data-prompt="${escapeHtml(prompt)}" data-action="view" role="button" tabindex="0"><img src="${normalizeImageDataUrl(imageData)}" alt="${escapeHtml(prompt)}" loading="lazy" /></div>`
 }
 
 function renderRegeneratingImage(imageId: string, prompt: string, imageData: string): string {
   return `<div class="inline-generated-image regenerating" data-image-id="${imageId}" data-prompt="${escapeHtml(prompt)}">
-    <img src="data:image/png;base64,${imageData}" alt="${escapeHtml(prompt)}" loading="lazy" class="regenerating-image" />
+    <img src="${normalizeImageDataUrl(imageData)}" alt="${escapeHtml(prompt)}" loading="lazy" class="regenerating-image" />
     <div class="regenerating-overlay">
       <div class="regenerating-content">
         <svg class="regenerating-spinner" viewBox="0 0 50 50"><circle cx="25" cy="25" r="20" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-dasharray="80, 200" stroke-dashoffset="0"></circle></svg>
@@ -164,28 +243,57 @@ function renderRegeneratingImage(imageId: string, prompt: string, imageData: str
   </div>`
 }
 
+export interface PicTagRenderOptions {
+  /** Image IDs currently being regenerated. */
+  regeneratingIds?: Set<string>
+  /** Image IDs waiting long enough to offer a retry. */
+  stuckIds?: Set<string>
+  /**
+   * Offer to recreate a tag that has no image record.
+   *
+   * Off for the moments after an entry is saved, where its records are still being
+   * written and a missing one is the normal state: the recovery rescans the whole entry,
+   * so taking it then would create a second record for every tag about to be flushed.
+   */
+  offerMissingRecovery?: boolean
+  /**
+   * The entry has spent its per-message image budget, so a tag without a record was skipped
+   * rather than lost. Reported as a limit: the rescan would refuse to recreate it.
+   */
+  overBudget?: boolean
+}
+
 /**
  * Render HTML for a single <pic> tag match.
  * Handles all image states: complete, regenerating, generating, failed, pending, unknown.
- *
- * @param match - The full <pic> tag match string
- * @param imageMap - Map of original tag text to image info
- * @param regeneratingIds - Optional set of image IDs currently being regenerated
- * @returns HTML string for the image (or empty string if no image record found)
  */
 export function renderSinglePicTag(
   match: string,
   imageMap: Map<string, ImageReplacementInfo>,
-  regeneratingIds?: Set<string>,
+  options: PicTagRenderOptions = {},
 ): string {
-  const attrMatch = match.match(/<pic\s+([^>]*?)(?:\/>|>\s*<\/pic>)/i)
+  const { regeneratingIds, stuckIds, offerMissingRecovery = true, overBudget = false } = options
+  const attrMatch = match.match(picTagRegex('i'))
   const attrs = attrMatch ? attrMatch[1] : ''
-  const promptMatch = attrs.match(/prompt=["']([^"']+)["']/i)
-  const prompt = promptMatch ? promptMatch[1] : ''
+  const prompt = readAttribute(attrs, 'prompt') ?? ''
   const shortPrompt = prompt.length > 60 ? prompt.slice(0, 60) + '...' : prompt
 
   const imageInfo = imageMap.get(match)
-  if (!imageInfo) return ''
+  if (!imageInfo) {
+    if (overBudget) {
+      return buildPlaceholder('failed', '', prompt, overBudgetInfo(shortPrompt))
+    }
+    return offerMissingRecovery
+      ? buildPlaceholder('failed', '', prompt, missingRecordInfo(prompt, shortPrompt))
+      : buildPlaceholder(
+          'pending',
+          '',
+          prompt,
+          loaderWithInfo('In queue...', shortPrompt, 'pending'),
+        )
+  }
+
+  const stuck = stuckIds?.has(imageInfo.id) ?? false
 
   if (imageInfo.status === 'complete' && imageInfo.imageData) {
     return (regeneratingIds?.has(imageInfo.id) ?? false)
@@ -198,7 +306,7 @@ export function renderSinglePicTag(
       'generating',
       imageInfo.id,
       prompt,
-      loaderWithInfo('Generating image...', shortPrompt),
+      loaderWithInfo('Generating image...', shortPrompt) + (stuck ? retryButton(imageInfo.id) : ''),
     )
   }
 
@@ -217,7 +325,8 @@ export function renderSinglePicTag(
     'pending',
     imageInfo.id,
     prompt,
-    loaderWithInfo('In queue...', shortPrompt, 'pending'),
+    loaderWithInfo('In queue...', shortPrompt, 'pending') +
+      (stuck ? retryButton(imageInfo.id) : ''),
   )
 }
 
@@ -229,9 +338,8 @@ export function renderSinglePicTag(
  * @returns Content with placeholders instead of <pic> tags
  */
 export function replacePicTagsWithPlaceholders(content: string): string {
-  return content.replace(/<pic\s+([^>]*?)(?:\/>|>\s*<\/pic>)/gi, (match, attrs) => {
-    const promptMatch = attrs.match(/prompt=["']([^"']+)["']/i)
-    const prompt = promptMatch ? promptMatch[1] : 'Image'
+  return content.replace(picTagRegex(), (_match, attrs: string) => {
+    const prompt = readAttribute(attrs, 'prompt') || 'Image'
     const shortPrompt = prompt.length > 60 ? prompt.slice(0, 60) + '...' : prompt
     // No imageId during streaming — use empty string
     return buildPlaceholder(
@@ -254,48 +362,6 @@ export interface ImageReplacementInfo {
 }
 
 /**
- * Replace <pic> tags with actual images or status placeholders.
- * Uses a map keyed by original tag text to match images to their tags.
- *
- * @param content - The content with <pic> tags
- * @param imageMap - Map of original tag text to image info
- * @param regeneratingIds - Optional set of image IDs currently being regenerated
- * @returns Content with images or placeholders instead of <pic> tags
- */
-export function replacePicTagsWithImages(
-  content: string,
-  imageMap: Map<string, ImageReplacementInfo>,
-  regeneratingIds?: Set<string>,
-): string {
-  return content.replace(/<pic\s+([^>]*?)(?:\/>|>\s*<\/pic>)/gi, (match) => {
-    return renderSinglePicTag(match, imageMap, regeneratingIds)
-  })
-}
-
-/**
- * Count the number of <pic> tags in content.
- * Useful for quick checks without full parsing.
- *
- * @param content - The content to check
- * @returns Number of <pic> tags found
- */
-export function countPicTags(content: string): number {
-  const regex = /<pic\s+[^>]*?(?:\/>|>\s*<\/pic>)/gi
-  const matches = content.match(regex)
-  return matches ? matches.length : 0
-}
-
-/**
- * Check if content contains any <pic> tags.
- *
- * @param content - The content to check
- * @returns True if at least one <pic> tag is found
- */
-export function hasPicTags(content: string): boolean {
-  return /<pic\s+[^>]*?(?:\/>|>\s*<\/pic>)/i.test(content)
-}
-
-/**
  * Strip all <pic> tags from content, leaving just the text.
  * Useful for word count or plain text extraction.
  *
@@ -303,5 +369,5 @@ export function hasPicTags(content: string): boolean {
  * @returns Content without <pic> tags
  */
 export function stripPicTags(content: string): string {
-  return content.replace(/<pic\s+[^>]*?(?:\/>|>\s*<\/pic>)/gi, '')
+  return content.replace(picTagRegex(), '')
 }

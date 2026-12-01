@@ -6,7 +6,7 @@ import { generateStructured } from '../sdk/generate'
  * Uses the Vercel AI SDK for structured output with Zod schema validation.
  *
  * NOTE: For classifier output types (CharacterUpdate, NewCharacter, etc.),
- * import directly from '$lib/services/ai/sdk/schemas/classifier'.
+ * import directly from '#lib/services/ai/sdk/schemas/classifier.ts'.
  *
  * Prompt generation flows through ContextBuilder + Liquid templates.
  */
@@ -19,19 +19,28 @@ import type {
   Item,
   StoryBeat,
   TimeTracker,
-} from '$lib/types'
+} from '#lib/types/index.ts'
+import type { ServiceId } from '#lib/stores/settings.svelte.ts'
 import { BaseAIService } from '../BaseAIService'
-import { ContextBuilder } from '$lib/services/context'
-import { database } from '$lib/services/database'
-import { createLogger } from '$lib/log'
-import { stripPicTags } from '$lib/utils/inlineImageParser'
+import { ContextBuilder } from '#lib/services/context/index.ts'
+import { database } from '#lib/services/database.ts'
+import { createLogger } from '#lib/log.ts'
+import { CLEAN_FOR_CLASSIFICATION, narrationCleaner } from '#lib/utils/narrationClean.ts'
+import { recentContent, AS_PROSE } from '#lib/utils/recentContent.ts'
 import {
   classificationResultSchema,
   clampNumber,
   type ClassificationResult,
 } from '../sdk/schemas/classifier'
-import { buildExtendedClassificationSchema } from '../sdk/schemas/runtime-variables'
-import type { RuntimeVariable, RuntimeEntityType } from '$lib/services/packs/types'
+import {
+  buildExtendedClassificationSchema,
+  salvageClassification,
+} from '../sdk/schemas/runtime-variables'
+import type { RuntimeVariable, RuntimeEntityType } from '#lib/services/packs/types.ts'
+import { NoObjectGeneratedError } from 'ai'
+import { jsonrepair } from 'jsonrepair'
+import { describeActivityError, isAbortError } from '#lib/services/activity/index.ts'
+import { formatExistingCharacters, shownInPrompt } from './classifierCharacters'
 
 const log = createLogger('Classifier')
 
@@ -53,11 +62,11 @@ export interface ClassificationContext {
  * Service that classifies narrative responses to extract world state changes.
  */
 export class ClassifierService extends BaseAIService {
-  private chatHistoryTruncation: number
+  private recentEntriesWindow: number
 
-  constructor(serviceId: string, chatHistoryTruncation: number = 100) {
+  constructor(serviceId: ServiceId, recentEntriesWindow: number = 7) {
     super(serviceId)
-    this.chatHistoryTruncation = chatHistoryTruncation
+    this.recentEntriesWindow = recentEntriesWindow
   }
 
   /**
@@ -69,6 +78,7 @@ export class ClassifierService extends BaseAIService {
     context: ClassificationContext,
     visibleEntries?: StoryEntry[],
     currentStoryTime?: TimeTracker | null,
+    activityParentId?: string,
     signal?: AbortSignal,
   ): Promise<ClassificationResult> {
     log('classify', {
@@ -97,15 +107,13 @@ export class ClassifierService extends BaseAIService {
         : classificationResultSchema
 
     // Format existing entities for the prompt
-    const existingCharacters = this.formatExistingCharacters(context.existingCharacters)
-    const existingLocations = context.existingLocations.map((l) => l.name).join(', ') || '(none)'
-    const existingItems = context.existingItems.map((i) => i.name).join(', ') || '(none)'
+    const existingCharacters = formatExistingCharacters(context.existingCharacters)
+    const existingLocations = this.formatExistingLocations(context.existingLocations)
+    const existingItems = this.formatExistingItems(context.existingItems)
     const existingBeats = this.formatExistingBeats(context.existingStoryBeats)
 
     // Build chat history block if entries provided
-    const chatHistoryBlock = visibleEntries
-      ? this.buildChatHistoryBlock(visibleEntries, currentStoryTime)
-      : ''
+    const chatHistoryBlock = visibleEntries ? this.buildChatHistoryBlock(visibleEntries) : ''
 
     // Build time info
     const currentTimeInfo = currentStoryTime
@@ -123,16 +131,16 @@ export class ClassifierService extends BaseAIService {
     ctx.add({
       genre: context.story.genre ? `Genre: ${context.story.genre}` : '',
       mode,
-      entityCounts: `${context.existingCharacters.length} characters, ${context.existingLocations.length} locations, ${context.existingItems.length} items`,
       currentTimeInfo,
       chatHistoryBlock,
       inputLabel: mode === 'creative-writing' ? 'Author Direction' : 'Player Action',
-      userAction: stripPicTags(context.userAction),
-      narrativeResponse: stripPicTags(context.narrativeResponse),
+      userAction: cleanForClassification(context.userAction),
+      narrativeResponse: cleanForClassification(context.narrativeResponse),
       existingCharacters,
       existingLocations,
       existingItems,
       existingBeats,
+      hasStoryBeats: existingBeats !== '(none)',
       storyBeatTypes: 'milestone, quest, revelation, event, plot_point',
       itemLocationOptions: 'inventory, worn, ground, or specific location name',
       defaultItemLocation: 'inventory',
@@ -142,6 +150,12 @@ export class ClassifierService extends BaseAIService {
 
     // Render through the classifier template
     const { system, user: prompt } = await ctx.render('classifier')
+    const shown = shownInPrompt(context.existingCharacters, existingCharacters, [system, prompt])
+    if (shown.length === 0 && context.existingCharacters.length > 0) {
+      console.warn(
+        '[Classifier] The rendered prompt does not carry the existingCharacters list as given, so no description, trait or appearance rewrite will be taken this turn',
+      )
+    }
 
     try {
       const result = (await generateStructured(
@@ -151,6 +165,7 @@ export class ClassifierService extends BaseAIService {
           system,
           prompt,
           signal,
+          activityParentId,
         },
         'classifier',
       )) as ClassificationResult
@@ -164,6 +179,7 @@ export class ClassifierService extends BaseAIService {
       if (runtimeVars.length > 0) {
         result._runtimeVarDefs = runtimeVars
       }
+      result._shownCharacters = shown
 
       log('classify complete', {
         characterUpdates: result.entryUpdates.characterUpdates.length,
@@ -181,25 +197,85 @@ export class ClassifierService extends BaseAIService {
       return result
     } catch (error) {
       log('classify failed', error)
-      // Return empty result on failure
-      return {
-        entryUpdates: {
-          characterUpdates: [],
-          locationUpdates: [],
-          itemUpdates: [],
-          storyBeatUpdates: [],
-          newCharacters: [],
-          newLocations: [],
-          newItems: [],
-          newStoryBeats: [],
-        },
-        scene: {
-          currentLocationName: null,
-          presentCharacterNames: [],
-          timeProgression: 'none',
-        },
-      }
+      if (isAbortError(error)) throw error
+      const recovered = this.recover(error, runtimeVars, runtimeVarsByType)
+      recovered._shownCharacters = shown
+      return recovered
     }
+  }
+
+  /**
+   * Turn a failed classification into whatever of it is still usable.
+   *
+   * The response is one object holding eight arrays and the scene, and validation is
+   * all-or-nothing: a single malformed entity used to cost the whole turn's world update
+   * — every character, location, item, beat and the time progression with it — silently.
+   * When the SDK rejected the object it kept the text that produced it, so the elements
+   * that were fine are still there to be read back.
+   */
+  private recover(
+    error: unknown,
+    runtimeVars: RuntimeVariable[],
+    runtimeVarsByType: Record<string, RuntimeVariable[]>,
+  ): ClassificationResult {
+    const empty: ClassificationResult = {
+      entryUpdates: {
+        characterUpdates: [],
+        locationUpdates: [],
+        itemUpdates: [],
+        storyBeatUpdates: [],
+        newCharacters: [],
+        newLocations: [],
+        newItems: [],
+        newStoryBeats: [],
+      },
+      scene: {
+        currentLocationName: null,
+        presentCharacterNames: [],
+        timeProgression: 'none',
+      },
+      _error: describeActivityError(error),
+    }
+
+    // Only a schema/parse rejection carries the model's text. A transport failure, an
+    // abort or a 401 has nothing to salvage from.
+    if (!NoObjectGeneratedError.isInstance(error) || !error.text) return empty
+
+    // Repaired again here rather than trusting the text to be clean: `createJsonExtractMiddleware`
+    // already extracts and repairs on the way through, but it swallows its own failure and hands
+    // the original text on, so the one case that reaches this line is the one it could not fix.
+    // A repair that succeeds where it failed costs a parse; the alternative is losing the turn.
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(jsonrepair(error.text))
+    } catch (parseError) {
+      log('classify salvage: response is not recoverable JSON', parseError)
+      return empty
+    }
+
+    const salvaged = salvageClassification(parsed, runtimeVarsByType)
+    if (!salvaged) return empty
+
+    if (runtimeVars.length > 0) {
+      this.clampRuntimeVarNumbers(salvaged, runtimeVarsByType)
+      salvaged._runtimeVarDefs = runtimeVars
+    }
+    salvaged._error = empty._error
+    salvaged._salvaged = true
+
+    log('classify salvaged a partial result', {
+      characterUpdates: salvaged.entryUpdates.characterUpdates.length,
+      newCharacters: salvaged.entryUpdates.newCharacters.length,
+      locationUpdates: salvaged.entryUpdates.locationUpdates.length,
+      newLocations: salvaged.entryUpdates.newLocations.length,
+      itemUpdates: salvaged.entryUpdates.itemUpdates.length,
+      newItems: salvaged.entryUpdates.newItems.length,
+      storyBeatUpdates: salvaged.entryUpdates.storyBeatUpdates.length,
+      newStoryBeats: salvaged.entryUpdates.newStoryBeats.length,
+      timeProgression: salvaged.scene.timeProgression,
+    })
+
+    return salvaged
   }
 
   /**
@@ -256,9 +332,11 @@ export class ClassifierService extends BaseAIService {
           parts.push('text')
         }
 
-        // Required vs optional
+        // Nothing here is required by the schema (see buildEntityVarsShape); a variable
+        // with no default is merely the one worth naming, since there is no sensible
+        // value to fall back on when the model leaves it out.
         parts.push(
-          v.defaultValue !== undefined && v.defaultValue !== null ? 'optional' : 'required',
+          v.defaultValue !== undefined && v.defaultValue !== null ? 'optional' : 'set if known',
         )
 
         // Default value
@@ -338,18 +416,24 @@ export class ClassifierService extends BaseAIService {
   }
 
   /**
-   * Format existing characters for the prompt.
+   * Format existing locations for the prompt.
+   *
+   * One name per line, as with characters: a comma-separated list cannot hold a name that
+   * contains a comma, and this list is copied back verbatim.
+   *
+   * Only the current location carries its description. A passage can re-describe the place
+   * it happens in and no other, and `description` is a whole-value replacement — the model
+   * must not rewrite one it was never shown.
    */
-  private formatExistingCharacters(characters: Character[]): string {
-    if (characters.length === 0) return '(none)'
+  private formatExistingLocations(locations: Location[]): string {
+    if (locations.length === 0) return '(none)'
 
-    return characters
-      .map((c) => {
-        let entry = `- ${c.name}`
-        if (c.relationship) entry += ` (${c.relationship})`
-        if (c.status && c.status !== 'active') entry += ` [${c.status}]`
-        if (c.visualDescriptors && Object.keys(c.visualDescriptors).length > 0) {
-          entry += `\n  Appearance: ${this.formatVisualDescriptors(c.visualDescriptors)}`
+    return locations
+      .map((l) => {
+        let entry = `- ${l.name}`
+        if (l.current) {
+          entry += `\n  current: true`
+          if (l.description) entry += `\n  description: ${l.description}`
         }
         return entry
       })
@@ -357,21 +441,23 @@ export class ClassifierService extends BaseAIService {
   }
 
   /**
-   * Format visual descriptors object into a readable string.
+   * Format existing items for the prompt.
+   *
+   * State is printed only where it differs from the default, so the list stays short: an
+   * unequipped single item sitting in the inventory is just its name.
    */
-  private formatVisualDescriptors(descriptors: Character['visualDescriptors']): string {
-    if (!descriptors) return ''
+  private formatExistingItems(items: Item[]): string {
+    if (items.length === 0) return '(none)'
 
-    const parts: string[] = []
-    if (descriptors.face) parts.push(`Face: ${descriptors.face}`)
-    if (descriptors.hair) parts.push(`Hair: ${descriptors.hair}`)
-    if (descriptors.eyes) parts.push(`Eyes: ${descriptors.eyes}`)
-    if (descriptors.build) parts.push(`Build: ${descriptors.build}`)
-    if (descriptors.clothing) parts.push(`Clothing: ${descriptors.clothing}`)
-    if (descriptors.accessories) parts.push(`Accessories: ${descriptors.accessories}`)
-    if (descriptors.distinguishing) parts.push(`Distinguishing: ${descriptors.distinguishing}`)
-
-    return parts.join(', ')
+    return items
+      .map((i) => {
+        let entry = `- ${i.name}`
+        if (i.quantity > 1) entry += `\n  quantity: ${i.quantity}`
+        if (i.equipped) entry += `\n  equipped: true`
+        if (i.location && i.location !== 'inventory') entry += `\n  location: ${i.location}`
+        return entry
+      })
+      .join('\n')
   }
 
   /**
@@ -381,37 +467,38 @@ export class ClassifierService extends BaseAIService {
     const activeBeats = beats.filter((b) => b.status === 'active' || b.status === 'pending')
     if (activeBeats.length === 0) return '(none)'
 
-    return activeBeats
-      .map((b) => {
-        let entry = `- "${b.title}" [${b.status}]`
-        if (b.description) entry += `: ${b.description}`
-        return entry
-      })
-      .join('\n')
+    return (
+      activeBeats
+        // Same rule as the character list: the title is the whole of its line. It is quoted
+        // as well, but a suffix is what the model copies back, so nothing follows it.
+        .map((b) => {
+          let entry = `- "${b.title}"`
+          entry += `\n  status: ${b.status}`
+          if (b.description) entry += `\n  description: ${b.description}`
+          return entry
+        })
+        .join('\n')
+    )
   }
 
   /**
-   * Build chat history block for context.
+   * Recent turns, whole. The window is short because these entries carry the scene the
+   * classifier reports on -- who is present, what changed -- and that lives at the end of
+   * a narration, which any per-entry truncation cuts off first.
    */
-  private buildChatHistoryBlock(entries: StoryEntry[], _currentTime?: TimeTracker | null): string {
+  private buildChatHistoryBlock(entries: StoryEntry[]): string {
     if (entries.length === 0) return ''
 
-    const recentEntries = entries.slice(-this.chatHistoryTruncation)
-
-    const formatted = recentEntries
-      .map((e) => {
-        const prefix = e.type === 'user_action' ? '[ACTION]' : '[NARRATIVE]'
-        let timeInfo = ''
-        if (e.metadata?.timeStart) {
-          const t = e.metadata.timeStart
-          timeInfo = ` (at Y${t.years}D${t.days} ${String(t.hours).padStart(2, '0')}:${String(t.minutes).padStart(2, '0')})`
-        }
-        // Always strip pic tags for classification to avoid confusion
-        const cleanContent = stripPicTags(e.content)
-        return `${prefix}${timeInfo} ${cleanContent.slice(0, 500)}${cleanContent.length > 500 ? '...' : ''}`
-      })
-      .join('\n\n')
+    const formatted = recentContent(entries, this.recentEntriesWindow, AS_PROSE, {
+      roles: true,
+      time: true,
+      transform: cleanForClassification,
+    })
 
     return `## Recent Chat History\n${formatted}\n`
   }
 }
+
+// Image tags, HTML and rules are dropped; header text is kept for the time and place fields.
+// See docs/architecture/narration-cleaning.md.
+const cleanForClassification = narrationCleaner(CLEAN_FOR_CLASSIFICATION)

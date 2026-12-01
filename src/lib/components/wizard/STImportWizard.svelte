@@ -1,10 +1,14 @@
 <script lang="ts">
-  import { STImportWizardStore } from '$lib/stores/wizard/stImportWizard.svelte'
-  import { story } from '$lib/stores/story.svelte'
-  import { hasRequiredCredentials } from '$lib/services/ai/image'
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
-  import { Button } from '$lib/components/ui/button'
-  import { ChevronLeft, ChevronRight, Play } from 'lucide-svelte'
+  import { onDestroy } from 'svelte'
+  import { STImportWizardStore } from '#lib/stores/wizard/stImportWizard.svelte.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { hasRequiredCredentials } from '#lib/services/ai/image/index.ts'
+  import * as ResponsiveModal from '#lib/components/ui/responsive-modal/index.ts'
+  import { releaseOrphanScrollLock, blurFocusedElement } from '#lib/utils/scrollLock.ts'
+  import { MODAL_CLOSE_TRANSITION_MS } from '#lib/constants/layout.ts'
+  import { createIsMobile } from '#lib/hooks/is-mobile.svelte.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { ChevronLeft, ChevronRight, Play, X } from '@lucide/svelte'
 
   import {
     StepUploadFiles,
@@ -16,6 +20,8 @@
   } from './st-import-steps'
   import Step6Portraits from './steps/Step6Portraits.svelte'
   import StepPackSelection from './steps/StepPackSelection.svelte'
+  import DiscardConfirm from '#lib/components/shared/DiscardConfirm.svelte'
+  import { PendingQuestion } from '#lib/components/shared/pendingQuestion.svelte.ts'
 
   interface Props {
     onClose: () => void
@@ -23,7 +29,53 @@
 
   let { onClose }: Props = $props()
 
-  const wizard = new STImportWizardStore(() => onClose())
+  const isMobile = createIsMobile()
+
+  let isOpen = $state(true)
+  const exitQuestion = new PendingQuestion()
+
+  /**
+   * A close driven from this side never reaches `vaul`'s restore, and `onClose()` unmounts
+   * the component, so the teardown is done by hand. See `#lib/utils/scrollLock.ts`.
+   */
+  function handleClose() {
+    blurFocusedElement(isMobile.current)
+    isOpen = false
+    setTimeout(() => {
+      releaseOrphanScrollLock()
+      onClose()
+    }, MODAL_CLOSE_TRANSITION_MS)
+  }
+
+  onDestroy(() => {
+    releaseOrphanScrollLock()
+    exitQuestion.answer(false)
+  })
+
+  const wizard = new STImportWizardStore(() => handleClose())
+
+  /**
+   * Past the first step the wizard holds uploads and choices that exist nowhere else, so a
+   * stray tap on the backdrop has to be confirmed instead of silently discarding them.
+   */
+  const guardDismiss = $derived(wizard.currentStep > 1 && !wizard.isCreatingStory)
+
+  /**
+   * A drawer swipe has no event to intercept, so it is switched off rather than confirmed;
+   * the header's close button is the deliberate way out on mobile.
+   */
+  const allowSwipeDismiss = $derived(!guardDismiss && !wizard.isCreatingStory)
+
+  async function requestDismiss() {
+    if (guardDismiss) {
+      const confirmed = await exitQuestion.ask({
+        title: 'Discard this import?',
+        description: 'Everything you have filled in so far will be lost.',
+      })
+      if (!confirmed) return
+    }
+    handleClose()
+  }
 
   const imageGenerationEnabled = $derived(hasRequiredCredentials())
 
@@ -40,23 +92,42 @@
 </script>
 
 <ResponsiveModal.Root
-  open={true}
-  onOpenChange={(open) => !open && !wizard.isCreatingStory && onClose()}
+  open={isOpen}
+  dismissible={allowSwipeDismiss}
+  onOpenChange={(open) => !open && !wizard.isCreatingStory && handleClose()}
 >
   <ResponsiveModal.Content
     class="flex h-full flex-col gap-0 p-0 sm:h-auto sm:max-h-[90vh] sm:max-w-3xl"
     interactOutsideBehavior={wizard.isCreatingStory ? 'ignore' : 'close'}
     escapeKeydownBehavior={wizard.isCreatingStory ? 'ignore' : 'close'}
+    onInteractOutside={(e: PointerEvent) => {
+      e.preventDefault()
+      void requestDismiss()
+    }}
+    onEscapeKeydown={(e: KeyboardEvent) => {
+      e.preventDefault()
+      if (exitQuestion.open) exitQuestion.answer(false)
+      else void requestDismiss()
+    }}
   >
     <!-- Header -->
-    <div class="flex flex-col border-b p-4 pb-4">
-      <div class="mb-4 flex items-center justify-between">
-        <div>
+    <div class="flex flex-col border-b p-4 pb-4" inert={exitQuestion.open}>
+      <div class="mb-4 flex items-center justify-between gap-2">
+        <div class="min-w-0">
           <ResponsiveModal.Title class="text-xl">Import from SillyTavern</ResponsiveModal.Title>
           <ResponsiveModal.Description>
             Step {wizard.currentStep} of {wizard.totalSteps}: {stepTitles[wizard.currentStep - 1]}
           </ResponsiveModal.Description>
         </div>
+        <Button
+          variant="ghost"
+          class="text-muted-foreground hover:text-foreground h-9 w-9 shrink-0 p-0"
+          title="Close wizard"
+          disabled={wizard.isCreatingStory}
+          onclick={requestDismiss}
+        >
+          <X class="h-5 w-5" />
+        </Button>
       </div>
 
       <!-- Progress Bar -->
@@ -74,7 +145,7 @@
     </div>
 
     <!-- Content -->
-    <div class="min-h-0 flex-1 overflow-y-auto p-4">
+    <div class="min-h-0 flex-1 overflow-y-auto p-4" inert={exitQuestion.open}>
       {#if wizard.currentStep === 1}
         <StepPackSelection
           availablePacks={wizard.availablePacks}
@@ -251,7 +322,7 @@
     </div>
 
     <!-- Footer Navigation -->
-    <div class="flex shrink-0 justify-between border-t p-4">
+    <div class="flex shrink-0 justify-between border-t p-4" inert={exitQuestion.open}>
       {#if wizard.currentStep > 1}
         <Button
           variant="secondary"
@@ -292,5 +363,7 @@
         </Button>
       {/if}
     </div>
+
+    <DiscardConfirm question={exitQuestion} />
   </ResponsiveModal.Content>
 </ResponsiveModal.Root>

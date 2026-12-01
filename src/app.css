@@ -1,6 +1,28 @@
 @import 'tailwindcss';
 
 @custom-variant dark (&:is(.dark *));
+/* Hovering can be relied on: the primary input hovers and no input is a finger. Governs
+   hide-until-hover and compact touch targets; supportsHover() in utils/platform.ts is the JS copy. */
+@custom-variant can-hover {
+  @media (hover: hover) {
+    @media not all and (any-pointer: coarse) {
+      @slot;
+    }
+  }
+}
+
+/* An icon button: a 32px touch target, compact only where hovering can be relied on. */
+@utility tap-target {
+  @apply flex min-h-[32px] min-w-[32px] items-center justify-center p-1;
+  @variant can-hover {
+    @apply min-h-0 min-w-0 p-0.5;
+  }
+}
+
+/* The story font: the reader's custom stack when set, otherwise the theme's. */
+@utility font-story {
+  font-family: var(--font-story-custom, var(--font-story));
+}
 
 @theme {
   /* Radius (for rounded-*) */
@@ -8,6 +30,19 @@
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
+
+  /* Half a row of two, less half a gap-2 (for basis-pair) */
+  --container-pair: calc(50% - 0.25rem);
+
+  /* Above every sheet and dialog (z-50), below the toast (for z-(--z-blocking)) */
+  --z-blocking: 200;
+
+  /* The tallest a framed modal or sheet grows (for max-h-(--modal-max-height)) */
+  --modal-max-height: 85dvh;
+
+  /* The gallery lightbox's image area (for h-(--image-view-height)) */
+  --image-view-height: 40dvh;
+  --image-view-height-sm: 50dvh;
 
   /* Colors - map to Tailwind theme system */
   --color-background: var(--background);
@@ -89,6 +124,14 @@
     --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--sab, 0px));
     --safe-left: max(env(safe-area-inset-left, 0px), var(--sal, 0px));
     --safe-right: max(env(safe-area-inset-right, 0px), var(--sar, 0px));
+    /* Set on iOS only, by utils/iosKeyboard.ts; Android shrinks the WebView itself. */
+    --keyboard-inset: 0px;
+    --app-height: calc(100dvh - var(--keyboard-inset));
+  }
+
+  /* The keyboard covers the home indicator, so nothing needs to clear it. */
+  :root[data-keyboard-open] {
+    --safe-bottom: 0px;
   }
 
   /* Scrollbar styling */
@@ -124,24 +167,42 @@
   }
 }
 
+/*
+ * iOS zooms the page into any focused field set below 16px. Unlayered so it beats a caller's
+ * text-sm; only iOS WebKit supports -webkit-touch-callout. Pinch zoom stays available.
+ */
+@supports (-webkit-touch-callout: none) {
+  input,
+  textarea,
+  select,
+  [contenteditable]:not([contenteditable='false']) {
+    font-size: 16px;
+  }
+}
+
 /* =============================================
    STORY TEXT STYLING
    ============================================= */
 @layer utilities {
   .story-text {
-    /* Use custom font if set, otherwise fall back to theme default */
-    font-family: var(--font-story-custom, var(--font-story));
-    @apply text-lg leading-relaxed;
+    @apply font-story text-lg leading-relaxed;
     color: var(--text-secondary);
   }
 
-  /* Font size variants based on user setting */
   :root[data-font-size='small'] .story-text {
     @apply text-base;
   }
 
   :root[data-font-size='large'] .story-text {
     @apply text-xl;
+  }
+
+  :root[data-font-size='xlarge'] .story-text {
+    @apply text-2xl;
+  }
+
+  :root[data-font-size='xxlarge'] .story-text {
+    @apply text-3xl;
   }
 
   .user-action {
@@ -296,6 +357,36 @@
   }
 }
 
+/* =============================================
+   DIALOGUE HIGHLIGHTING
+   =============================================
+   `.dialogue-line` spans are emitted by parseStoryMarkdown on every story entry,
+   unstyled. Both the on/off switch and the colour live here so that toggling either
+   one repaints via CSS instead of re-rendering the story.
+
+   `.dialogue-highlight` is set per entry from the story's own visualProseMode, which
+   is what keeps the feature off for Visual Prose stories — including their player
+   actions, which are plain markdown and would otherwise still be coloured. */
+
+:root[data-dialogue-highlight='on'] .story-text.dialogue-highlight .dialogue-line {
+  /* Unset --dialogue-color means "follow the theme", so the 26 themes stay coherent
+     without this file knowing anything about them. */
+  color: var(--dialogue-color, var(--text-accent));
+}
+
+/* An embedded image marker states its status *in its colour* — amber generating,
+   grey pending, red failed. A quote inside one would otherwise be repainted the
+   dialogue colour and drop that signal, and this collides more often than it looks:
+   markers are deliberately widened to swallow a quote they would have cut, precisely
+   because a sourceText is usually mostly dialogue. Yield on the statuses that carry
+   information; `complete` is the ordinary link colour and has nothing to lose. */
+:root[data-dialogue-highlight='on']
+  .story-text.dialogue-highlight
+  .embedded-image-link:not(.complete)
+  .dialogue-line {
+  color: inherit;
+}
+
 /* Chat markdown overrides - compact spacing for chat bubbles */
 .chat-markdown.prose-content {
   p {
@@ -373,4 +464,20 @@
   to {
     height: 0;
   }
+}
+
+/*
+ * Sheets open and close in 180ms instead of vaul's 0.5s. Only the open and close animations
+ * change: the settle after a drag is set inline by vaul.
+ * Specificity beats vaul's own rules whatever order they load in.
+ */
+[data-vaul-drawer][data-vaul-snap-points='false'],
+[data-vaul-overlay][data-vaul-snap-points='false'][data-state] {
+  animation-duration: 180ms;
+  animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+/* Held at the end until bits-ui unmounts it, when the animation finishes. */
+[data-vaul-drawer][data-vaul-snap-points='false'][data-state='closed'],
+[data-vaul-overlay][data-vaul-snap-points='false'][data-state='closed'] {
+  animation-fill-mode: forwards;
 }

@@ -8,7 +8,8 @@
 </script>
 
 <script lang="ts">
-  import { settings } from '$lib/stores/settings.svelte'
+  import { settings } from '#lib/stores/settings.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
   import {
     FlaskConical,
     Download,
@@ -27,30 +28,35 @@
     Smartphone,
     Bell,
     Eye,
-  } from 'lucide-svelte'
-  import { Switch } from '$lib/components/ui/switch'
-  import { Label } from '$lib/components/ui/label'
-  import { Button } from '$lib/components/ui/button'
-  import { Slider } from '$lib/components/ui/slider'
-  import { Separator } from '$lib/components/ui/separator'
-  import * as Dialog from '$lib/components/ui/dialog'
-  import { database } from '$lib/services/database'
-  import { isAndroid } from '$lib/utils/platform'
+  } from '@lucide/svelte'
+  import { Switch } from '#lib/components/ui/switch/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Slider } from '#lib/components/ui/slider/index.ts'
+  import { Separator } from '#lib/components/ui/separator/index.ts'
+  import ActionModal from '#lib/components/shared/ActionModal.svelte'
+  import { database } from '#lib/services/database.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { isIos } from '#lib/utils/platform.ts'
+  import { supportsBackgroundGeneration } from '#lib/utils/backgroundKeepAlive.ts'
+  import { autosize } from '#lib/utils/autosize.ts'
   import { ask, open } from '@tauri-apps/plugin-dialog'
-  import { openFilters } from '$lib/utils/dialogFilters'
-  import { invoke } from '@tauri-apps/api/core'
-  import { errMessage } from '$lib/utils/error'
+  import { openFilters } from '#lib/utils/dialogFilters.ts'
+  import { errMessage } from '#lib/utils/error.ts'
 
   // Local mirror so we can revert the visual state if the confirm dialog is cancelled
   let stateTrackingChecked = $state(settings.experimentalFeatures.stateTracking)
+  let closingTracking = $state(false)
 
   let isBackingUp = $state(false)
   let backupResult = $state<{ success: boolean; message: string } | null>(null)
   let hasEverBackedUp = $state(false)
-  let isRestoring = $state(false)
+  const isRestoring = $derived(ui.restoreInProgress || ui.restoreComplete)
   let restoreError = $state<string | null>(null)
   let showBackupConfirm = $state(false)
   let showRestoreConfirm = $state(false)
+  const RESTORE_EXIT_DELAY_MS = 3000
+  const onIos = isIos()
 
   // SQL Query Box state — initialized from module-level persisted values
   let sqlQuery = $state(_sqlQuery)
@@ -119,7 +125,7 @@
     isBackingUp = true
     backupResult = null
     try {
-      const { backupService } = await import('$lib/services/backupService')
+      const { backupService } = await import('#lib/services/backupService.ts')
       const savedPath = await backupService.createFullBackup()
       if (savedPath) {
         backupResult = { success: true, message: `Backup saved to:\n${savedPath}` }
@@ -146,7 +152,8 @@
     showRestoreConfirm = false
     restoreError = null
 
-    // Pick the backup file. On Android this returns a SAF content:// URI; on desktop a real path.
+    // Pick the backup file: a SAF content:// URI on Android, a file:// URL on iOS, a real path on
+    // desktop.
     const selected = await open({
       title: 'Select Aventura Backup to Restore',
       // openFilters drops these on Android. It matters here: SAF appends " (1)" AFTER ".zip" for
@@ -161,34 +168,41 @@
     })
     if (!selected) return
 
-    let zipPath = selected as string
-    // Android: the picked content:// URI can't be std::fs-opened by the native restore, so stream
-    // it into a real temp file first (natively — no bytes cross the JS bridge), then restore that.
-    if (isAndroid()) {
-      isRestoring = true
-      try {
-        zipPath = await invoke<string>('import_saf_to_temp', { srcUri: selected })
-      } catch (error) {
-        restoreError = errMessage(error)
-        isRestoring = false
-        return
-      }
-    }
-    await doRestore(zipPath)
+    // The native restore opens a path, file:// URL or content:// URI itself.
+    await doRestore(selected as string)
   }
 
   async function doRestore(zipPath: string) {
-    isRestoring = true
+    ui.restoreInProgress = true
     restoreError = null
     try {
-      const { backupService } = await import('$lib/services/backupService')
+      const { backupService } = await import('#lib/services/backupService.ts')
       await backupService.restoreFromBackup(zipPath)
-      // App will exit — we won't reach here
     } catch (error) {
       console.error('[ExperimentalSettings] Restore failed:', error)
       restoreError = errMessage(error)
-    } finally {
-      isRestoring = false
+      ui.restoreInProgress = false
+      return
+    }
+
+    // iOS ignores exit(), so the user has to close the app themselves; set before the modal shows.
+    if (isIos()) {
+      ui.restoreCloseHint =
+        'Close Aventuras from the app switcher, then reopen it to continue with the restored database.'
+    }
+    // The DB is closed and replaced; the blocking modal keeps anything from lazily reopening it.
+    ui.restoreComplete = true
+    ui.restoreInProgress = false
+    if (isIos()) return
+    // Give the modal time to paint before the process ends, so the exit doesn't read as a crash.
+    await new Promise((resolve) => setTimeout(resolve, RESTORE_EXIT_DELAY_MS))
+    try {
+      // exit() rather than relaunch() avoids a Windows webview2 crash on teardown.
+      const { exit } = await import('@tauri-apps/plugin-process')
+      await exit(0)
+    } catch (error) {
+      console.error('[ExperimentalSettings] Exit after restore failed:', error)
+      ui.restoreCloseHint = 'Restore succeeded. Please close and relaunch Aventuras.'
     }
   }
 
@@ -204,7 +218,34 @@
         return
       }
     }
+    if (!checked && !(await closeTracking())) {
+      stateTrackingChecked = true
+      return
+    }
     await settings.updateExperimentalFeatures({ stateTracking: checked })
+  }
+
+  /**
+   * Before tracking goes off: branches must still resolve as they did while tracked. False when
+   * the snapshots failed and the reader chose to keep tracking on, since a later attempt
+   * can only run while it still is.
+   */
+  async function closeTracking(): Promise<boolean> {
+    closingTracking = true
+    try {
+      await story.takeClosingSnapshots()
+      return true
+    } catch (error) {
+      console.error('[ExperimentalSettings] Closing snapshots failed:', error)
+      return await ask(
+        `The closing snapshots could not be saved: ${errMessage(error)}\n\n` +
+          'Without them, past checkpoints in what was tracked may be refused. ' +
+          'Turn State Tracking off anyway?',
+        { title: 'Turn off State Tracking', kind: 'warning' },
+      )
+    } finally {
+      closingTracking = false
+    }
   }
 
   async function handleRollbackToggle(checked: boolean) {
@@ -219,9 +260,9 @@
     await settings.updateExperimentalFeatures({ autoSnapshotInterval: value })
   }
 
-  // -- Android background generation handlers --
+  // -- Background generation handlers --
 
-  const showAndroidSection = isAndroid()
+  const showBackgroundSection = supportsBackgroundGeneration()
 
   async function handleBackgroundGenerationToggle(checked: boolean) {
     if (!checked) {
@@ -271,6 +312,7 @@
   }
 
   async function handleResetAll() {
+    if (settings.experimentalFeatures.stateTracking && !(await closeTracking())) return
     await settings.resetExperimentalFeatures()
     stateTrackingChecked = settings.experimentalFeatures.stateTracking
   }
@@ -300,13 +342,13 @@
       which holds every story, lorebook entry and image. You can restore from a backup to revert to
       a previous state.
     </p>
-    <div class="flex items-center gap-3">
+    <div class="flex flex-wrap gap-2 sm:gap-3">
       <Button
         variant="outline"
         size="sm"
         onclick={handleBackup}
         disabled={isBackingUp || isRestoring}
-        class="gap-2"
+        class="grow gap-2 sm:grow-0"
       >
         {#if isBackingUp}
           <Loader2 class="h-4 w-4 animate-spin" />
@@ -321,7 +363,7 @@
         size="sm"
         onclick={handleRestore}
         disabled={isBackingUp || isRestoring}
-        class="gap-2"
+        class="grow gap-2 sm:grow-0"
       >
         {#if isRestoring}
           <Loader2 class="h-4 w-4 animate-spin" />
@@ -361,16 +403,22 @@
           <Label>State Tracking</Label>
         </div>
         <p class="text-muted-foreground text-xs">
-          Record world state changes (deltas) on each story entry after AI classification. This is
-          the foundation for rollback and lightweight branches.
+          Record every change to the world and the lorebook, and which entry it belongs to. Rollback
+          on Delete, regenerate and checkpoints at past entries rebuild state from these records.
         </p>
-        {#if settings.experimentalFeatures.stateTracking}
+        {#if closingTracking}
+          <p class="text-muted-foreground pt-1 text-xs italic">Saving where tracking stops…</p>
+        {:else if settings.experimentalFeatures.stateTracking}
           <p class="pt-1 text-xs font-medium text-amber-500">
-            Active — deltas will be recorded on new entries.
+            Active — every change to the world and the lorebook is recorded.
           </p>
         {/if}
       </div>
-      <Switch bind:checked={stateTrackingChecked} onCheckedChange={handleStateTrackingToggle} />
+      <Switch
+        bind:checked={stateTrackingChecked}
+        onCheckedChange={handleStateTrackingToggle}
+        disabled={closingTracking}
+      />
     </div>
 
     <!-- Rollback on Delete -->
@@ -449,8 +497,9 @@
       <Label>Auto-Snapshot Interval</Label>
     </div>
     <p class="text-muted-foreground text-xs">
-      Number of entries between automatic world state snapshots. Lower values allow faster rollback
-      but use more storage.
+      Number of entries between automatic world state snapshots. A checkpoint at a past entry is
+      rebuilt from the nearest snapshot after it, so lower values keep that closer but use more
+      storage.
     </p>
     <div class="flex items-center gap-4">
       <Slider
@@ -471,12 +520,12 @@
 
   <Separator />
 
-  <!-- Android Background Generation (only shown on Android) -->
-  {#if showAndroidSection}
+  <!-- Background Generation (Android and iOS) -->
+  {#if showBackgroundSection}
     <div class="space-y-5">
       <div class="flex items-center gap-2">
         <Smartphone class="text-muted-foreground h-4 w-4" />
-        <Label class="text-sm font-medium">Android Background Generation</Label>
+        <Label class="text-sm font-medium">Background Generation</Label>
       </div>
 
       <!-- Background Generation toggle -->
@@ -488,7 +537,13 @@
           </div>
           <p class="text-muted-foreground text-xs">
             Keeps the app alive during text generation when you switch apps or lock your screen.
-            Uses a foreground service and wake lock — may use slightly more battery.
+            {#if onIos}
+              Uses a system background task, shown in the Dynamic Island, and an inaudible audio
+              loop that keeps the story page running — may use slightly more battery. iOS can still
+              end the task early.
+            {:else}
+              Uses a foreground service and wake lock — may use slightly more battery.
+            {/if}
           </p>
           {#if settings.experimentalFeatures.backgroundGeneration}
             <p class="pt-1 text-xs font-medium text-amber-500">
@@ -558,11 +613,13 @@
         />
       </div>
 
-      <p class="text-muted-foreground text-xs italic">
-        Note: Some phone manufacturers (Xiaomi, Huawei, Samsung, etc.) have aggressive battery
-        optimization that may still interrupt generation. You may need to exempt Aventura from
-        battery optimization in your device settings.
-      </p>
+      {#if !onIos}
+        <p class="text-muted-foreground text-xs italic">
+          Note: Some phone manufacturers (Xiaomi, Huawei, Samsung, etc.) have aggressive battery
+          optimization that may still interrupt generation. You may need to exempt Aventura from
+          battery optimization in your device settings.
+        </p>
+      {/if}
     </div>
 
     <Separator />
@@ -576,7 +633,13 @@
         Disable all experimental features and reset to defaults.
       </p>
     </div>
-    <Button variant="outline" size="sm" onclick={handleResetAll} class="gap-2">
+    <Button
+      variant="outline"
+      size="sm"
+      onclick={handleResetAll}
+      disabled={closingTracking}
+      class="gap-2"
+    >
       <RotateCcw class="h-4 w-4" />
       Reset
     </Button>
@@ -615,12 +678,12 @@
       <!-- Query Input -->
       <textarea
         bind:value={sqlQuery}
+        use:autosize={{ enabled: true, value: sqlQuery }}
         onkeydown={handleQueryKeydown}
         placeholder="SELECT * FROM stories LIMIT 10;"
         spellcheck={false}
-        class="bg-surface-950 border-surface-700 text-foreground placeholder:text-muted-foreground w-full rounded-md border p-3 font-mono text-xs leading-relaxed focus:ring-1 focus:ring-amber-500/50 focus:outline-none"
-        rows={4}
-      ></textarea>
+        class="bg-surface-950 border-surface-700 text-foreground placeholder:text-muted-foreground max-h-[50dvh] w-full resize-none rounded-md border p-3 font-mono text-xs leading-relaxed focus:ring-1 focus:ring-amber-500/50 focus:outline-none"
+        rows={4}></textarea>
 
       <!-- Actions -->
       <div class="flex items-center gap-2">
@@ -663,7 +726,7 @@
           <table class="w-full text-xs">
             <thead class="bg-surface-800 sticky top-0">
               <tr>
-                {#each queryResult.columns as col (col)}
+                {#each queryResult.columns as col, ci (ci)}
                   <th
                     class="border-surface-700 text-muted-foreground border-b px-3 py-2 text-left font-medium"
                   >
@@ -673,9 +736,9 @@
               </tr>
             </thead>
             <tbody>
-              {#each queryResult.rows as row (JSON.stringify(row))}
+              {#each queryResult.rows as row, i (i)}
                 <tr class="border-surface-700/50 hover:bg-surface-800/50 border-b last:border-b-0">
-                  {#each queryResult.columns as col (col)}
+                  {#each queryResult.columns as col, ci (ci)}
                     <td
                       class="text-foreground max-w-xs truncate px-3 py-1.5 font-mono"
                       title={String(row[col] ?? '')}
@@ -695,67 +758,59 @@
   {/if}
 </div>
 
-<!-- Backup Warning Dialog -->
-<Dialog.Root bind:open={showBackupConfirm}>
-  <Dialog.Content class="sm:max-w-md">
-    <Dialog.Header>
-      <Dialog.Title class="flex items-center gap-2">
-        <AlertTriangle class="h-5 w-5 text-amber-500" />
-        Backup Contains Sensitive Data
-      </Dialog.Title>
-      <Dialog.Description class="space-y-3 pt-2">
-        <p>
-          The backup includes your <strong>full settings</strong>, which contain your
-          <strong class="text-destructive">API keys</strong> and
-          <strong class="text-destructive">API provider profiles</strong>.
-        </p>
-        <p class="font-medium text-amber-500">
-          Do not share this file with others — anyone with the backup can access your API keys.
-        </p>
-      </Dialog.Description>
-    </Dialog.Header>
-    <Dialog.Footer class="gap-2 sm:gap-0">
-      <Button variant="outline" onclick={() => (showBackupConfirm = false)}>Cancel</Button>
-      <Button onclick={handleBackupConfirmed} class="gap-2">
-        <Download class="h-4 w-4" />
-        Continue
-      </Button>
-    </Dialog.Footer>
-  </Dialog.Content>
-</Dialog.Root>
+{#snippet warning()}
+  <AlertTriangle class="size-5 text-amber-500" />
+{/snippet}
 
-<!-- Restore Confirmation Dialog -->
-<Dialog.Root bind:open={showRestoreConfirm}>
-  <Dialog.Content class="p-6 sm:max-w-md">
-    <Dialog.Header>
-      <Dialog.Title class="flex items-center gap-2">
-        <AlertTriangle class="h-5 w-5 text-amber-500" />
-        Restore from Backup
-      </Dialog.Title>
-      <Dialog.Description class="space-y-3 pt-2">
-        <p>
-          This will <strong class="text-destructive">replace your entire database</strong> with the one
-          from the backup ZIP.
-        </p>
-        <p>
-          A safety copy of your current database will be saved as
-          <span class="font-mono text-xs">aventura-pre-restore.db</span> in the app data folder.
-        </p>
-        <p class="font-medium text-amber-500">
+<ActionModal
+  bind:open={showBackupConfirm}
+  title="Backup Contains Sensitive Data"
+  titleIcon={warning}
+  action={{ label: 'Continue', icon: Download, onConfirm: handleBackupConfirmed }}
+>
+  {#snippet description()}
+    <span class="block space-y-3 pt-2">
+      <span class="block">
+        The backup includes your <strong>full settings</strong>, which contain your
+        <strong class="text-destructive">API keys</strong> and
+        <strong class="text-destructive">API provider profiles</strong>.
+      </span>
+      <span class="block font-medium text-amber-500">
+        Do not share this file with others — anyone with the backup can access your API keys.
+      </span>
+    </span>
+  {/snippet}
+</ActionModal>
+
+<ActionModal
+  bind:open={showRestoreConfirm}
+  title="Restore from Backup"
+  titleIcon={warning}
+  action={{
+    label: onIos ? 'Restore' : 'Restore & Close App',
+    icon: Upload,
+    tone: 'overwrite',
+    onConfirm: handleRestoreConfirmed,
+  }}
+>
+  {#snippet description()}
+    <span class="block space-y-3 pt-2">
+      <span class="block">
+        This will <strong class="text-destructive">replace your entire database</strong> with the one
+        from the backup ZIP.
+      </span>
+      <span class="block">
+        A safety copy of your current database will be saved as
+        <span class="font-mono text-xs">aventura-pre-restore.db</span> in the app data folder.
+      </span>
+      <span class="block font-medium text-amber-500">
+        {#if onIos}
+          iOS cannot close the app for you. After restoring, close Aventuras from the app switcher,
+          then reopen it.
+        {:else}
           The application will close after restoring. You will need to reopen it manually.
-        </p>
-      </Dialog.Description>
-    </Dialog.Header>
-    <Dialog.Footer class="mt-4 justify-between sm:justify-between">
-      <Button variant="outline" onclick={() => (showRestoreConfirm = false)}>Cancel</Button>
-      <Button
-        variant="outline"
-        onclick={handleRestoreConfirmed}
-        class="border-destructive text-destructive hover:bg-destructive/10 gap-2"
-      >
-        <Upload class="h-4 w-4" />
-        Restore & Close App
-      </Button>
-    </Dialog.Footer>
-  </Dialog.Content>
-</Dialog.Root>
+        {/if}
+      </span>
+    </span>
+  {/snippet}
+</ActionModal>

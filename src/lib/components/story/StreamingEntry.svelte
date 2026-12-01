@@ -1,11 +1,17 @@
 <script lang="ts">
-  import { ui } from '$lib/stores/ui.svelte'
-  import { story } from '$lib/stores/story.svelte'
-  import { BookOpen, Volume2, Pencil, Trash2 } from 'lucide-svelte'
-  import { parseMarkdown } from '$lib/utils/markdown'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { BookOpen, Volume2, Pencil, Trash2 } from '@lucide/svelte'
+  import { parseStoryMarkdown } from '#lib/utils/markdown.ts'
   import ReasoningBlock from './ReasoningBlock.svelte'
-  import { settings } from '$lib/stores/settings.svelte'
-  import { replacePicTagsWithPlaceholders } from '$lib/utils/inlineImageParser'
+  import { settings } from '#lib/stores/settings.svelte.ts'
+  import { replacePicTagsWithPlaceholders } from '#lib/utils/inlineImageParser.ts'
+  import { storyImageMode } from '#lib/utils/image.ts'
+  import { activity } from '#lib/stores/activity.svelte.ts'
+  import { formatDuration, turnDuration } from '#lib/services/activity/index.ts'
+  import ActivitySummary from './ActivitySummary.svelte'
+  import ActivityTimeline from './ActivityTimeline.svelte'
+  import { reportRenderError } from '#lib/utils/activityDisplay.ts'
 
   // Reactive binding to streaming content
   let content = $derived(ui.streamingContent)
@@ -13,13 +19,12 @@
   // Check if streaming in Visual Prose mode
   let isVisualProse = $derived(ui.isVisualProseStreaming())
 
-  // Check if inline image mode is enabled
-  let inlineImageMode = $derived(story.currentStory?.settings?.imageGenerationMode === 'inline')
+  let inlineImageMode = $derived(storyImageMode(story.currentStory?.settings) === 'inline')
 
   // For Visual Prose, content is already wrapped HTML; for regular, parse as markdown
   // Also process <pic> tags to show generating placeholders when inline mode is enabled
   let renderedContent = $derived.by(() => {
-    let processed = isVisualProse ? content : parseMarkdown(content)
+    let processed = isVisualProse ? content : parseStoryMarkdown(content)
     // Replace <pic> tags with generating placeholders during streaming
     if (inlineImageMode && content.includes('<pic')) {
       processed = replacePicTagsWithPlaceholders(processed)
@@ -32,7 +37,7 @@
   let isThinking = $derived(ui.isStreaming && content.length === 0 && reasoning.length === 0)
 
   // Check if reasoning is enabled in API settings
-  let isReasoningEnabled = $derived(settings.apiSettings.reasoningEffort !== 'off')
+  let isReasoningEnabled = $derived(settings.apiSettings.reasoningEffort !== 'none')
 
   // Live token counts (separate)
   let reasoningTokens = $derived(ui.streamingReasoningTokens)
@@ -43,6 +48,19 @@
   // Phase 2: content is actively streaming (has content)
   let isReasoningPhase = $derived(ui.isStreaming && reasoning.length > 0 && content.length === 0)
   let isContentPhase = $derived(ui.isStreaming && content.length > 0)
+
+  // Reported in place of the ellipsis while waiting, and kept reachable once the narration
+  // starts arriving -- below the text, so it never displaces what is being written.
+  let reportingEnabled = $derived(settings.uiSettings.activityReporting !== 'off')
+  // By entry, not the newest open turn: the previous turn's record stays open while its
+  // background work runs, and is still the newest until this turn's record starts.
+  let activeTurn = $derived(
+    ui.streamingNarrationEntryId ? activity.recordFor(ui.streamingNarrationEntryId) : null,
+  )
+  // Shown by default; the header badge hides it.
+  let showActivity = $derived(
+    reportingEnabled && activeTurn !== null && activity.isReportVisible(activeTurn.entryId),
+  )
 </script>
 
 <!-- Streaming content container -->
@@ -88,6 +106,18 @@
       <span class="text-muted-foreground ml-0.5">tokens</span>
     </span>
 
+    {#if activeTurn}
+      <button
+        type="button"
+        class="bg-muted text-muted-foreground hover:text-foreground rounded px-1.5 py-0.5 text-[11px] tabular-nums transition-colors"
+        aria-pressed={showActivity}
+        title={showActivity ? 'Hide generation activity' : 'Show generation activity'}
+        onclick={() => activity.setReportVisible(activeTurn!.entryId, !showActivity)}
+      >
+        {formatDuration(turnDuration(activeTurn, activity.now))}
+      </button>
+    {/if}
+
     <!-- Spacer to push buttons to the right -->
     <div class="flex-1"></div>
 
@@ -103,6 +133,22 @@
     </div>
   </div>
 
+  <!-- Activity report. Above the content on purpose: it keeps one place on screen while the
+       narration grows underneath it, rather than being pushed off the bottom.
+       A bystander to the entry -- a fault rendering it must not take the narration with it. -->
+  <!-- `onerror` is what makes this catch: a boundary with neither it nor a `failed`
+       snippet rethrows. No fallback, so a report that cannot render leaves nothing behind. -->
+  <svelte:boundary onerror={reportRenderError}>
+    {#if showActivity && activeTurn}
+      <div class="animate-fade-in mb-2">
+        <ActivitySummary turn={activeTurn} />
+        {#if activity.isTreeExpanded(activeTurn)}
+          <ActivityTimeline turn={activeTurn} now={activity.now} />
+        {/if}
+      </div>
+    {/if}
+  </svelte:boundary>
+
   <!-- Main Content -->
   <div class="min-w-0">
     <!-- Reasoning content panel -->
@@ -117,16 +163,21 @@
 
     <!-- Story Content -->
     {#if content.length > 0}
-      <div class="story-text prose-content streaming-content animate-fade-in">
+      <div
+        class="story-text prose-content streaming-content animate-fade-in"
+        class:dialogue-highlight={!isVisualProse}
+      >
         {@html renderedContent}<span class="streaming-cursor"></span>
       </div>
     {:else if isReasoningPhase || isThinking}
       <!-- Pending Content Indicator (while reasoning or thinking) -->
-      <div class="story-text prose-content animate-fade-in text-muted-foreground mt-1">
-        <span class="typing-indicator">
-          <span>.</span><span>.</span><span>.</span>
-        </span>
-      </div>
+      {#if !showActivity}
+        <div class="story-text prose-content animate-fade-in text-muted-foreground mt-1">
+          <span class="typing-indicator">
+            <span>.</span><span>.</span><span>.</span>
+          </span>
+        </div>
+      {/if}
     {/if}
   </div>
 </div>

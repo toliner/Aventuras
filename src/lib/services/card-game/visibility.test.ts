@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { createCardCampaign } from './factory'
-import { publicCardState } from './visibility'
-import type { CardDefinition, CardCampaignState } from '$lib/types'
+import { createCardCampaign } from './factory.ts'
+import { publicCardState } from './visibility.ts'
+import type { CardDefinition, CardCampaignState } from '#lib/types/index.ts'
 
 function deck(prefix: string): CardDefinition[] {
   return Array.from({ length: 20 }, (_, index) => ({

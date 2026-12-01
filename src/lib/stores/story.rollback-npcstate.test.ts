@@ -6,23 +6,39 @@ import type {
   Story,
   StoryEntry,
   WorldStateDelta,
-} from '$lib/types'
-import type { ClassificationResult } from '$lib/services/ai/sdk/schemas/classifier'
+  WorldStateRecord,
+} from '#lib/types/index.ts'
+import type { ClassificationResult } from '#lib/services/ai/sdk/schemas/classifier.ts'
+import { fromWorldStateDelta } from '#lib/services/stateTracking/index.ts'
 
 const fakeDatabase = vi.hoisted(() => ({
   npcStates: new Map<string, unknown>(),
   updateCharacter: vi.fn(async (id: string, updates: { npcState?: unknown }) => {
     if ('npcState' in updates) fakeDatabase.npcStates.set(id, updates.npcState)
   }),
-  updateStoryEntry: vi.fn(async () => {}),
-  clearTimeTracker: vi.fn(async () => {}),
-  getLocationsForBranch: vi.fn(async () => []),
+  updateCharacterStatement: vi.fn((id: string, updates: { npcState?: unknown }) => ({
+    sql: 'updateCharacter',
+    params: [id, updates],
+  })),
+  clearTimeTrackerStatement: vi.fn(() => ({ sql: 'clearClock', params: [] })),
+  getWorldStateRecords: vi.fn(async () => []),
+  worldStateRecordStatement: vi.fn((record: WorldStateRecord) => ({
+    sql: 'record',
+    params: [record],
+  })),
+  transaction: vi.fn(async (statements: { sql: string; params: unknown[] }[]) => {
+    for (const { sql, params } of statements) {
+      if (sql === 'updateCharacter') {
+        await fakeDatabase.updateCharacter(params[0] as string, params[1] as { npcState?: unknown })
+      }
+    }
+  }),
   deleteWorldStateSnapshotsAfter: vi.fn(async () => {}),
   cleanupNoopOverrides: vi.fn(async () => 0),
 }))
 
-vi.mock('$lib/services/database', () => ({ database: fakeDatabase }))
-vi.mock('$lib/stores/settings.svelte', () => ({
+vi.mock('#lib/services/database.ts', () => ({ database: fakeDatabase }))
+vi.mock('#lib/stores/settings.svelte.ts', () => ({
   settings: {
     experimentalFeatures: {
       stateTracking: true,
@@ -31,12 +47,28 @@ vi.mock('$lib/stores/settings.svelte', () => ({
     },
   },
 }))
-vi.mock('$lib/stores/ui.svelte', () => ({ ui: { isGenerating: false } }))
-vi.mock('$lib/services/ai', () => ({ aiService: {} }))
-vi.mock('$lib/services/grammar', () => ({ grammarService: {} }))
+vi.mock('#lib/stores/ui.svelte.ts', () => ({ ui: { isGenerating: false, showToast: vi.fn() } }))
+vi.mock('#lib/services/ai/index.ts', async () => ({
+  aiService: {},
+  planCharacterResponse: (await import('#lib/services/ai/generation/classifierCharacters.ts'))
+    .planCharacterResponse,
+}))
+vi.mock('#lib/services/grammar.ts', () => ({ grammarService: { clearEntityWords: vi.fn() } }))
+vi.mock('#lib/services/generation/index.ts', async () => ({
+  ChapterBatchService: class ChapterBatchService {},
+  resolveCharacterPresence: (await import('#lib/services/generation/characterPresence.ts'))
+    .resolveCharacterPresence,
+  CHARACTER_TEXT_FIELDS: (await import('#lib/services/generation/WorldStateTranslationService.ts'))
+    .CHARACTER_TEXT_FIELDS,
+}))
+vi.mock('#lib/services/lorebookImportExport/index.ts', () => ({ LorebookImportExport: {} }))
+vi.mock('#lib/services/tokenizer.ts', () => ({ countTokens: () => 0 }))
+vi.mock('#lib/services/ai/sdk/schemas/runtime-variables.ts', () => ({
+  extractInlineCustomVars: () => ({}),
+}))
 
 const { story } = await import('./story.svelte')
-const { rollbackService } = await import('$lib/services/rollbackService')
+const { rollbackService } = await import('#lib/services/rollbackService.ts')
 
 function makeNpcState(overrides: Partial<NpcInnerState> = {}): NpcInnerState {
   return {
@@ -86,7 +118,7 @@ function makeCharacter(id: string, npcState: NpcInnerState | null): Character {
   }
 }
 
-function makeEntry(worldStateDelta?: WorldStateDelta): StoryEntry {
+function makeEntry(): StoryEntry {
   return {
     id: 'entry-1',
     storyId: 'story-1',
@@ -97,7 +129,6 @@ function makeEntry(worldStateDelta?: WorldStateDelta): StoryEntry {
     createdAt: 0,
     metadata: null,
     branchId: null,
-    ...(worldStateDelta === undefined ? {} : { worldStateDelta }),
   }
 }
 
@@ -156,6 +187,27 @@ function makeDelta(characterBefore: CharacterBeforeState): WorldStateDelta {
   }
 }
 
+async function rollbackLegacy(characterBefore: CharacterBeforeState) {
+  const entry = makeEntry()
+  const current = fakeDatabase.npcStates.get(characterBefore.id) as NpcInnerState
+  await rollbackService.rollbackFromPosition({
+    storyId: entry.storyId,
+    branchId: null,
+    fromPosition: entry.position,
+    entries: [entry],
+    state: {
+      characters: [makeCharacter(characterBefore.id, current)],
+      locations: [],
+      items: [],
+      storyBeats: [],
+      lorebookEntries: [],
+      timeTracker: null,
+    },
+    records: fromWorldStateDelta(entry, makeDelta(characterBefore)),
+    keep: { manual: false, tidy: false },
+  })
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   fakeDatabase.npcStates.clear()
@@ -175,18 +227,21 @@ describe('world-state rollback npcState coverage', () => {
 
     await story.applyClassificationResult(makeClassificationResult(), 'entry-1')
 
-    expect(fakeDatabase.updateStoryEntry).toHaveBeenCalledWith(
-      'entry-1',
-      expect.objectContaining({
-        worldStateDelta: expect.objectContaining({
-          previousState: expect.objectContaining({
-            characters: expect.arrayContaining([
-              expect.objectContaining({ id: 'npc-object', npcState: objectState }),
-              expect.objectContaining({ id: 'npc-null', npcState: null }),
-            ]),
-          }),
+    expect(fakeDatabase.worldStateRecordStatement.mock.calls.map(([record]) => record)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'change',
+          origin: 'classifier',
+          entityId: 'npc-object',
+          before: expect.objectContaining({ npcState: objectState }),
         }),
-      }),
+        expect.objectContaining({
+          kind: 'change',
+          origin: 'classifier',
+          entityId: 'npc-null',
+          before: expect.objectContaining({ npcState: null }),
+        }),
+      ]),
     )
   })
 
@@ -194,9 +249,7 @@ describe('world-state rollback npcState coverage', () => {
     const priorState = makeNpcState()
     fakeDatabase.npcStates.set('npc-object', makeNpcState({ emotion: 'determined' }))
 
-    await rollbackService.rollbackFromPosition('story-1', null, 0, [
-      makeEntry(makeDelta(makeCharacterBeforeState('npc-object', priorState))),
-    ])
+    await rollbackLegacy(makeCharacterBeforeState('npc-object', priorState))
 
     expect(fakeDatabase.npcStates.get('npc-object')).toEqual(priorState)
   })
@@ -204,9 +257,7 @@ describe('world-state rollback npcState coverage', () => {
   it('restores null npcState after a classified update', async () => {
     fakeDatabase.npcStates.set('npc-null', makeNpcState({ emotion: 'determined' }))
 
-    await rollbackService.rollbackFromPosition('story-1', null, 0, [
-      makeEntry(makeDelta(makeCharacterBeforeState('npc-null', null))),
-    ])
+    await rollbackLegacy(makeCharacterBeforeState('npc-null', null))
 
     expect(fakeDatabase.npcStates.get('npc-null')).toBeNull()
   })
@@ -218,15 +269,13 @@ describe('world-state rollback npcState coverage', () => {
       id: 'npc-legacy',
       name: 'Iris',
       status: 'active',
-      relationship: 'ally',
+      relationship: 'rival',
       traits: ['curious'],
       visualDescriptors: {},
       metadata: null,
     }
 
-    await rollbackService.rollbackFromPosition('story-1', null, 0, [
-      makeEntry(makeDelta(legacyBeforeState)),
-    ])
+    await rollbackLegacy(legacyBeforeState)
 
     expect(fakeDatabase.npcStates.get('npc-legacy')).toEqual(currentState)
     expect(fakeDatabase.updateCharacter).toHaveBeenCalledWith(

@@ -1,23 +1,29 @@
 <script lang="ts">
+  import StoryTimeField from '#lib/components/shared/StoryTimeField.svelte'
   import { slide } from 'svelte/transition'
-  import { FileJson, Loader2, Check, Sparkles, PenTool, Book, X, ChevronDown } from 'lucide-svelte'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Label } from '$lib/components/ui/label'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import * as Card from '$lib/components/ui/card'
-  import * as ScrollArea from '$lib/components/ui/scroll-area'
-  import { Badge } from '$lib/components/ui/badge'
+  import { FileJson, Loader2, Check, Sparkles, PenTool, Book, X, ChevronDown } from '@lucide/svelte'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import * as Card from '#lib/components/ui/card/index.ts'
+  import * as ScrollArea from '#lib/components/ui/scroll-area/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
 
-  import type { StoryMode, POV, Tense } from '$lib/types'
+  import type { StoryMode, POV, Tense, TimeTracker } from '#lib/types/index.ts'
+  import {
+    DEFAULT_STARTING_TIME,
+    STARTING_TIME_VAR,
+    type ResultStartSource,
+  } from '#lib/services/storyTime/index.ts'
   import type {
     ExpandedSetting,
     GeneratedOpening,
     GeneratedProtagonist,
-  } from '$lib/services/ai/sdk'
-  import type { Genre } from '$lib/services/ai/wizard'
-  import type { POVOption } from '../wizardTypes'
-  import { styleUserPlaceholders, tenseOptions } from '../wizardTypes'
+  } from '#lib/services/ai/sdk/index.ts'
+  import type { Genre } from '#lib/services/ai/wizard/index.ts'
+  import type { POVOption } from '../wizardTypes.ts'
+  import { selectGreetingScene, styleUserPlaceholders, tenseOptions } from '../wizardTypes.ts'
 
   interface Props {
     // State
@@ -30,9 +36,19 @@
     openingDraft: string
     openingError: string | null
     manualOpeningText: string
+    /** One start per opening: each belongs to the one beside it. */
+    importedStartText: string
+    manualStartText: string
+    guidanceStartText: string
+    resultStartText: string
+    resultStartSource: ResultStartSource | null
+    /** Null until checked; false when the pack's opening template cannot receive the start. */
+    openingReceivesStart: boolean | null
 
     // Card import
     cardImportedFirstMessage: string | null
+    /** The start a vault scenario carried, applied by Use This Opening. */
+    cardImportedStartingTime: TimeTracker | null
     cardImportedAlternateGreetings: string[]
     selectedGreetingIndex: number
 
@@ -48,6 +64,11 @@
 
     // Handlers
     onTitleChange: (value: string) => void
+    onImportedStartChange: (value: string) => void
+    onManualStartChange: (value: string) => void
+    onGuidanceStartChange: (value: string) => void
+    onResultStartChange: (value: string) => void
+    onCheckStartReception: () => void
     onGuidanceChange: (value: string) => void
     onSelectedGreetingChange: (index: number) => void
     onGenerateOpening: () => void
@@ -72,7 +93,14 @@
     openingDraft,
     openingError,
     manualOpeningText,
+    importedStartText,
+    manualStartText,
+    guidanceStartText,
+    resultStartText,
+    resultStartSource,
+    openingReceivesStart,
     cardImportedFirstMessage,
+    cardImportedStartingTime,
     cardImportedAlternateGreetings,
     selectedGreetingIndex,
     selectedMode,
@@ -84,6 +112,11 @@
     protagonist,
     importedEntriesCount,
     onTitleChange,
+    onImportedStartChange,
+    onManualStartChange,
+    onGuidanceStartChange,
+    onResultStartChange,
+    onCheckStartReception,
     onGuidanceChange,
     onSelectedGreetingChange,
     onGenerateOpening,
@@ -99,6 +132,36 @@
   }: Props = $props()
 
   let showExpandOptions = $state(false)
+  const selectedGreeting = $derived(
+    selectGreetingScene(
+      cardImportedFirstMessage,
+      cardImportedAlternateGreetings,
+      selectedGreetingIndex,
+    ),
+  )
+
+  // Rechecked with the mode, which picks the template; the pack cannot change on this step.
+  $effect(() => {
+    void selectedMode
+    onCheckStartReception()
+  })
+
+  function resultStartNote(): string {
+    if (isEditingOpening)
+      return 'A manual override for the automatically generated value. Cancel restores the previous time.'
+    switch (resultStartSource) {
+      case 'returned':
+        return 'Set by generation. Edit the opening to change it.'
+      case 'guidance':
+        return 'Generation returned no time, so this is the one it was given. Edit the opening to change it.'
+      case 'edited':
+        return 'Set by you. Generating again, or a refinement that returns a time, replaces it.'
+      case 'imported':
+        return 'Imported with the opening. Edit the opening to change it.'
+      default:
+        return `No time set, so the story starts at ${DEFAULT_STARTING_TIME}. Edit the opening to set one.`
+    }
+  }
 
   // POV options for summary
   const povOptions: POVOption[] = [
@@ -107,6 +170,37 @@
     { id: 'third', label: '3rd Person', example: '' },
   ]
 </script>
+
+<!-- One field, four uses: each start belongs to the opening it sits beside, and only the one whose
+     opening is used seeds the story. -->
+{#snippet startField(
+  id: string,
+  text: string,
+  onChange: (value: string) => void,
+  hint: string,
+  disabled: boolean = false,
+  label: string = 'Starting Time',
+  defaultNote: boolean = true,
+)}
+  <div class="space-y-1">
+    <StoryTimeField
+      {id}
+      {label}
+      {disabled}
+      value={text}
+      oninput={(e) => onChange(e.currentTarget.value)}
+      placeholder="e.g. Y1 D1 19:00"
+    />
+    <div class="text-muted-foreground text-xs">
+      <p>
+        When the story begins after the opening.{defaultNote
+          ? ` Left blank, it is ${DEFAULT_STARTING_TIME}.`
+          : ''}
+      </p>
+      <p>{hint}</p>
+    </div>
+  </div>
+{/snippet}
 
 <div class="space-y-4 p-1">
   <p class="text-muted-foreground">
@@ -176,17 +270,13 @@
           <Card.Content class="p-3">
             <ScrollArea.Root class="h-48">
               <div class="text-muted-foreground text-sm whitespace-pre-wrap">
-                {@html styleUserPlaceholders(
-                  selectedGreetingIndex === 0
-                    ? cardImportedFirstMessage || ''
-                    : cardImportedAlternateGreetings[selectedGreetingIndex - 1] || '',
-                )}
+                {@html styleUserPlaceholders(selectedGreeting ?? '')}
               </div>
             </ScrollArea.Root>
           </Card.Content>
         </Card.Root>
 
-        {#if (selectedGreetingIndex === 0 ? cardImportedFirstMessage : cardImportedAlternateGreetings[selectedGreetingIndex - 1])?.includes('{{user}}')}
+        {#if selectedGreeting?.includes('{{user}}')}
           <p class="text-muted-foreground flex items-center gap-1 text-xs">
             <Badge
               variant="outline"
@@ -198,7 +288,23 @@
           </p>
         {/if}
 
-        <Button size="sm" class="gap-2" onclick={onUseCardOpening}>
+        <!-- The scenario's start describes its first message; an alternate greeting arrives with
+             none, so it is stated here like any other opening. -->
+        {@const scenarioStated = !!cardImportedStartingTime && selectedGreetingIndex === 0}
+        {@render startField(
+          'imported-start',
+          importedStartText,
+          onImportedStartChange,
+          scenarioStated ? 'Imported from the scenario.' : 'Not defined by the scenario.',
+          scenarioStated,
+        )}
+
+        <Button
+          size="sm"
+          class="gap-2"
+          onclick={onUseCardOpening}
+          disabled={isGeneratingOpening || isRefiningOpening}
+        >
           <Check class="h-3 w-3" />
           Use This Opening
         </Button>
@@ -208,7 +314,7 @@
 
   <!-- Manual Opening Entry or AI Generation -->
   {#if storyTitle.trim()}
-    <Card.Root class="bg-surface-900 border-surface-700">
+    <Card.Root class="bg-surface-800/50 border-surface-700">
       <Card.Content class="space-y-3 p-4">
         <h4 class="text-foreground font-medium">Opening Scene</h4>
         <p class="text-muted-foreground text-sm">
@@ -217,12 +323,12 @@
 
         <!-- Manual Text Entry -->
         <div class="space-y-2">
-          <Label>Write Your Own Opening</Label>
+          <Label class="text-muted-foreground text-xs font-medium">Write Your Own Opening</Label>
           <Textarea
             value={manualOpeningText}
             oninput={(e) => onManualOpeningChange(e.currentTarget.value)}
             placeholder="Write the opening scene of your story here... Describe the setting, introduce your character, set the mood. This will be the first entry in your adventure."
-            class="min-h-[140px] resize-y text-sm"
+            class="bg-surface-900 min-h-48 border-none p-3 text-sm"
             rows={6}
             disabled={isGeneratingOpening || isRefiningOpening || generatedOpening !== null}
           />
@@ -234,6 +340,8 @@
             <p class="text-xs text-green-400">✓ Custom opening ready</p>
           {/if}
         </div>
+
+        {@render startField('manual-start', manualStartText, onManualStartChange, '')}
 
         <!-- Expand with AI -->
         <div class="flex items-center gap-2 pt-1">
@@ -267,6 +375,28 @@
                 class="mt-1 h-16 resize-none text-sm"
               />
             </div>
+
+            {@render startField(
+              'guidance-start',
+              guidanceStartText,
+              onGuidanceStartChange,
+              'Passed to the AI. Left blank, it suggests one.',
+              openingReceivesStart === false,
+              'Starting Time (Optional)',
+              false,
+            )}
+
+            {#if openingReceivesStart === false}
+              <p class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs">
+                The active prompt pack features the opening template that does not use
+                <code class="bg-muted rounded px-1 py-0.5 font-mono"
+                  >{`{{ ${STARTING_TIME_VAR} }}`}</code
+                >, which means that starting time guidance will have no effect. Add a
+                <code class="bg-muted rounded px-1 py-0.5 font-mono"
+                  >TIME: opening ends at {`{{ ${STARTING_TIME_VAR} }}`}</code
+                > line above the protagonist in the opening templates, or choose a pack that has it.
+              </p>
+            {/if}
             <div class="flex gap-2">
               <Button
                 variant="secondary"
@@ -314,12 +444,12 @@
   {/if}
 
   {#if generatedOpening}
-    <Card.Root class="bg-surface-900 border-surface-700">
+    <Card.Root class="bg-surface-800/50 border-surface-700">
       <Card.Content class="space-y-3 p-4">
-        <div class="flex items-start justify-between gap-3">
-          <h3 class="text-foreground font-semibold">
+        <div class="flex items-center justify-between gap-3">
+          <h4 class="text-foreground font-medium">
             {generatedOpening?.title || storyTitle}
-          </h3>
+          </h4>
           {#if !isEditingOpening}
             <div class="flex items-center gap-2">
               <Button
@@ -327,6 +457,7 @@
                 size="sm"
                 class="text-muted-foreground hover:text-foreground h-auto gap-1 px-2 py-1 text-xs"
                 onclick={onStartEdit}
+                disabled={isRefiningOpening || isGeneratingOpening}
                 title="Edit the opening text"
               >
                 <PenTool class="h-3 w-3" />
@@ -355,23 +486,38 @@
           <Textarea
             value={openingDraft ?? ''}
             oninput={(e) => onDraftChange(e.currentTarget.value)}
-            class="min-h-[140px] resize-y text-sm"
+            class="min-h-[140px] text-sm"
             rows={6}
           />
+        {:else}
+          <Card.Root class="bg-surface-900 border-none">
+            <Card.Content class="p-3">
+              <ScrollArea.Root class="h-48">
+                <div class="text-muted-foreground text-sm whitespace-pre-wrap">
+                  {generatedOpening?.scene || ''}
+                </div>
+              </ScrollArea.Root>
+            </Card.Content>
+          </Card.Root>
+        {/if}
+
+        <!-- What the generator said this opening ends at, editable only while it is. -->
+        {@render startField(
+          'result-start',
+          resultStartText,
+          onResultStartChange,
+          resultStartNote(),
+          !isEditingOpening,
+          'Starting Time',
+          false,
+        )}
+        {#if isEditingOpening}
           <div class="flex justify-end gap-2">
             <Button variant="secondary" size="sm" onclick={onCancelEdit}>Cancel</Button>
             <Button size="sm" onclick={onSaveEdit} disabled={!openingDraft?.trim()}>
               Save Changes
             </Button>
           </div>
-        {:else}
-          <ScrollArea.Root class="h-64">
-            <div class="prose prose-invert prose-sm max-w-none">
-              <p class="text-muted-foreground whitespace-pre-wrap">
-                {generatedOpening?.scene || ''}
-              </p>
-            </div>
-          </ScrollArea.Root>
         {/if}
       </Card.Content>
     </Card.Root>

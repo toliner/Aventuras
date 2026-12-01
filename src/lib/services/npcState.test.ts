@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Character, NpcInnerState } from '$lib/types'
+import type { Character, NpcInnerState } from '#lib/types/index.ts'
 
 const fakeDatabase = vi.hoisted(() => ({
   rows: new Map<string, Record<string, unknown>>(),

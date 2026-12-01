@@ -1,5 +1,5 @@
-import type { CardDefinition } from '$lib/types'
-import { CardDeckService } from '$lib/services/card-game/CardDeckService'
+import type { CardDefinition } from '#lib/types/index.ts'
+import { CardDeckService } from '#lib/services/card-game/CardDeckService.ts'
 
 export class CardSetupStore {
   theme = $state('mythic creatures bound by friendship')

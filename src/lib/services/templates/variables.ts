@@ -87,6 +87,22 @@ export const SYSTEM_VARIABLES: VariableDefinition[] = [
     required: true,
     enumValues: ['past', 'present'],
   },
+  {
+    name: 'targetResponseLength',
+    type: 'enum',
+    category: 'system',
+    description: 'Response length',
+    required: false,
+    enumValues: ['dynamic', 'short', 'medium', 'long'],
+  },
+  {
+    name: 'narratorReinforcement',
+    type: 'enum',
+    category: 'system',
+    description: 'Narrator reinforcement',
+    required: false,
+    enumValues: ['full', 'minimal', 'none'],
+  },
 ]
 
 /**
@@ -274,6 +290,14 @@ export const RUNTIME_VARIABLES: VariableDefinition[] = [
     type: 'boolean',
     category: 'runtime',
     description: 'Whether inline image mode is enabled',
+    required: false,
+  },
+
+  {
+    name: 'directionGuidance',
+    type: 'text',
+    category: 'runtime',
+    description: 'Guidance entered by the player when regenerating action choices',
     required: false,
   },
 
@@ -504,13 +528,6 @@ export const RUNTIME_VARIABLES: VariableDefinition[] = [
     type: 'text',
     category: 'runtime',
     description: 'Point of view instruction text',
-    required: false,
-  },
-  {
-    name: 'lengthInstruction',
-    type: 'text',
-    category: 'runtime',
-    description: 'Response length instruction',
     required: false,
   },
 
@@ -847,6 +864,13 @@ export const RUNTIME_VARIABLES: VariableDefinition[] = [
     required: false,
   },
   {
+    name: 'storyStartingTime',
+    type: 'text',
+    category: 'runtime',
+    description: 'When the opening scene ends and the story begins, or a request to suggest one',
+    required: false,
+  },
+  {
     name: 'atmosphereSection',
     type: 'text',
     category: 'runtime',
@@ -931,7 +955,7 @@ export const RUNTIME_VARIABLES: VariableDefinition[] = [
     required: false,
   },
 
-  // === Interactive Vault (external template) ===
+  // === Interactive Vault ===
   {
     name: 'characterCount',
     type: 'text',
@@ -958,6 +982,49 @@ export const RUNTIME_VARIABLES: VariableDefinition[] = [
     type: 'text',
     category: 'runtime',
     description: 'Number of scenarios in the vault',
+    required: false,
+  },
+  {
+    name: 'userMessage',
+    type: 'text',
+    category: 'runtime',
+    description: "The user's message in the Vault assistant",
+    required: false,
+  },
+  {
+    name: 'focusedEntityType',
+    type: 'text',
+    category: 'runtime',
+    description: 'character, lorebook or scenario when opened from that editor; empty otherwise',
+    required: false,
+  },
+  {
+    name: 'focusedEntityId',
+    type: 'text',
+    category: 'runtime',
+    description: 'ID of the entity the assistant was opened from',
+    required: false,
+  },
+  {
+    name: 'focusedEntityName',
+    type: 'text',
+    category: 'runtime',
+    description: 'Name of the entity the assistant was opened from',
+    required: false,
+  },
+  {
+    name: 'focusedEntityRecord',
+    type: 'text',
+    category: 'runtime',
+    description:
+      "JSON of the focused entity's current state, set only on a turn where it changed since the last one sent",
+    required: false,
+  },
+  {
+    name: 'focusedEntityRemoved',
+    type: 'boolean',
+    category: 'runtime',
+    description: 'Whether the focused entity is gone from the vault as of this turn',
     required: false,
   },
 

@@ -1,16 +1,16 @@
 <script lang="ts">
-  import type { CustomVariable } from '$lib/services/packs/types'
-  import type { VariableDefinition } from '$lib/services/templates/types'
-  import { variableRegistry } from '$lib/services/templates/variables'
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
-  import * as Collapsible from '$lib/components/ui/collapsible'
-  import * as Select from '$lib/components/ui/select'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Switch } from '$lib/components/ui/switch'
-  import { Badge } from '$lib/components/ui/badge'
-  import { RotateCcw, Search, ChevronDown } from 'lucide-svelte'
+  import type { CustomVariable } from '#lib/services/packs/types.ts'
+  import type { VariableDefinition } from '#lib/services/templates/types.ts'
+  import { variableRegistry } from '#lib/services/templates/variables.ts'
+  import * as ResponsiveModal from '#lib/components/ui/responsive-modal/index.ts'
+  import * as Collapsible from '#lib/components/ui/collapsible/index.ts'
+  import * as Select from '#lib/components/ui/select/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Switch } from '#lib/components/ui/switch/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import { RotateCcw, Search, ChevronDown } from '@lucide/svelte'
 
   interface Props {
     open: boolean
@@ -87,7 +87,6 @@
         'lorebookContext',
         'protagonistDescription',
         'povInstruction',
-        'lengthInstruction',
         'userInput',
       ],
     },
@@ -161,8 +160,22 @@
         'lorebookName',
         'entriesJson',
         'entryCount',
-        'userMessage',
         'conversationHistory',
+      ],
+    },
+    {
+      name: 'Interactive Vault',
+      varNames: [
+        'characterCount',
+        'lorebookCount',
+        'totalEntryCount',
+        'scenarioCount',
+        'userMessage',
+        'focusedEntityType',
+        'focusedEntityId',
+        'focusedEntityName',
+        'focusedEntityRecord',
+        'focusedEntityRemoved',
       ],
     },
     {
@@ -248,7 +261,7 @@
             {draft[name] || ''}
           </Select.Trigger>
           <Select.Content>
-            {#each enumValues as opt (opt)}
+            {#each enumValues as opt, i (i)}
               <Select.Item value={opt} label={opt}>{opt}</Select.Item>
             {/each}
           </Select.Content>

@@ -1,15 +1,15 @@
 <script lang="ts">
-  import { LorebookImportExport } from '$lib/services/lorebookImportExport'
-  import { Download, FileJson, FileText, Loader2 } from 'lucide-svelte'
-  import type { VaultLorebook, VaultCharacter, VaultScenario } from '$lib/types'
+  import { LorebookImportExport } from '#lib/services/lorebookImportExport/index.ts'
+  import { Upload, FileJson, FileText, Loader2 } from '@lucide/svelte'
+  import type { VaultLorebook, VaultCharacter, VaultScenario } from '#lib/types/index.ts'
 
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
-  import { Button } from '$lib/components/ui/button'
-  import { RadioGroup, RadioGroupItem } from '$lib/components/ui/radio-group'
-  import { Label } from '$lib/components/ui/label'
-  import { cn } from '$lib/utils/cn'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { errMessage } from '$lib/utils/error'
+  import * as ResponsiveModal from '#lib/components/ui/responsive-modal/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { RadioGroup, RadioGroupItem } from '#lib/components/ui/radio-group/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { errMessage } from '#lib/utils/error.ts'
 
   type ExportFormat = LorebookImportExport.ExportFormat
   type EntityType = 'lorebook' | 'character' | 'scenario'
@@ -68,7 +68,7 @@
   <ResponsiveModal.Content class="flex max-h-[90vh] max-w-md flex-col gap-0 p-0">
     <ResponsiveModal.Header class="border-b px-6 py-4">
       <div class="flex items-center gap-2">
-        <Download class="text-primary h-5 w-5" />
+        <Upload class="text-primary h-5 w-5" />
         <ResponsiveModal.Title>Export {entityLabel}</ResponsiveModal.Title>
       </div>
     </ResponsiveModal.Header>
@@ -90,7 +90,7 @@
             value={selectedFormat}
             onValueChange={(v) => (selectedFormat = v as ExportFormat)}
           >
-            {#each formats as format (format)}
+            {#each formats as format, i (i)}
               {@const info = LorebookImportExport.getFormatInfo(format)}
               <div
                 class={cn(
@@ -138,7 +138,7 @@
           <Loader2 class="h-4 w-4 animate-spin" />
           Exporting...
         {:else}
-          <Download class="h-4 w-4" />
+          <Upload class="h-4 w-4" />
           Export
         {/if}
       </Button>

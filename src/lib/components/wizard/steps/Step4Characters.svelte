@@ -10,21 +10,23 @@
     RefreshCw,
     ChevronDown,
     AlertCircle,
-  } from 'lucide-svelte'
-  import UniversalVaultBrowser from '$lib/components/vault/UniversalVaultBrowser.svelte'
-  import type { ExpandedSetting, GeneratedProtagonist } from '$lib/services/ai/sdk'
-  import type { StoryMode, VaultCharacter } from '$lib/types'
+  } from '@lucide/svelte'
+  import UniversalVaultBrowser from '#lib/components/vault/UniversalVaultBrowser.svelte'
+  import type { ExpandedSetting, GeneratedProtagonist } from '#lib/services/ai/sdk/index.ts'
+  import type { StoryMode, VaultCharacter } from '#lib/types/index.ts'
 
   // Shadcn Components
-  import * as Card from '$lib/components/ui/card'
-  import * as Collapsible from '$lib/components/ui/collapsible'
-  import * as Alert from '$lib/components/ui/alert'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Label } from '$lib/components/ui/label'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Separator } from '$lib/components/ui/separator'
-  import { Badge } from '$lib/components/ui/badge'
+  import * as Card from '#lib/components/ui/card/index.ts'
+  import * as Collapsible from '#lib/components/ui/collapsible/index.ts'
+  import * as Alert from '#lib/components/ui/alert/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Separator } from '#lib/components/ui/separator/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import TermsInput from '#lib/components/shared/TermsInput.svelte'
+  import { parseTerms, uniqueTerms } from '#lib/utils/text.ts'
 
   interface Props {
     selectedMode: StoryMode
@@ -36,7 +38,7 @@
     manualCharacterDescription: string
     manualCharacterBackground: string
     manualCharacterMotivation: string
-    manualCharacterTraits: string
+    manualCharacterTraits: string[]
     characterElaborationGuidance: string
 
     // Loading states
@@ -53,7 +55,7 @@
     onManualDescriptionChange: (value: string) => void
     onManualBackgroundChange: (value: string) => void
     onManualMotivationChange: (value: string) => void
-    onManualTraitsChange: (value: string) => void
+    onManualTraitsChange: (value: string[]) => void
     onCharacterGuidanceChange: (value: string) => void
 
     // Action handlers
@@ -107,7 +109,7 @@
   let editDescription = $state('')
   let editBackground = $state('')
   let editMotivation = $state('')
-  let editTraits = $state('')
+  let editTraits = $state<string[]>([])
   let activeElaborationSource = $state<'expand' | 'refine' | null>(null)
 
   $effect(() => {
@@ -131,11 +133,11 @@
       editMotivation = protagonist.motivation ?? ''
 
       // Failsafe for traits
-      let safeTraits = ''
+      let safeTraits: string[] = []
       if (Array.isArray(protagonist.traits)) {
-        safeTraits = protagonist.traits.join(', ')
+        safeTraits = uniqueTerms(protagonist.traits)
       } else if (typeof protagonist.traits === 'string') {
-        safeTraits = protagonist.traits
+        safeTraits = parseTerms(protagonist.traits)
       }
       editTraits = safeTraits
 
@@ -328,13 +330,12 @@
           </div>
           <div class="space-y-2">
             <Label for="char-traits">Traits (comma-separated)</Label>
-            <Textarea
+            <TermsInput
+              multiline
               id="char-traits"
               value={isEditingProtagonist ? editTraits : manualCharacterTraits}
-              oninput={(e) =>
-                isEditingProtagonist
-                  ? (editTraits = e.currentTarget.value)
-                  : onManualTraitsChange(e.currentTarget.value)}
+              onChange={(terms) =>
+                isEditingProtagonist ? (editTraits = terms) : onManualTraitsChange(terms)}
               placeholder="e.g., brave, curious..."
               class="min-h-20 resize-none"
             />
@@ -513,7 +514,7 @@
             {#if protagonist.traits && (Array.isArray(protagonist.traits) ? protagonist.traits.length > 0 : typeof protagonist.traits === 'string')}
               <div class="flex flex-wrap gap-1.5 pt-0.5">
                 {#if Array.isArray(protagonist.traits)}
-                  {#each protagonist.traits as trait (trait)}
+                  {#each protagonist.traits as trait, i (i)}
                     <Badge variant="secondary" class="h-5 px-1.5 text-[10px] font-normal"
                       >{trait}</Badge
                     >

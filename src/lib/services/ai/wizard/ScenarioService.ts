@@ -2,15 +2,23 @@
  * Scenario Service
  *
  * Provides AI-powered scenario generation for the story wizard.
- *
- * STATUS: STUBBED - Awaiting SDK migration
- * All generation methods throw errors. Non-LLM utility methods preserved.
  */
 
-import { settings } from '$lib/stores/settings.svelte'
-import type { StoryMode, POV, Character, Location, Item } from '$lib/types'
-import { ContextBuilder } from '$lib/services/context'
-import { createLogger } from '$lib/log'
+import { settings } from '#lib/stores/settings.svelte.ts'
+import type {
+  StoryMode,
+  POV,
+  TargetLength,
+  NarratorReinforcement,
+  Character,
+  Location,
+  Item,
+  ImageGenerationMode,
+  TimeTracker,
+} from '#lib/types/index.ts'
+import { ContextBuilder } from '#lib/services/context/index.ts'
+import { startingTimePromptValue } from '#lib/services/storyTime/index.ts'
+import { createLogger } from '#lib/log.ts'
 import {
   type ExpandedSetting,
   type GeneratedProtagonist,
@@ -20,8 +28,8 @@ import {
   generatedProtagonistSchema,
   generatedCharactersSchema,
   generatedOpeningSchema,
-} from '$lib/services/ai/sdk/schemas/scenario'
-import { generateStructured } from '$lib/services/ai/sdk'
+} from '#lib/services/ai/sdk/schemas/scenario.ts'
+import { generateStructured } from '#lib/services/ai/sdk/index.ts'
 
 const log = createLogger('ScenarioService')
 
@@ -47,11 +55,15 @@ export interface WizardData {
     tense: Tense
     tone: string
     visualProseMode?: boolean
-    imageGenerationMode?: 'none' | 'agentic' | 'inline'
+    imageGenerationMode?: ImageGenerationMode
     backgroundImagesEnabled?: boolean
     referenceMode?: boolean
+    targetLength?: TargetLength
+    narratorReinforcement?: NarratorReinforcement
   }
   title: string
+  /** The start the reader or a scenario set; generation is asked to suggest one when absent. */
+  startingTime?: TimeTracker | null
   openingGuidance?: string
   firstOpponentName?: string
   opponentDeckTheme?: string
@@ -63,6 +75,7 @@ class ScenarioService {
    * @throws Error - Service not implemented during SDK migration
    */
   async expandSetting(
+    packId: string | undefined,
     seed: string,
     genre: Genre,
     customGenre?: string,
@@ -87,7 +100,7 @@ class ScenarioService {
       : ''
     const lorebookContext = this.buildSettingLorebookContext(lorebookEntries)
 
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPackId(packId)
     ctx.add({ genreLabel, seed, lorebookContext, customInstruction: customInstructionBlock })
     const { system, user: prompt } = await ctx.render('setting-expansion')
 
@@ -111,6 +124,7 @@ class ScenarioService {
    * @throws Error - Service not implemented during SDK migration
    */
   async refineSetting(
+    packId: string | undefined,
     currentSetting: ExpandedSetting,
     genre: Genre,
     customGenre?: string,
@@ -152,7 +166,7 @@ class ScenarioService {
 
     const lorebookContext = this.buildSettingLorebookContext(lorebookEntries)
 
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPackId(packId)
     ctx.add({
       genreLabel,
       currentSetting: currentSettingBlock,
@@ -181,6 +195,7 @@ class ScenarioService {
    * @throws Error - Service not implemented during SDK migration
    */
   async elaborateCharacter(
+    packId: string | undefined,
     userInput: {
       name?: string
       description?: string
@@ -225,7 +240,7 @@ class ScenarioService {
     const characterBackground = characterBackgroundParts.join('\n')
     const settingContext = setting ? `SETTING: ${setting.name}\n${setting.description}` : ''
 
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPackId(packId)
     ctx.add({
       genreLabel,
       toneInstruction,
@@ -258,6 +273,7 @@ class ScenarioService {
    * @throws Error - Service not implemented during SDK migration
    */
   async refineCharacter(
+    packId: string | undefined,
     currentCharacter: GeneratedProtagonist,
     setting: ExpandedSetting | null,
     genre: Genre,
@@ -293,7 +309,7 @@ class ScenarioService {
 
     const settingContext = setting ? `SETTING: ${setting.name}\n${setting.description}` : ''
 
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPackId(packId)
     ctx.add({
       genreLabel,
       toneInstruction,
@@ -324,28 +340,41 @@ class ScenarioService {
    * @throws Error - Service not implemented during SDK migration
    */
   async generateProtagonist(
+    packId: string | undefined,
     setting: ExpandedSetting,
     genre: Genre,
     mode: StoryMode,
     pov: POV,
     customGenre?: string,
     presetId?: string,
-    packId: string = 'default-pack',
   ): Promise<GeneratedProtagonist> {
     log('generateProtagonist called', { settingName: setting.name, genre, mode, pov, presetId })
 
     const presetConfig = settings.getPresetConfig(presetId || '', 'Protagonist Generation')
     const genreLabel = genre === 'custom' && customGenre ? customGenre : genre
 
+    const povContext =
+      pov === 'first'
+        ? 'The reader will be this character, narrated in first person (I...).'
+        : pov === 'second'
+          ? 'The reader will be this character, narrated in second person (You...).'
+          : 'This is the main viewpoint character for a third person narrative.'
+
+    const modeContext =
+      mode === 'creative-writing'
+        ? 'This is for a creative writing project where this character drives the narrative.'
+        : 'This is for an interactive adventure where the reader makes choices as this character.'
+
     const settingDescription = `${setting.description}\n\nATMOSPHERE: ${setting.atmosphere}\n\nTHEMES: ${setting.themes.join(', ')}`
 
-    const ctx = await ContextBuilder.forPack(packId)
+    const ctx = await ContextBuilder.forPackId(packId)
     ctx.add({
       mode,
       pov,
       genreLabel,
       settingName: setting.name,
       settingDescription,
+      povInstruction: `${povContext}\n${modeContext}`,
     })
     const { system, user: prompt } = await ctx.render('protagonist-generation')
 
@@ -369,6 +398,7 @@ class ScenarioService {
    * @throws Error - Service not implemented during SDK migration
    */
   async generateCharacters(
+    packId: string | undefined,
     setting: ExpandedSetting,
     protagonist: GeneratedProtagonist,
     genre: Genre,
@@ -381,7 +411,7 @@ class ScenarioService {
     const presetConfig = settings.getPresetConfig(presetId || '', 'Supporting Characters')
     const genreLabel = genre === 'custom' && customGenre ? customGenre : genre
 
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPackId(packId)
     ctx.add({
       count,
       genreLabel,
@@ -412,10 +442,10 @@ class ScenarioService {
    * @throws Error - Service not implemented during SDK migration
    */
   async generateOpening(
+    packId: string | undefined,
     wizardData: WizardData,
     presetId?: string,
     lorebookEntries?: { name: string; type: string; description: string; hiddenInfo?: string }[],
-    packId: string = 'default-pack',
   ): Promise<GeneratedOpening> {
     log('generateOpening called', {
       settingName: wizardData.expandedSetting?.name,
@@ -427,10 +457,10 @@ class ScenarioService {
 
     const presetConfig = settings.getPresetConfig(presetId || '', 'Opening Generation')
     const { system, prompt, templateId } = await this.buildOpeningPrompts(
+      packId,
       wizardData,
       lorebookEntries,
       'json',
-      packId,
     )
 
     const result = await generateStructured(
@@ -453,11 +483,11 @@ class ScenarioService {
    * @throws Error - Service not implemented during SDK migration
    */
   async refineOpening(
+    packId: string | undefined,
     wizardData: WizardData,
     currentOpening: GeneratedOpening,
     presetId?: string,
     lorebookEntries?: { name: string; type: string; description: string; hiddenInfo?: string }[],
-    packId: string = 'default-pack',
   ): Promise<GeneratedOpening> {
     log('refineOpening called', {
       title: currentOpening.title,
@@ -468,11 +498,11 @@ class ScenarioService {
 
     const presetConfig = settings.getPresetConfig(presetId || '', 'Opening Refinement')
     const { system, prompt, templateId } = await this.buildOpeningRefinementPrompts(
+      packId,
       wizardData,
       currentOpening,
       lorebookEntries,
       'json',
-      packId,
     )
 
     const result = await generateStructured(
@@ -491,10 +521,10 @@ class ScenarioService {
   }
 
   private async buildOpeningPrompts(
+    packId: string | undefined,
     wizardData: WizardData,
     lorebookEntries?: { name: string; type: string; description: string; hiddenInfo?: string }[],
     outputMode: 'json' | 'stream' = 'json',
-    packId: string = 'default-pack',
   ): Promise<{ system: string; prompt: string; templateId: string }> {
     const {
       mode,
@@ -544,7 +574,7 @@ class ScenarioService {
         ? ''
         : `\nDescribe the environment and situation. Do NOT write anything ${protagonistName} does, says, thinks, or perceives. End with a moment that invites action.`
 
-    const ctx = await ContextBuilder.forPack(packId)
+    const ctx = await ContextBuilder.forPackId(packId)
     ctx.add({
       genreLabel,
       mode,
@@ -556,6 +586,7 @@ class ScenarioService {
       protagonistName,
       protagonistDescription,
       title: title || '(suggest one)',
+      storyStartingTime: startingTimePromptValue(wizardData.startingTime),
       settingName: expandedSetting?.name || 'Unknown World',
       settingDescription: expandedSetting?.description || wizardData.settingSeed,
       atmosphereSection,
@@ -575,11 +606,11 @@ class ScenarioService {
   }
 
   private async buildOpeningRefinementPrompts(
+    packId: string | undefined,
     wizardData: WizardData,
     currentOpening: GeneratedOpening,
     lorebookEntries?: { name: string; type: string; description: string; hiddenInfo?: string }[],
     outputMode: 'json' | 'stream' = 'json',
-    packId: string = 'default-pack',
   ): Promise<{ system: string; prompt: string; templateId: string }> {
     const {
       mode,
@@ -639,7 +670,7 @@ class ScenarioService {
       currentOpening.scene,
     ].join('\n')
 
-    const ctx = await ContextBuilder.forPack(packId)
+    const ctx = await ContextBuilder.forPackId(packId)
     ctx.add({
       genreLabel,
       mode,
@@ -651,6 +682,7 @@ class ScenarioService {
       protagonistName,
       protagonistDescription,
       title: title || currentOpening.title || '(suggest one)',
+      storyStartingTime: startingTimePromptValue(wizardData.startingTime),
       settingName: expandedSetting?.name || 'Unknown World',
       settingDescription: expandedSetting?.description || wizardData.settingSeed,
       atmosphereSection,
@@ -772,7 +804,8 @@ class ScenarioService {
   "initialLocation": {
     "name": "string - location name",
     "description": "string - 1-2 sentences"
-  }
+  },
+  "startingTime": "string - when the opening scene ends and the story begins, as Y1 D1 14:30 (year, day, 24-hour clock); the TIME it is given, when there is one"
 }`
   }
 
@@ -795,9 +828,11 @@ class ScenarioService {
       themes?: string[]
       visualProseMode?: boolean
       inlineImageMode?: boolean
-      imageGenerationMode?: 'none' | 'agentic' | 'inline'
+      imageGenerationMode?: ImageGenerationMode
       backgroundImagesEnabled?: boolean
       referenceMode?: boolean
+      targetLength?: TargetLength
+      narratorReinforcement?: NarratorReinforcement
     }
     protagonist: Partial<Character>
     startingLocation: Partial<Location>
@@ -823,6 +858,8 @@ class ScenarioService {
         imageGenerationMode: writingStyle.imageGenerationMode,
         backgroundImagesEnabled: writingStyle.backgroundImagesEnabled,
         referenceMode: writingStyle.referenceMode,
+        targetLength: writingStyle.targetLength,
+        narratorReinforcement: writingStyle.narratorReinforcement,
       },
       protagonist: {
         name: protagonist?.name || (writingStyle.pov === 'second' ? 'You' : 'The Protagonist'),

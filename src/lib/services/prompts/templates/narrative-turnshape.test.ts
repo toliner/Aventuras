@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { templateEngine } from '$lib/services/templates/engine'
-import type { TemplateContext } from '$lib/services/templates/types'
+import { templateEngine } from '#lib/services/templates/engine.ts'
+import type { TemplateContext } from '#lib/services/templates/types.ts'
 import { storyTemplates } from './narrative'
 
 const PROTAGONIST = 'Rowan'
@@ -34,6 +34,7 @@ const baseVariables: TemplateContext = {
 
 const renderCases = [
   ...[
+    { templateId: 'adventure', pov: 'first', tense: 'present' },
     { templateId: 'adventure', pov: 'second', tense: 'present' },
     { templateId: 'adventure', pov: 'third', tense: 'past' },
     { templateId: 'creative-writing', pov: 'first', tense: 'present' },
@@ -88,10 +89,11 @@ describe('narrative turn-shape templates', () => {
           `- Writing any actions, dialogue, thoughts, or decisions for the player, ${PROTAGONIST}`,
         )
         expect(output).toContain(
-          pov === 'third'
-            ? "- NEVER write the protagonist's dialogue, thoughts, or decisions."
-            : "- NEVER write the player's dialogue, thoughts, or decisions.",
+          pov === 'second'
+            ? "- NEVER write the player's dialogue, thoughts, or decisions."
+            : "- NEVER write the protagonist's dialogue, thoughts, or decisions.",
         )
+        expect(output).toContain(`Use ${pov.toUpperCase()} PERSON`)
       }
     },
   )

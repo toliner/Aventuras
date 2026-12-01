@@ -1,15 +1,17 @@
 <script lang="ts">
-  import { story } from '$lib/stores/story.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { CardDeckService } from '$lib/services/card-game/CardDeckService'
-  import { createCardCampaign } from '$lib/services/card-game/factory'
-  import { database } from '$lib/services/database'
-  import { cloneCardData } from '$lib/services/card-game/clone'
-  import * as Dialog from '$lib/components/ui/dialog'
-  import type { CardDefinition } from '$lib/types'
-  import { BookOpen, ChevronDown, ChevronUp, Eye, Loader2, Swords } from 'lucide-svelte'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { CardDeckService } from '#lib/services/card-game/CardDeckService.ts'
+  import { createCardCampaign } from '#lib/services/card-game/factory.ts'
+  import { database } from '#lib/services/database.ts'
+  import { DEFAULT_PACK_ID } from '#lib/services/packs/binding.ts'
+  import { errMessage } from '#lib/utils/error.ts'
+  import { cloneCardData } from '#lib/services/card-game/clone.ts'
+  import * as Dialog from '#lib/components/ui/dialog/index.ts'
+  import type { CardDefinition } from '#lib/types/index.ts'
+  import { BookOpen, ChevronDown, ChevronUp, Eye, Loader2, Swords } from '@lucide/svelte'
 
   let collapsed = $state(false)
   let nextOpponent = $state('A New Rival')
@@ -19,6 +21,7 @@
   let deckListOpen = $state(false)
 
   const campaign = $derived(story.cardGameState)
+  const cardEditsBlocked = $derived(story.isGenerationLeaseHeld || story.hasUnresolvedCardAction)
   const duel = $derived(campaign?.currentDuel ?? null)
   const player = $derived(
     duel ? Object.values(duel.participants).find((p) => p.kind === 'player') : undefined,
@@ -77,62 +80,66 @@
   }
 
   async function startNextDuel() {
-    if (!campaign || startingNext) return
+    const previous = campaign
+    if (!previous || previous.currentDuel?.status === 'active' || cardEditsBlocked) return
     startingNext = true
     try {
-      const packId = story.currentStory
-        ? ((await database.getStoryPackId(story.currentStory.id)) ?? 'default-pack')
-        : 'default-pack'
-      const generated = await new CardDeckService(packId).generateDeck(
-        nextTheme,
-        `a signature card embodying ${nextOpponent}`,
-        'dramatic counterplay',
-      )
-      const playerCards = campaign.playerDeck
-        .map((id) => campaign.collection[id])
-        .filter((card) => card !== undefined)
-      if (playerCards.length !== 20) throw new Error('The player deck must contain 20 cards')
-      const next = createCardCampaign(
-        player?.name ?? story.protagonist?.name ?? 'Player',
-        nextOpponent,
-        playerCards,
-        generated.cards,
-      )
-      next.precedents = campaign.precedents.filter((p) => p.scope === 'campaign')
-      for (const id of campaign.playerCollection) {
-        if (campaign.collection[id]) next.collection[id] = campaign.collection[id]
+      const lease = story.acquireGenerationLease()
+      try {
+        const packId = (await database.getStoryPackId(lease.storyId)) ?? DEFAULT_PACK_ID
+        const opponentName = nextOpponent
+        const theme = nextTheme
+        const generated = await new CardDeckService(packId).generateDeck(
+          theme,
+          `a signature card embodying ${opponentName}`,
+          'dramatic counterplay',
+        )
+        const playerCards = previous.playerDeck
+          .map((id) => previous.collection[id])
+          .filter((card) => card !== undefined)
+        if (playerCards.length !== 20) throw new Error('The player deck must contain 20 cards')
+        const next = createCardCampaign(
+          player?.name ?? story.protagonist?.name ?? 'Player',
+          opponentName,
+          playerCards,
+          generated.cards,
+        )
+        next.precedents = previous.precedents.filter((p) => p.scope === 'campaign')
+        for (const id of previous.playerCollection) {
+          if (previous.collection[id]) next.collection[id] = previous.collection[id]
+        }
+        next.playerCollection = [...new Set([...next.playerDeck, ...previous.playerCollection])]
+        await story.commitCardGameState(
+          next,
+          `${opponentName} challenges you to a new duel with ${theme}.`,
+          lease,
+        )
+      } finally {
+        lease.finish()
       }
-      next.playerCollection = [...new Set([...next.playerDeck, ...campaign.playerCollection])]
-      await story.addEntry(
-        'system',
-        `${nextOpponent} challenges you to a new duel with ${nextTheme}.`,
-        { source: 'card-game' },
-        undefined,
-        undefined,
-        next,
-      )
     } catch (error) {
-      ui.showToast(
-        error instanceof Error ? error.message : 'Failed to start the next duel',
-        'error',
-      )
+      ui.showToast(errMessage(error), 'error')
     } finally {
       startingNext = false
     }
   }
 
   async function adoptManifested(definitionId: string) {
-    if (!campaign || campaign.playerCollection.includes(definitionId)) return
+    if (!campaign || cardEditsBlocked || campaign.playerCollection.includes(definitionId)) return
     const next = cloneCardData(campaign)
     next.playerCollection.push(definitionId)
     next.collection[definitionId] = { ...next.collection[definitionId], origin: 'manual' }
     for (const instance of Object.values(next.currentDuel?.instances ?? {})) {
       if (instance.definitionId === definitionId) instance.temporary = false
     }
-    await story.commitCardGameState(
-      next,
-      `${next.collection[definitionId].name} was added to the card collection.`,
-    )
+    try {
+      await story.commitCardGameState(
+        next,
+        `${next.collection[definitionId].name} was added to the card collection.`,
+      )
+    } catch (error) {
+      ui.showToast(errMessage(error), 'error')
+    }
   }
 </script>
 
@@ -218,7 +225,7 @@
             Your hand — select cards to reference
           </div>
           <div class="flex gap-2 overflow-x-auto pb-1">
-            {#each player.hand as id (id)}
+            {#each player.hand as id, index (index)}
               {@const card = definition(id)}
               <div
                 class="border-border bg-card flex w-40 shrink-0 flex-col rounded-lg border text-left text-xs {story.selectedCardInstanceIds.includes(
@@ -230,6 +237,7 @@
                 <button
                   type="button"
                   onclick={() => story.toggleSelectedCard(id)}
+                  disabled={story.isGenerationLeaseHeld}
                   class="min-h-24 flex-1 p-2 text-left"
                   aria-pressed={story.selectedCardInstanceIds.includes(id)}
                 >
@@ -272,7 +280,8 @@
                     <span>{card.name}</span><Button
                       size="sm"
                       variant="secondary"
-                      onclick={() => adoptManifested(card.id)}>Add to collection</Button
+                      onclick={() => adoptManifested(card.id)}
+                      disabled={cardEditsBlocked}>Add to collection</Button
                     >
                   </div>{/each}
               </div>{/if}
@@ -287,7 +296,7 @@
                 {/each}
               </datalist><Input bind:value={nextTheme} placeholder="Opponent deck theme" />
             </div>
-            <Button onclick={startNextDuel} disabled={startingNext} class="gap-2"
+            <Button onclick={startNextDuel} disabled={cardEditsBlocked} class="gap-2"
               >{#if startingNext}<Loader2 class="h-4 w-4 animate-spin" />{/if}Start next duel</Button
             >
           </div>
@@ -317,7 +326,7 @@
           {/if}
           {#if detailCard.tags.length}
             <div class="flex flex-wrap gap-1">
-              {#each detailCard.tags as tag (tag)}
+              {#each detailCard.tags as tag, index (index)}
                 <span class="bg-muted rounded px-2 py-1 text-xs">{tag}</span>
               {/each}
             </div>

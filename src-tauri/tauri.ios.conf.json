@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "iOS": {
+      "minimumSystemVersion": "26.0"
+    }
+  },
+  "build": {
+    "features": []
+  }
+}

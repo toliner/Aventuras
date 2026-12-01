@@ -4,25 +4,25 @@ const databaseBoundary = vi.hoisted(() => ({
   getPackTemplate: vi.fn(),
 }))
 
-vi.mock('$lib/log', () => ({ createLogger: () => vi.fn() }))
-vi.mock('$lib/stores/settings.svelte', () => ({ settings: {} }))
-vi.mock('$lib/services/database', () => ({ database: databaseBoundary }))
-vi.mock('$lib/services/ai/utils/TranslationService', () => ({
+vi.mock('#lib/log.ts', () => ({ createLogger: () => vi.fn() }))
+vi.mock('#lib/stores/settings.svelte.ts', () => ({ settings: {} }))
+vi.mock('#lib/services/database.ts', () => ({ database: databaseBoundary }))
+vi.mock('#lib/services/ai/utils/TranslationService.ts', () => ({
   TranslationService: { shouldTranslate: vi.fn() },
 }))
 
-import { TranslationService } from '$lib/services/ai/utils/TranslationService'
+import { TranslationService } from '#lib/services/ai/utils/TranslationService.ts'
 import {
   ActionChoicesRefreshService,
   type ActionChoicesRefreshDependencies,
   type ActionChoicesRefreshInput,
 } from './ActionChoicesRefreshService'
-import { buildDirectionGuidanceBlock } from '$lib/services/ai/generation/ActionChoicesService'
-import { templateEngine } from '$lib/services/templates/engine'
-import { generationTemplates } from '$lib/services/prompts/templates/generation'
+import { buildDirectionGuidanceBlock } from '#lib/services/ai/generation/ActionChoicesService.ts'
+import { templateEngine } from '#lib/services/templates/engine.ts'
+import { PROMPT_TEMPLATES } from '#lib/services/prompts/templates/index.ts'
 import type { PromptContext } from './phases/PostGenerationPhase'
-import type { Character, StoryEntry, TranslationSettings } from '$lib/types'
-import type { ActionChoice } from '$lib/services/ai/sdk/schemas'
+import type { Character, StoryEntry, TranslationSettings } from '#lib/types/index.ts'
+import type { ActionChoice } from '#lib/services/ai/sdk/schemas/index.ts'
 
 const basePromptContext: PromptContext = {
   mode: 'adventure',
@@ -100,7 +100,7 @@ function makeService(resultChoices: ActionChoice[] = baseChoices) {
     async () => ({ choices: resultChoices }),
   )
   const translateActionChoices = vi.fn<ActionChoicesRefreshDependencies['translateActionChoices']>(
-    async (choices) => choices.map((c) => ({ ...c, text: `${c.text} (translated)` })),
+    async (choices) => ({ items: choices.map((c) => ({ ...c, text: `${c.text} (translated)` })) }),
   )
   const service = new ActionChoicesRefreshService({
     generateActionChoices,
@@ -122,7 +122,7 @@ describe('ActionChoicesRefreshService', () => {
       const result = await service.refresh(input)
 
       expect(generateActionChoices).toHaveBeenCalledTimes(1)
-      const [entries, worldState, narrativeResponse, , promptContext, pov, storyId, direction] =
+      const [entries, worldState, narrativeResponse, , promptContext, pov, storyId, , direction] =
         generateActionChoices.mock.calls[0]
       expect(entries).toBe(input.entries)
       expect(worldState).toBe(input.worldState)
@@ -139,7 +139,7 @@ describe('ActionChoicesRefreshService', () => {
 
       await service.refresh(makeInput())
 
-      expect(generateActionChoices.mock.calls[0][7]).toBeUndefined()
+      expect(generateActionChoices.mock.calls[0][8]).toBeUndefined()
     })
   })
 
@@ -176,7 +176,7 @@ describe('ActionChoicesRefreshService', () => {
 
       const result = await service.refresh(makeInput())
 
-      expect(translateActionChoices).toHaveBeenCalledWith(baseChoices, 'ja')
+      expect(translateActionChoices).toHaveBeenCalledWith(baseChoices, 'ja', 'story-1')
       expect(result.translated).toBe(true)
       expect(result.choices.every((c) => c.text.endsWith('(translated)'))).toBe(true)
     })
@@ -190,6 +190,16 @@ describe('ActionChoicesRefreshService', () => {
         generateActionChoices: vi.fn(async () => ({ choices: baseChoices })),
         translateActionChoices,
       })
+
+      const result = await service.refresh(makeInput())
+
+      expect(result).toEqual({ choices: baseChoices, translated: false })
+    })
+
+    it('returns untranslated choices when the translator reports a failure', async () => {
+      vi.mocked(TranslationService.shouldTranslate).mockReturnValue(true)
+      const { service, translateActionChoices } = makeService()
+      translateActionChoices.mockResolvedValue({ items: baseChoices, failure: 'provider down' })
 
       const result = await service.refresh(makeInput())
 
@@ -214,7 +224,7 @@ describe('buildDirectionGuidanceBlock', () => {
 })
 
 describe('action-choices template', () => {
-  const template = generationTemplates.find((t) => t.id === 'action-choices')
+  const template = PROMPT_TEMPLATES.find((t) => t.id === 'action-choices')
 
   const baseVariables = {
     protagonistName: 'Ayla',

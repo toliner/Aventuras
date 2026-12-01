@@ -20,10 +20,10 @@
  *      it (registration exists in templates/variables.ts for editor autocomplete).
  */
 import { describe, expect, it, vi } from 'vitest'
-import { ContextBuilder } from '$lib/services/context'
-import { templateEngine } from '$lib/services/templates/engine'
-import type { Character, NpcInnerState, TimeTracker } from '$lib/types'
-import { storyTemplates } from '$lib/services/prompts/templates/narrative'
+import { ContextBuilder } from '#lib/services/context/index.ts'
+import { templateEngine } from '#lib/services/templates/engine.ts'
+import type { Character, NpcInnerState, TimeTracker } from '#lib/types/index.ts'
+import { storyTemplates } from '#lib/services/prompts/templates/narrative.ts'
 
 const databaseBoundary = vi.hoisted(() => ({
   getPackTemplate: vi.fn(),
@@ -33,14 +33,14 @@ const generationBoundary = vi.hoisted(() => ({
   streamNarrative: vi.fn(),
 }))
 
-vi.mock('$lib/stores/settings.svelte', () => ({
+vi.mock('#lib/stores/settings.svelte.ts', () => ({
   settings: { getServicePresetId: () => 'test-preset' },
 }))
-vi.mock('$lib/stores/debug.svelte', () => ({ debug: {} }))
-vi.mock('$lib/services/database', () => ({ database: databaseBoundary }))
-vi.mock('$lib/log', () => ({ createLogger: () => vi.fn() }))
-vi.mock('$lib/utils/inlineImageParser', () => ({ stripPicTags: (content: string) => content }))
-vi.mock('$lib/services/ai/sdk/generate', () => generationBoundary)
+vi.mock('#lib/stores/debug.svelte.ts', () => ({ debug: {} }))
+vi.mock('#lib/services/database.ts', () => ({ database: databaseBoundary }))
+vi.mock('#lib/log.ts', () => ({ createLogger: () => vi.fn() }))
+vi.mock('#lib/utils/inlineImageParser.ts', () => ({ stripPicTags: (content: string) => content }))
+vi.mock('#lib/services/ai/sdk/generate.ts', () => generationBoundary)
 
 import { buildNpcStateBlock, NarrativeService } from './ai/generation/NarrativeService'
 

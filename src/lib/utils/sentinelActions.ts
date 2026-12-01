@@ -1,4 +1,4 @@
-import type { StoryEntry } from '$lib/types'
+import type { StoryEntry } from '#lib/types/index.ts'
 
 export type NonActionKind = 'wait' | 'observe' | 'time' | 'continue'
 

@@ -1,9 +1,9 @@
 <script lang="ts">
-  import type { CardDefinition } from '$lib/types'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Loader2, Sparkles } from 'lucide-svelte'
+  import type { CardDefinition } from '#lib/types/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Loader2, Sparkles } from '@lucide/svelte'
 
   interface Props {
     theme: string

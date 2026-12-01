@@ -4,11 +4,15 @@
  * Supports an optional player-provided direction to steer the regenerated choices.
  */
 
-import type { StoryEntry, Entry, TranslationSettings } from '$lib/types'
-import type { ActionChoice, ActionChoicesResult } from '$lib/services/ai/sdk/schemas'
-import type { PromptContext, PostWorldState } from './phases/PostGenerationPhase'
-import { TranslationService } from '$lib/services/ai/utils/TranslationService'
-import { createLogger } from '$lib/log'
+import type { StoryEntry, Entry, TranslationSettings } from '#lib/types/index.ts'
+import type { ActionChoice } from '#lib/services/ai/sdk/schemas/index.ts'
+import type {
+  PromptContext,
+  PostWorldState,
+  PostGenerationDependencies,
+} from './phases/PostGenerationPhase'
+import { TranslationService } from '#lib/services/ai/utils/TranslationService.ts'
+import { createLogger } from '#lib/log.ts'
 
 const log = createLogger('ActionChoicesRefreshService')
 
@@ -22,22 +26,10 @@ export interface ActionChoicesRefreshInput {
   translationSettings: TranslationSettings
 }
 
-export interface ActionChoicesRefreshDependencies {
-  generateActionChoices: (
-    entries: StoryEntry[],
-    worldState: PostWorldState,
-    narrativeResponse: string,
-    lorebookEntries: Entry[],
-    promptContext: PromptContext,
-    pov: 'first' | 'second' | 'third',
-    storyId: string,
-    directionGuidance?: string,
-  ) => Promise<ActionChoicesResult>
-  translateActionChoices: (
-    choices: ActionChoice[],
-    targetLanguage: string,
-  ) => Promise<ActionChoice[]>
-}
+export type ActionChoicesRefreshDependencies = Pick<
+  PostGenerationDependencies,
+  'generateActionChoices' | 'translateActionChoices'
+>
 
 export interface ActionChoicesRefreshResult {
   choices: ActionChoice[]
@@ -67,7 +59,7 @@ export class ActionChoicesRefreshService {
     } = input
 
     // Action choices react to the latest narration
-    const lastNarration = [...entries].reverse().find((e) => e.type === 'narration')
+    const lastNarration = entries.findLast((e) => e.type === 'narration')
 
     if (promptContext.mode !== 'adventure' || !lastNarration) {
       log('Skipping refresh', { mode: promptContext.mode, hasNarration: !!lastNarration })
@@ -82,6 +74,7 @@ export class ActionChoicesRefreshService {
       promptContext,
       promptContext.pov,
       storyId,
+      undefined,
       directionGuidance,
     )
 
@@ -91,12 +84,15 @@ export class ActionChoicesRefreshService {
 
     if (TranslationService.shouldTranslate(translationSettings)) {
       try {
-        finalChoices = await this.deps.translateActionChoices(
+        const translation = await this.deps.translateActionChoices(
           result.choices,
           translationSettings.targetLanguage,
+          storyId,
         )
-        translated = true
-        log('Action choices translated')
+        finalChoices = translation.items
+        translated = !translation.failure
+        if (translated) log('Action choices translated')
+        else log('Action choices translation failed (non-fatal):', translation.failure)
       } catch (error) {
         log('Action choices translation failed (non-fatal):', error)
       }

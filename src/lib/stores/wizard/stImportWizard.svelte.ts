@@ -1,30 +1,39 @@
-import { story } from '$lib/stores/story.svelte'
-import { ui } from '$lib/stores/ui.svelte'
-import { settings } from '$lib/stores/settings.svelte'
-import { scenarioService, type WizardData } from '$lib/services/ai/wizard/ScenarioService'
+import { story } from '#lib/stores/story.svelte.ts'
+import { exchangeImportRedirect } from '#lib/services/exchange/index.ts'
+import { ui } from '#lib/stores/ui.svelte.ts'
+import { settings } from '#lib/stores/settings.svelte.ts'
+import { scenarioService, type WizardData } from '#lib/services/ai/wizard/ScenarioService.ts'
 import {
   parseSTChat,
   type STChatParseResult,
   type STChatMessage,
-} from '$lib/services/stChatImporter'
-import { CharacterCardImport } from '$lib/services/characterCardImport'
-import { LorebookImportExport } from '$lib/services/lorebookImportExport'
-import { replaceUserPlaceholders } from '$lib/components/wizard/wizardTypes'
-import type { ImportedLorebookItem } from '$lib/components/wizard/wizardTypes'
-import type { StoryMode, POV, VaultCharacter, VaultLorebook, VaultLorebookEntry } from '$lib/types'
+} from '#lib/services/stChatImporter.ts'
+import { CharacterCardImport } from '#lib/services/characterCardImport/index.ts'
+import { LorebookImportExport } from '#lib/services/lorebookImportExport/index.ts'
+import { replaceUserPlaceholders } from '#lib/components/wizard/wizardTypes.ts'
+import type { ImportedLorebookItem } from '#lib/components/wizard/wizardTypes.ts'
+import type {
+  StoryMode,
+  POV,
+  VaultCharacter,
+  VaultLorebook,
+  VaultLorebookEntry,
+  ImageGenerationMode,
+} from '#lib/types/index.ts'
 import type {
   ExpandedSetting,
   GeneratedCharacter,
   GeneratedOpening,
   GeneratedProtagonist,
-} from '$lib/services/ai/sdk'
-import type { Genre, Tense } from '$lib/services/ai/wizard/ScenarioService'
-import { scenarioVault } from '$lib/stores/scenarioVault.svelte'
-import { database } from '$lib/services/database'
-import { ImageStore } from '$lib/stores/wizard/imageStore.svelte'
+} from '#lib/services/ai/sdk/index.ts'
+import type { Genre, Tense } from '#lib/services/ai/wizard/ScenarioService.ts'
+import { scenarioVault } from '#lib/stores/scenarioVault.svelte.ts'
+import { uniqueTerms } from '#lib/utils/text.ts'
+import { database } from '#lib/services/database.ts'
+import { ImageStore } from '#lib/stores/wizard/imageStore.svelte.ts'
 import { SvelteMap } from 'svelte/reactivity'
-import { packService } from '$lib/services/packs/pack-service'
-import type { PresetPack, CustomVariable } from '$lib/services/packs/types'
+import { packService } from '#lib/services/packs/pack-service.ts'
+import type { PresetPack, CustomVariable } from '#lib/services/packs/types.ts'
 import { AISDKError, APICallError, NoObjectGeneratedError } from 'ai'
 
 /**
@@ -59,7 +68,7 @@ export class STImportWizardStore {
   totalSteps = 8
 
   // Portrait generation/upload (Step 6)
-  image = new ImageStore()
+  image = new ImageStore(() => this.selectedPackId)
 
   // Step 1: File Uploads
   chatParseResult = $state<STChatParseResult | null>(null)
@@ -99,7 +108,7 @@ export class STImportWizardStore {
   manualCharacterDescription = $state('')
   manualCharacterBackground = $state('')
   manualCharacterMotivation = $state('')
-  manualCharacterTraits = $state('')
+  manualCharacterTraits = $state<string[]>([])
   showManualInput = $state(true)
   showVaultPicker = $state(false)
   supportingCharacters = $state<GeneratedCharacter[]>([])
@@ -121,7 +130,7 @@ export class STImportWizardStore {
   selectedTense = $state<Tense>('present')
   tone = $state('immersive and engaging')
   visualProseMode = $state(false)
-  imageGenerationMode = $state<'none' | 'agentic' | 'inline'>('none')
+  imageGenerationMode = $state<ImageGenerationMode>('none')
   backgroundImagesEnabled = $state(false)
   referenceMode = $state(false)
   importChatAsEntries = $state(false) // true = import chat, false = fresh start with card opening
@@ -333,8 +342,14 @@ export class STImportWizardStore {
 
       const jsonString = await CharacterCardImport.readFile(file)
       this.cardRawJson = jsonString
-      const parsed = CharacterCardImport.parseJson(jsonString)
 
+      const redirect = exchangeImportRedirect(jsonString)
+      if (redirect) {
+        this.cardFileError = redirect
+        return
+      }
+
+      const parsed = CharacterCardImport.parseJson(jsonString)
       if (!parsed) {
         this.cardFileError = 'Could not parse character card. Unsupported format.'
         return
@@ -383,10 +398,12 @@ export class STImportWizardStore {
       // Tag which call failed — Promise.all alone would collapse both
       // into a single opaque rejection.
       const [result, sanitized] = await Promise.all([
-        CharacterCardImport.clean(this.cardRawJson, this.selectedGenre).catch((err) => {
-          throw new Error(`Scenario extraction failed: ${describeAIError(err)}`)
-        }),
-        CharacterCardImport.sanitize(this.cardRawJson).catch((err) => {
+        CharacterCardImport.clean(this.selectedPackId, this.cardRawJson, this.selectedGenre).catch(
+          (err) => {
+            throw new Error(`Scenario extraction failed: ${describeAIError(err)}`)
+          },
+        ),
+        CharacterCardImport.sanitize(this.selectedPackId, this.cardRawJson).catch((err) => {
           throw new Error(`Character sanitization failed: ${describeAIError(err)}`)
         }),
       ])
@@ -418,7 +435,7 @@ export class STImportWizardStore {
             'A character from the imported card.',
           role: 'primary',
           relationship: '',
-          traits: sanitized?.traits?.slice(0, 8) || [],
+          traits: uniqueTerms(sanitized?.traits ?? []).slice(0, 8),
         }
         this.cardCharacterName = cardChar.name
         // Attach card portrait to the primary character
@@ -484,7 +501,7 @@ export class STImportWizardStore {
       (character.metadata as Record<string, string>)?.background || ''
     this.manualCharacterMotivation =
       (character.metadata as Record<string, string>)?.motivation || ''
-    this.manualCharacterTraits = (character.traits || []).join(', ')
+    this.manualCharacterTraits = [...(character.traits || [])]
     this.showManualInput = false
     this.showVaultPicker = false
   }
@@ -497,12 +514,7 @@ export class STImportWizardStore {
       description: this.manualCharacterDescription.trim() || 'A mysterious figure.',
       background: this.manualCharacterBackground.trim() || '',
       motivation: this.manualCharacterMotivation.trim() || '',
-      traits: this.manualCharacterTraits.trim()
-        ? this.manualCharacterTraits
-            .split(',')
-            .map((t) => t.trim())
-            .filter(Boolean)
-        : [],
+      traits: [...this.manualCharacterTraits],
     }
     this.showManualInput = false
   }
@@ -562,6 +574,7 @@ export class STImportWizardStore {
           : undefined
 
       this.expandedSetting = await scenarioService.expandSetting(
+        this.selectedPackId,
         this.settingSeed,
         this.selectedGenre,
         this.customGenre || undefined,
@@ -646,13 +659,9 @@ export class STImportWizardStore {
     try {
       const protagonistName = this.protagonist?.name || 'the protagonist'
 
-      // Find the first narration message index once for reuse
-      const firstNarrationIndex =
-        this.importChatAsEntries && this.chatParseResult
-          ? this.chatParseResult.messages.findIndex((m) => m.type === 'narration')
-          : -1
-      const firstNarration =
-        firstNarrationIndex !== -1 ? this.chatParseResult!.messages[firstNarrationIndex] : undefined
+      const firstNarration = this.importChatAsEntries
+        ? this.chatParseResult?.messages.find((m) => m.type === 'narration')
+        : undefined
 
       // Build opening
       let opening: GeneratedOpening
@@ -762,28 +771,23 @@ export class STImportWizardStore {
       // Import chat messages as entries if selected
       if (this.importChatAsEntries && this.chatParseResult) {
         await story.loadStory(newStory.id)
-        // Skip the first narration message since it was used as the opening scene
-        const messagesToImport =
-          firstNarrationIndex !== -1
-            ? [
-                ...this.chatParseResult.messages.slice(0, firstNarrationIndex),
-                ...this.chatParseResult.messages.slice(firstNarrationIndex + 1),
-              ]
-            : this.chatParseResult.messages
+        // The import replaces every entry, the opening included, so it takes the whole chat.
+        await story.importSTChat(
+          this.chatParseResult.messages.map((m) => ({
+            ...m,
+            content: replaceUserPlaceholders(m.content, protagonistName),
+          })),
+        )
 
-        if (messagesToImport.length > 0) {
-          await story.importSTChat(messagesToImport)
-
-          if (this.chapterizeAfterImport) {
-            try {
-              await story.chapterizeFromBeginning({
-                includeLorebook: this.chapterizeIncludeLorebook,
-                includeTimeline: this.chapterizeIncludeTimeline,
-                includeClassification: this.chapterizeIncludeClassification,
-              })
-            } catch (chapterErr) {
-              console.error('Chapterization failed, but import succeeded:', chapterErr)
-            }
+        if (this.chapterizeAfterImport) {
+          try {
+            await story.chapterizeFromBeginning({
+              includeLorebook: this.chapterizeIncludeLorebook,
+              includeTimeline: this.chapterizeIncludeTimeline,
+              includeClassification: this.chapterizeIncludeClassification,
+            })
+          } catch (chapterErr) {
+            console.error('Chapterization failed, but import succeeded:', chapterErr)
           }
         }
       }

@@ -1,19 +1,20 @@
 <script lang="ts">
-  import { User, Users, Edit3, Trash2, Archive, Check } from 'lucide-svelte'
-  import * as Card from '$lib/components/ui/card'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Label } from '$lib/components/ui/label'
-  import { Badge } from '$lib/components/ui/badge'
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
-  import VaultCharacterFormFields from '$lib/components/vault/VaultCharacterFormFields.svelte'
-  import UniversalVaultBrowser from '$lib/components/vault/UniversalVaultBrowser.svelte'
-  import { characterVault } from '$lib/stores/characterVault.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import type { GeneratedProtagonist, GeneratedCharacter } from '$lib/services/ai/sdk'
-  import type { VaultCharacterInput } from '$lib/services/ai/sdk/schemas/vault'
-  import type { VaultCharacter } from '$lib/types'
+  import { User, Users, Edit3, Trash2, Archive, Check } from '@lucide/svelte'
+  import * as Card from '#lib/components/ui/card/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import ActionModal from '#lib/components/shared/ActionModal.svelte'
+  import VaultCharacterFormFields from '#lib/components/vault/VaultCharacterFormFields.svelte'
+  import UniversalVaultBrowser from '#lib/components/vault/UniversalVaultBrowser.svelte'
+  import { characterVault } from '#lib/stores/characterVault.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import type { GeneratedProtagonist, GeneratedCharacter } from '#lib/services/ai/sdk/index.ts'
+  import type { VaultCharacterInput } from '#lib/services/ai/sdk/schemas/vault.ts'
+  import type { VaultCharacter } from '#lib/types/index.ts'
+  import TermsInput from '#lib/components/shared/TermsInput.svelte'
 
   interface Props {
     protagonist: GeneratedProtagonist | null
@@ -22,7 +23,7 @@
     manualCharacterDescription: string
     manualCharacterBackground: string
     manualCharacterMotivation: string
-    manualCharacterTraits: string
+    manualCharacterTraits: string[]
     showManualInput: boolean
     showVaultPicker: boolean
     supportingCharacters: GeneratedCharacter[]
@@ -32,7 +33,7 @@
     onManualDescriptionChange: (v: string) => void
     onManualBackgroundChange: (v: string) => void
     onManualMotivationChange: (v: string) => void
-    onManualTraitsChange: (v: string) => void
+    onManualTraitsChange: (v: string[]) => void
     onUseManualCharacter: () => void
     onUpdateProtagonist: (protagonist: GeneratedProtagonist, portrait: string | null) => void
     onSelectFromVault: (character: VaultCharacter) => void
@@ -86,6 +87,22 @@
   // Protagonist-specific fields
   let editBackground = $state('')
   let editMotivation = $state('')
+  /** The edit as it opened, so the modal knows when it holds changes. */
+  let editSeed = $state('')
+  let editPortraitSeed = $state<string | null>(null)
+  // The portrait, an image data URL, is compared by identity rather than serialised per keystroke.
+  const editState = $derived(
+    JSON.stringify([
+      { ...editFormData, portrait: null },
+      editRole,
+      editRelationship,
+      editBackground,
+      editMotivation,
+    ]),
+  )
+  const editDirty = $derived(
+    editState !== editSeed || (editFormData.portrait ?? null) !== editPortraitSeed,
+  )
   // Track which characters were saved to vault
   let savedToVault = $state<Set<number>>(new Set())
 
@@ -102,6 +119,8 @@
     }
     editBackground = protagonist.background || ''
     editMotivation = protagonist.motivation || ''
+    editSeed = editState
+    editPortraitSeed = editFormData.portrait ?? null
   }
 
   function startEdit(index: number) {
@@ -117,6 +136,8 @@
     }
     editRole = char.role || ''
     editRelationship = char.relationship || ''
+    editSeed = editState
+    editPortraitSeed = editFormData.portrait ?? null
   }
 
   function closeEdit() {
@@ -227,7 +248,7 @@
               <p class="text-muted-foreground text-sm">{protagonist.description}</p>
               {#if protagonist.traits.length > 0}
                 <div class="mt-2 flex flex-wrap gap-1">
-                  {#each protagonist.traits as trait (trait)}
+                  {#each protagonist.traits as trait, i (i)}
                     <Badge variant="outline" class="text-xs">{trait}</Badge>
                   {/each}
                 </div>
@@ -308,11 +329,11 @@
           </div>
           <div>
             <Label for="protagonist-traits">Traits (comma-separated)</Label>
-            <Input
+            <TermsInput
               id="protagonist-traits"
               placeholder="brave, curious, witty"
               value={manualCharacterTraits}
-              oninput={(e) => onManualTraitsChange(e.currentTarget.value)}
+              onChange={onManualTraitsChange}
             />
           </div>
           <Button
@@ -371,7 +392,7 @@
                   </div>
                 </div>
                 <div
-                  class="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100"
+                  class="can-hover:opacity-0 flex items-center gap-0.5 transition-opacity group-hover:opacity-100"
                 >
                   <Button
                     variant="ghost"
@@ -419,85 +440,63 @@
 
 <!-- Edit Character Modal -->
 {#if editingIndex !== null || editingProtagonist}
-  <ResponsiveModal.Root
+  <ActionModal
     open={true}
-    onOpenChange={(open) => {
-      if (!open) closeEdit()
-    }}
+    onCancel={closeEdit}
+    title={editingProtagonist ? 'Edit the protagonist' : 'Edit the character'}
+    action={{ label: 'Save', disabled: !editFormData.name.trim(), onConfirm: saveEdit }}
+    dirty={editDirty}
+    requireChange
+    size="2xl"
   >
-    <ResponsiveModal.Content class="flex flex-col md:h-auto md:max-h-[90vh] md:max-w-150">
-      <ResponsiveModal.Header title={editingProtagonist ? 'Edit Protagonist' : 'Edit Character'} />
-
-      <div class="flex-1 overflow-y-auto px-4 sm:pr-4">
-        <form
-          id="edit-char-form"
-          onsubmit={(e) => {
-            e.preventDefault()
-            saveEdit()
-          }}
-        >
-          {#if editingProtagonist}
-            <!-- Protagonist-specific fields -->
-            <div class="mb-4 grid grid-cols-2 gap-3">
-              <div>
-                <Label for="edit-background">Background</Label>
-                <Input
-                  id="edit-background"
-                  value={editBackground}
-                  oninput={(e) => (editBackground = e.currentTarget.value)}
-                  placeholder="Character background"
-                />
-              </div>
-              <div>
-                <Label for="edit-motivation">Motivation</Label>
-                <Input
-                  id="edit-motivation"
-                  value={editMotivation}
-                  oninput={(e) => (editMotivation = e.currentTarget.value)}
-                  placeholder="Character motivation"
-                />
-              </div>
-            </div>
-          {:else}
-            <!-- Supporting character fields -->
-            <div class="mb-4 grid grid-cols-2 gap-3">
-              <div>
-                <Label for="edit-role">Role</Label>
-                <Input
-                  id="edit-role"
-                  value={editRole}
-                  oninput={(e) => (editRole = e.currentTarget.value)}
-                  placeholder="e.g., ally, mentor, antagonist..."
-                />
-              </div>
-              <div>
-                <Label for="edit-relationship">Relationship</Label>
-                <Input
-                  id="edit-relationship"
-                  value={editRelationship}
-                  oninput={(e) => (editRelationship = e.currentTarget.value)}
-                  placeholder="Relationship to protagonist"
-                />
-              </div>
-            </div>
-          {/if}
-          <VaultCharacterFormFields
-            data={editFormData}
-            onUpdate={(newData) => (editFormData = newData)}
+    {#if editingProtagonist}
+      <!-- Protagonist-specific fields -->
+      <div class="mb-4 grid grid-cols-2 gap-3">
+        <div>
+          <Label for="edit-background">Background</Label>
+          <Input
+            id="edit-background"
+            value={editBackground}
+            oninput={(e) => (editBackground = e.currentTarget.value)}
+            placeholder="Character background"
           />
-        </form>
+        </div>
+        <div>
+          <Label for="edit-motivation">Motivation</Label>
+          <Input
+            id="edit-motivation"
+            value={editMotivation}
+            oninput={(e) => (editMotivation = e.currentTarget.value)}
+            placeholder="Character motivation"
+          />
+        </div>
       </div>
-
-      <ResponsiveModal.Footer>
-        <Button
-          type="submit"
-          form="edit-char-form"
-          disabled={!editFormData.name.trim()}
-          class="w-full"
-        >
-          Save Changes
-        </Button>
-      </ResponsiveModal.Footer>
-    </ResponsiveModal.Content>
-  </ResponsiveModal.Root>
+    {:else}
+      <!-- Supporting character fields -->
+      <div class="mb-4 grid grid-cols-2 gap-3">
+        <div>
+          <Label for="edit-role">Role</Label>
+          <Input
+            id="edit-role"
+            value={editRole}
+            oninput={(e) => (editRole = e.currentTarget.value)}
+            placeholder="e.g., ally, mentor, antagonist..."
+          />
+        </div>
+        <div>
+          <Label for="edit-relationship">Relationship</Label>
+          <Input
+            id="edit-relationship"
+            value={editRelationship}
+            oninput={(e) => (editRelationship = e.currentTarget.value)}
+            placeholder="Relationship to protagonist"
+          />
+        </div>
+      </div>
+    {/if}
+    <VaultCharacterFormFields
+      data={editFormData}
+      onUpdate={(newData) => (editFormData = newData)}
+    />
+  </ActionModal>
 {/if}

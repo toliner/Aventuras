@@ -1,13 +1,25 @@
-import type { VaultCharacter, Character } from '$lib/types'
-import { database } from '$lib/services/database'
-import { discoveryService, type DiscoveryCard } from '$lib/services/discovery'
-import { CharacterCardImport } from '$lib/services/characterCardImport'
-import { LorebookImportExport } from '$lib/services/lorebookImportExport'
+import type { VaultCharacter, Character } from '#lib/types/index.ts'
+import { database } from '#lib/services/database.ts'
+import {
+  discoveryService,
+  METADATA_ONLY_CHARACTER_MIME,
+  type DiscoveryCard,
+} from '#lib/services/discovery/index.ts'
+import { CharacterCardImport } from '#lib/services/characterCardImport/index.ts'
+import { LorebookImportExport } from '#lib/services/lorebookImportExport/index.ts'
+import { exchangeToCharacter, parseExchange } from '#lib/services/exchange/index.ts'
 import { lorebookVault } from './lorebookVault.svelte'
 import { ui } from './ui.svelte'
-import { createLogger } from '$lib/log'
+import { createLogger } from '#lib/log.ts'
+import { uniqueTerms } from '#lib/utils/text.ts'
+import { sniffImageMime } from '#lib/utils/image.ts'
+import { fetchPublicImageBase64 } from '#lib/services/ai/image/providers/fetchAdapter.ts'
 
 const log = createLogger('CharacterVault')
+
+// Card personality fields separate traits with commas or semicolons.
+const personalityTraits = (text?: string): string[] =>
+  uniqueTerms((text ?? '').split(/[,;]/)).slice(0, 10)
 
 /**
  * Store for managing the global Character Vault.
@@ -54,6 +66,7 @@ class CharacterVaultStore {
     const now = Date.now()
     const character: VaultCharacter = {
       ...input,
+      traits: uniqueTerms(input.traits),
       id: crypto.randomUUID(),
       createdAt: now,
       updatedAt: now,
@@ -68,7 +81,10 @@ class CharacterVaultStore {
   /**
    * Update an existing vault character.
    */
-  async update(id: string, updates: Partial<VaultCharacter>): Promise<void> {
+  async update(id: string, changes: Partial<VaultCharacter>): Promise<void> {
+    const updates = Array.isArray(changes.traits)
+      ? { ...changes, traits: uniqueTerms(changes.traits) }
+      : changes
     await database.updateVaultCharacter(id, updates)
     this.characters = this.characters.map((c) =>
       c.id === id ? { ...c, ...updates, updatedAt: Date.now() } : c,
@@ -215,13 +231,7 @@ class CharacterVaultStore {
     tags?: string[]
     version?: string
   }): Promise<VaultCharacter> {
-    const traits = card.personality
-      ? card.personality
-          .split(/[,;]/)
-          .map((t) => t.trim())
-          .filter(Boolean)
-          .slice(0, 10)
-      : []
+    const traits = personalityTraits(card.personality)
 
     return this.add({
       name: card.name,
@@ -279,14 +289,24 @@ class CharacterVaultStore {
 
   private async _processDiscoveryImport(tempId: string, card: DiscoveryCard): Promise<void> {
     const blob = await discoveryService.downloadCard(card)
+    const metadataOnly = blob.type === METADATA_ONLY_CHARACTER_MIME
     const file = new File([blob], `${card.name}.${blob.type.includes('json') ? 'json' : 'png'}`, {
       type: blob.type,
     })
 
     await this._processFileImport(tempId, file, {
       sourceUrl: card.imageUrl || card.avatarUrl,
-      tags: card.tags,
+      tags: metadataOnly ? [...new Set([...card.tags, 'metadata-only'])] : card.tags,
+      ...(metadataOnly ? { metadataOnly: true } : {}),
     })
+
+    if (metadataOnly) {
+      ui.showToast(
+        `${card.name} was imported from search metadata only because Cloudflare blocked the full card download.`,
+        'warning',
+        10000,
+      )
+    }
   }
 
   /**
@@ -326,41 +346,63 @@ class CharacterVaultStore {
     })
   }
 
+  /** The portrait at `url` as a data URL, or `null` when it cannot be fetched or is not an image. */
+  private async _downloadPortrait(url: string): Promise<string | null> {
+    try {
+      const base64 = await fetchPublicImageBase64(url, {
+        serviceId: 'vault-portrait',
+        timeoutMs: 15_000,
+      })
+      const mime = sniffImageMime(base64)
+      return mime ? `data:${mime};base64,${base64}` : null
+    } catch (e) {
+      console.warn('Failed to fetch portrait from sourceUrl, using URL as fallback', e)
+      return null
+    }
+  }
+
   private async _processFileImport(
     tempId: string,
     file: File,
     extraMetadata: Record<string, any>,
   ): Promise<void> {
     try {
-      // Parse
       const jsonString = await CharacterCardImport.readFile(file)
+
+      // An Aventuras export is ours to accept or reject; it never reaches the card parser.
+      const exchange = parseExchange(jsonString, 'character')
+      if (exchange.kind === 'invalid') throw new Error(exchange.error)
+      if (exchange.kind === 'exchange') {
+        const converted = exchangeToCharacter(exchange.document.data, {
+          id: tempId,
+          originalFilename: file.name,
+        })
+        const finalData = { ...converted, traits: uniqueTerms(converted.traits) }
+        await database.addVaultCharacter(finalData)
+        this.characters = this.characters.map((c) => (c.id === tempId ? finalData : c))
+        for (const warning of exchange.warnings) ui.showToast(warning, 'warning', 8000)
+        log('Completed Aventura import for:', finalData.name)
+        return
+      }
+
       const parsed = CharacterCardImport.parseJson(jsonString)
       if (!parsed) throw new Error('Failed to parse character card')
 
-      // Sanitize
-      const sanitized = await CharacterCardImport.sanitize(jsonString)
+      // The download needs nothing from `sanitize`, so the two run together.
+      const download =
+        !file.type.startsWith('image/') && extraMetadata.sourceUrl
+          ? this._downloadPortrait(extraMetadata.sourceUrl)
+          : null
 
-      // Convert image if needed
+      // Sanitize. No pack: the Vault is global, so it renders from `default-pack`.
+      const sanitized = await CharacterCardImport.sanitize(undefined, jsonString)
+
       let portrait: string | null = null
       if (file.type.startsWith('image/')) {
         portrait = await this._blobToBase64(file)
-      } else if (extraMetadata.sourceUrl) {
-        // Try to fetch image from source URL
-        try {
-          const response = await fetch(extraMetadata.sourceUrl)
-          if (response.ok) {
-            const blob = await response.blob()
-            if (blob.type.startsWith('image/')) {
-              portrait = await this._blobToBase64(blob)
-            }
-          }
-        } catch (e) {
-          console.warn('Failed to fetch portrait from sourceUrl, using URL as fallback', e)
-        }
-        // Fallback to URL if fetch failed or returned non-image
-        if (!portrait) {
-          portrait = extraMetadata.sourceUrl
-        }
+      } else if (download) {
+        // The URL itself is the fallback when the download failed or returned a non-image.
+        portrait = (await download) ?? extraMetadata.sourceUrl
       }
 
       // Prepare final data
@@ -368,15 +410,7 @@ class CharacterVaultStore {
         id: tempId,
         name: sanitized?.name || parsed.name,
         description: sanitized?.description || parsed.description || parsed.creator_notes || null,
-        traits:
-          sanitized?.traits ||
-          (parsed.personality
-            ? parsed.personality
-                .split(/[,;]/)
-                .map((t) => t.trim())
-                .filter(Boolean)
-                .slice(0, 10)
-            : []),
+        traits: sanitized?.traits ?? personalityTraits(parsed.personality),
         visualDescriptors: sanitized?.visualDescriptors || {},
         portrait: portrait || null,
         tags: extraMetadata.tags || parsed.tags || ['imported'],
@@ -423,6 +457,7 @@ class CharacterVaultStore {
       }
 
       // Save to DB
+      finalData = { ...finalData, traits: uniqueTerms(finalData.traits) }
       await database.addVaultCharacter(finalData)
 
       // Update store

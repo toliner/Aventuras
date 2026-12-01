@@ -4,8 +4,8 @@
  * Zod schemas for SillyTavern character card import operations.
  */
 
-import { z } from 'zod'
-import { visualDescriptorsSchema } from '$lib/services/ai/sdk/schemas/classifier'
+import * as z from 'zod'
+import { visualDescriptorsSchema } from '#lib/services/ai/sdk/schemas/classifier.ts'
 
 /**
  * NPC extracted from character card.

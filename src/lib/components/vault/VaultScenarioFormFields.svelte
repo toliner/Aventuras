@@ -1,7 +1,9 @@
 <script lang="ts">
-  import type { VaultScenarioInput } from '$lib/services/ai/sdk/schemas/vault'
-  import type { VaultCharacter } from '$lib/types'
-  import { characterVault } from '$lib/stores/characterVault.svelte'
+  import { DEFAULT_STARTING_TIME } from '#lib/services/storyTime/index.ts'
+  import StoryTimeField from '#lib/components/shared/StoryTimeField.svelte'
+  import type { VaultScenarioInput } from '#lib/services/ai/sdk/schemas/vault.ts'
+  import type { VaultCharacter } from '#lib/types/index.ts'
+  import { characterVault } from '#lib/stores/characterVault.svelte.ts'
   import {
     Plus,
     Trash2,
@@ -11,26 +13,29 @@
     ChevronRight,
     Search,
     User,
-  } from 'lucide-svelte'
-  import TagInput from '$lib/components/tags/TagInput.svelte'
-  import { normalizeImageDataUrl } from '$lib/utils/image'
+  } from '@lucide/svelte'
+  import TagInput from '#lib/components/tags/TagInput.svelte'
+  import TermsInput from '#lib/components/shared/TermsInput.svelte'
+  import { normalizeImageDataUrl } from '#lib/utils/image.ts'
 
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Label } from '$lib/components/ui/label'
-  import * as Tabs from '$lib/components/ui/tabs'
-  import * as Avatar from '$lib/components/ui/avatar'
-  import * as Collapsible from '$lib/components/ui/collapsible'
+  import * as ResponsiveModal from '#lib/components/ui/responsive-modal/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import * as Tabs from '#lib/components/ui/tabs/index.ts'
+  import * as Avatar from '#lib/components/ui/avatar/index.ts'
+  import * as Collapsible from '#lib/components/ui/collapsible/index.ts'
 
   interface Props {
     data: VaultScenarioInput
     onUpdate: (data: VaultScenarioInput) => void
     changedFields?: Set<string>
+    /** Shown only where given: the assistant's review of a change has no start to offer. */
+    startingTimeText?: string
   }
 
-  let { data, onUpdate, changedFields }: Props = $props()
+  let { data, onUpdate, changedFields, startingTimeText = $bindable(undefined) }: Props = $props()
 
   const changed = (field: string) =>
     changedFields?.has(field)
@@ -172,7 +177,7 @@
                 bind:value={data.settingSeed}
                 oninput={handleInput}
                 rows={10}
-                class="min-h-[200px] resize-y font-mono text-sm leading-relaxed"
+                class="min-h-[200px] font-mono text-sm leading-relaxed"
                 placeholder="Detailed world setting..."
               />
               <div
@@ -295,13 +300,10 @@
                         </div>
                         <div class="space-y-2">
                           <Label class="text-xs">Traits</Label>
-                          <Input
-                            value={npc.traits.join(', ')}
-                            oninput={(e) => {
-                              npc.traits = e.currentTarget.value
-                                .split(',')
-                                .map((t) => t.trim())
-                                .filter(Boolean)
+                          <TermsInput
+                            value={npc.traits}
+                            onChange={(terms) => {
+                              npc.traits = terms
                               handleInput()
                             }}
                             class="h-8"
@@ -333,6 +335,21 @@
           />
           <p class="text-muted-foreground text-[0.8rem]">Shown when the story begins.</p>
         </div>
+
+        {#if startingTimeText !== undefined}
+          <div class="space-y-1">
+            <StoryTimeField
+              id="starting-time"
+              label="Starting Time"
+              placeholder="e.g. Y1 D1 19:00"
+              bind:value={startingTimeText}
+            />
+            <p class="text-muted-foreground text-xs">
+              Optional. When a story from this scenario begins, at the end of its first message.
+              Left blank, it is {DEFAULT_STARTING_TIME} unless one is set when the story is created.
+            </p>
+          </div>
+        {/if}
 
         <div class="space-y-4 {changed('alternateGreetings')}">
           <div class="flex items-center justify-between">

@@ -5,17 +5,17 @@
   import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
   import { tags } from '@lezer/highlight'
   import type { Extension } from '@codemirror/state'
-  import { database } from '$lib/services/database'
-  import { packService } from '$lib/services/packs/pack-service'
-  import { validateTemplate } from '$lib/services/templates/validator'
-  import { variableRegistry } from '$lib/services/templates/variables'
-  import type { ValidationError } from '$lib/services/templates/types'
-  import type { CustomVariable } from '$lib/services/packs/types'
+  import { database } from '#lib/services/database.ts'
+  import { packService } from '#lib/services/packs/pack-service.ts'
+  import { validateTemplate } from '#lib/services/templates/validator.ts'
+  import { variableRegistry } from '#lib/services/templates/variables.ts'
+  import type { ValidationError } from '#lib/services/templates/types.ts'
+  import type { CustomVariable } from '#lib/services/packs/types.ts'
   import type { Completion } from '@codemirror/autocomplete'
-  import { AlertTriangle, CircleCheck, FlaskConical } from 'lucide-svelte'
-  import { Button } from '$lib/components/ui/button'
+  import { AlertTriangle, CircleCheck, FlaskConical } from '@lucide/svelte'
+  import { Button } from '#lib/components/ui/button/index.ts'
   import TemplatePreview from './TemplatePreview.svelte'
-  import { createIsMobile } from '$lib/hooks/is-mobile.svelte'
+  import { createIsMobile } from '#lib/hooks/is-mobile.svelte.ts'
 
   interface Props {
     packId: string
@@ -24,7 +24,6 @@
     activeTab?: 'system' | 'user'
     mobileView?: 'editor' | 'preview'
     testValues?: Record<string, string>
-    hasCustomVariables?: boolean
     onTestVarsOpen?: () => void
     onDirtyChange?: (dirty: boolean) => void
     onActiveTabChange?: (tab: 'system' | 'user') => void
@@ -38,7 +37,6 @@
     activeTab = 'system',
     mobileView = 'editor',
     testValues = {},
-    hasCustomVariables = false,
     onTestVarsOpen,
     onDirtyChange,
     onActiveTabChange,
@@ -302,11 +300,11 @@
   // Public methods for parent component
   export async function save(): Promise<boolean> {
     try {
-      await database.setPackTemplateContent(packId, templateId, systemContent)
+      await database.setPackTemplateContent(packId, templateId, systemContent, false)
       originalSystem = systemContent
 
       if (hasUserContent) {
-        await database.setPackTemplateContent(packId, `${templateId}-user`, userContent)
+        await database.setPackTemplateContent(packId, `${templateId}-user`, userContent, false)
         originalUser = userContent
       }
       return true
@@ -416,7 +414,7 @@
         {/if}
       </div>
 
-      {#if hasCustomVariables && onTestVarsOpen}
+      {#if onTestVarsOpen}
         <Button
           variant="ghost"
           size="sm"

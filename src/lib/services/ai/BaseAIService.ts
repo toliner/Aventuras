@@ -1,10 +1,11 @@
-import { settings } from '$lib/stores/settings.svelte'
+import * as z from 'zod'
+import { settings, type ServiceId } from '#lib/stores/settings.svelte.ts'
 import { generateStructured } from './sdk/generate'
 
 export abstract class BaseAIService {
-  protected readonly serviceId: string
+  protected readonly serviceId: ServiceId
 
-  constructor(serviceId: string) {
+  constructor(serviceId: ServiceId) {
     this.serviceId = serviceId
   }
 
@@ -13,10 +14,12 @@ export abstract class BaseAIService {
   }
 
   protected async generate<T>(
-    schema: import('zod').ZodType<T>,
+    schema: z.ZodType<T>,
     system: string,
     prompt: string,
     templateId: string,
+    activityParentId?: string,
+    signal?: AbortSignal,
   ): Promise<T> {
     return generateStructured(
       {
@@ -24,13 +27,15 @@ export abstract class BaseAIService {
         schema,
         system,
         prompt,
+        activityParentId,
+        signal,
       },
       templateId,
     )
   }
 
   protected async generateSensitive<T>(
-    schema: import('zod').ZodType<T>,
+    schema: z.ZodType<T>,
     system: string,
     prompt: string,
     templateId: string,

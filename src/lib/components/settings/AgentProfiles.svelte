@@ -1,9 +1,12 @@
 <script lang="ts">
   import { SvelteMap } from 'svelte/reactivity'
   import { onDestroy } from 'svelte'
-  import { createDebouncedSave } from '$lib/utils/debounce'
-  import { settings, DEFAULT_SERVICE_PRESET_ASSIGNMENTS } from '$lib/stores/settings.svelte'
-  import type { GenerationPreset } from '$lib/types'
+  import { createDebouncedSave } from '#lib/utils/debounce.ts'
+  import { settings } from '#lib/stores/settings.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { errMessage } from '#lib/utils/error.ts'
+  import type { GenerationPreset } from '#lib/types/index.ts'
+  import type { ServiceId } from '#lib/stores/settings.svelte.ts'
   import { ask } from '@tauri-apps/plugin-dialog'
   import {
     X,
@@ -19,6 +22,7 @@
     Search,
     Clock,
     Download,
+    Users,
     Wand2,
     Languages,
     Plus,
@@ -27,15 +31,15 @@
     Copy,
     AlertCircle,
     AlertTriangle,
-  } from 'lucide-svelte'
-  import { fetchModelsFromProvider } from '$lib/services/ai/sdk/providers'
+  } from '@lucide/svelte'
+  import { fetchModelsFromProvider } from '#lib/services/ai/sdk/providers/index.ts'
 
   // Shadcn Components
-  import * as Card from '$lib/components/ui/card'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Label } from '$lib/components/ui/label'
-  import { Textarea } from '$lib/components/ui/textarea'
+  import * as Card from '#lib/components/ui/card/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
   import GenerationParamsForm from './GenerationParamsForm.svelte'
 
   // All system services that can be assigned to profiles
@@ -43,9 +47,9 @@
     // Classification tasks
     {
       id: 'classifier',
-      label: 'World State',
+      label: 'World State Classifier',
       icon: Bot,
-      description: 'Extracts entities and world state',
+      description: 'Reads the narration and updates characters, locations, items & quests',
     },
     {
       id: 'lorebookClassifier',
@@ -58,6 +62,12 @@
       label: 'Entry Retrieval',
       icon: Search,
       description: 'Selects relevant lorebook entries',
+    },
+    {
+      id: 'worldStateInjection',
+      label: 'World State Injection',
+      icon: Users,
+      description: 'Injects live characters, locations, items & quests into the prompt',
     },
     {
       id: 'characterCardImport',
@@ -232,7 +242,12 @@
       icon: Languages,
       description: 'Translates wizard content',
     },
-  ] as const
+  ] as const satisfies readonly {
+    id: ServiceId
+    label: string
+    icon: unknown
+    description: string
+  }[]
 
   // State
   let editingPresetId = $state<string | null>(null)
@@ -251,8 +266,6 @@
   function getEditingPreset(): GenerationPreset | undefined {
     return settings.generationPresets.find((p) => p.id === editingPresetId)
   }
-
-  const defaultAssignments = DEFAULT_SERVICE_PRESET_ASSIGNMENTS
 
   async function fetchModelsForPreset() {
     const preset = getEditingPreset()
@@ -283,8 +296,10 @@
   // Memoized: compute service-to-profile mapping once per reactive update
   let servicesByProfile = $derived.by(() => {
     const map = new SvelteMap<string, (typeof systemServices)[number][]>()
+    const presetIds = new Set(settings.generationPresets.map((p) => p.id))
     for (const service of systemServices) {
-      const key = settings.servicePresetAssignments[service.id] || 'custom'
+      const assigned = settings.servicePresetAssignments[service.id]
+      const key = assigned && presetIds.has(assigned) ? assigned : 'custom'
       let arr = map.get(key)
       if (!arr) {
         arr = []
@@ -310,7 +325,7 @@
       model: settings.apiSettings.defaultModel ?? '',
       temperature: 0.7,
       maxTokens: 4096,
-      reasoningEffort: 'off',
+      reasoningEffort: 'none',
       manualBody: '',
     }
     settings.generationPresets = [...settings.generationPresets, newPreset]
@@ -354,7 +369,7 @@
     }
   }
 
-  async function handleAssignPreset(serviceId: string, presetId: string | 'custom') {
+  async function handleAssignPreset(serviceId: ServiceId, presetId: string | 'custom') {
     settings.setServicePresetId(serviceId, presetId === 'custom' ? '' : presetId)
   }
 
@@ -377,12 +392,12 @@
   }
 
   async function handleResetProfiles() {
-    await settings.resetGenerationPresets()
-
-    // Assign tasks to their default profiles
-    for (const service of systemServices) {
-      const presetId = defaultAssignments[service.id] || ''
-      settings.setServicePresetId(service.id, presetId)
+    try {
+      await settings.resetGenerationPresets()
+      await settings.resetServicePresetAssignments()
+    } catch (error) {
+      console.error('[AgentProfiles] Failed to reset profiles:', error)
+      ui.showToast(`Failed to reset profiles: ${errMessage(error)}`, 'error')
     }
   }
 
@@ -396,7 +411,7 @@
     }
   }
 
-  async function moveTask(serviceId: string, targetProfileId: string | 'custom') {
+  async function moveTask(serviceId: ServiceId, targetProfileId: string | 'custom') {
     await handleAssignPreset(serviceId, targetProfileId)
     activeTaskMenu = null
   }

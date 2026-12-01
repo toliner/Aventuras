@@ -7,7 +7,7 @@
 
 import { Liquid } from 'liquidjs'
 import type { TemplateContext } from './types'
-import { createLogger } from '$lib/log'
+import { createLogger } from '#lib/log.ts'
 
 const log = createLogger('TemplateEngine')
 
@@ -70,6 +70,18 @@ class TemplateEngine {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       return { success: false, error: message }
+    }
+  }
+
+  /**
+   * Top-level names the template reads from its context, as the parser sees them: comments, raw
+   * blocks, string literals and `assign`/`capture` targets are excluded. `null` if it does not parse.
+   */
+  readVariables(template: string): string[] | null {
+    try {
+      return this.liquid.variablesSync(template)
+    } catch {
+      return null
     }
   }
 

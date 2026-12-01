@@ -1,25 +1,16 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { story } from '$lib/stores/story.svelte'
-  import { settings } from '$lib/stores/settings.svelte'
-  import { exportService, gatherStoryData } from '$lib/services/export'
-  import { errMessage } from '$lib/utils/error'
-  import { Button } from '$lib/components/ui/button'
-  import * as DropdownMenu from '$lib/components/ui/dropdown-menu'
-  import {
-    eventBus,
-    type ImageAnalysisStartedEvent,
-    type ImageAnalysisCompleteEvent,
-    type ImageQueuedEvent,
-    type ImageReadyEvent,
-    type BackgroundImageAnalysisStartedEvent,
-    type BackgroundImageAnalysisCompleteEvent,
-    type BackgroundImageQueuedEvent,
-    type BackgroundImageReadyEvent,
-  } from '$lib/services/events'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { toRetrievalSnapshot, snapshotSize } from '#lib/services/ai/retrieval/index.ts'
+  import { settings } from '#lib/stores/settings.svelte.ts'
+  import { exportService, gatherStoryData } from '#lib/services/export.ts'
+  import { errMessage } from '#lib/utils/error.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.ts'
   import {
     PanelRight,
+    PanelLeft,
+    Columns2,
     Settings,
     Library,
     ArrowUpDown,
@@ -31,69 +22,46 @@
     ImageIcon,
     MessageSquare,
     AlertTriangle,
-  } from 'lucide-svelte'
+  } from '@lucide/svelte'
+
+  // Same source as the Active Context panel: this turn's retrieval, or the snapshot the
+  // last narration carries when the in-memory one is gone.
+  const activeContextCount = $derived(
+    snapshotSize(
+      toRetrievalSnapshot(ui.lastLorebookRetrieval, ui.lastWorldStateRetrieval) ??
+        story.entries.findLast((e) => e.type === 'narration')?.metadata?.retrievalSnapshot,
+    ),
+  )
 
   let showExportMenu = $state(false)
   let showMobileMenu = $state(false)
+  let showPanelMenu = $state(false)
 
-  function goToLibrary() {
-    story.closeStory()
-    ui.setActivePanel('library')
-  }
-
-  // Subscribe to image generation events
-  onMount(() => {
-    const unsubAnalysisStarted = eventBus.subscribe<ImageAnalysisStartedEvent>(
-      'ImageAnalysisStarted',
-      () => ui.setImageAnalysisInProgress(true),
-    )
-
-    const unsubAnalysisComplete = eventBus.subscribe<ImageAnalysisCompleteEvent>(
-      'ImageAnalysisComplete',
-      () => ui.setImageAnalysisInProgress(false),
-    )
-
-    const unsubImageQueued = eventBus.subscribe<ImageQueuedEvent>('ImageQueued', () =>
-      ui.incrementImagesGenerating(),
-    )
-
-    const unsubImageReady = eventBus.subscribe<ImageReadyEvent>('ImageReady', () =>
-      ui.decrementImagesGenerating(),
-    )
-
-    const unsubBackgroundImageAnalysisStarted =
-      eventBus.subscribe<BackgroundImageAnalysisStartedEvent>(
-        'BackgroundImageAnalysisStarted',
-        () => ui.setImageAnalysisInProgress(true),
-      )
-
-    const unsubBackgroundImageAnalysisComplete =
-      eventBus.subscribe<BackgroundImageAnalysisCompleteEvent>(
-        'BackgroundImageAnalysisComplete',
-        () => ui.setImageAnalysisInProgress(false),
-      )
-
-    const unsubBackgroundImageQueued = eventBus.subscribe<BackgroundImageQueuedEvent>(
-      'BackgroundImageQueued',
-      () => ui.incrementImagesGenerating(),
-    )
-
-    const unsubBackgroundImageReady = eventBus.subscribe<BackgroundImageReadyEvent>(
-      'BackgroundImageReady',
-      () => ui.decrementImagesGenerating(),
-    )
-
-    return () => {
-      unsubAnalysisStarted()
-      unsubAnalysisComplete()
-      unsubImageQueued()
-      unsubImageReady()
-      unsubBackgroundImageAnalysisStarted()
-      unsubBackgroundImageAnalysisComplete()
-      unsubBackgroundImageQueued()
-      unsubBackgroundImageReady()
+  // The menus are mounted only while there is a story, so closing one closes the menu's
+  // own `bind:open` write-back with it: a binding that does not get to run leaves the state
+  // `true`, and the menu springs open by itself on returning to a story. Reset here rather
+  // than in `goToLibrary`, because that is not the only way out — the Android hardware back
+  // handler (`src/routes/+layout.svelte`) also calls `story.closeStory()`, and its dialog
+  // guard does not intercept these: bits-ui portals dropdown content as `role="menu"`.
+  $effect(() => {
+    if (!story.currentStory) {
+      showMobileMenu = false
+      showExportMenu = false
+      showPanelMenu = false
     }
   })
+
+  function goToLibrary() {
+    try {
+      story.closeStory()
+    } catch (error) {
+      // Refused while a generation is writing to this story. Stay put and say why, rather
+      // than navigating away from a story the store has not finished with.
+      ui.showToast(errMessage(error), 'error')
+      return
+    }
+    ui.setActivePanel('library')
+  }
 
   async function handleExport(exportFn: () => Promise<boolean>, formatName: string) {
     if (!story.currentStory) return
@@ -117,7 +85,10 @@
     // Gather inside the exportFn so handleExport's try/catch surfaces any failure as a toast
     // (previously the gather ran outside it, so errors failed silently — nothing happened).
     await handleExport(async () => {
-      const data = await gatherStoryData(currentStory.id)
+      const data = await gatherStoryData(currentStory.id, {
+        on: settings.experimentalFeatures.stateTracking,
+        enabledSince: settings.experimentalFeatures.trackingEnabledSince,
+      })
       return exportService.exportToAventura(
         currentStory,
         data.entries,
@@ -130,6 +101,11 @@
         data.checkpoints,
         data.branches,
         data.chapters,
+        null, // currentBgImage: unchanged from before; the importer reads it off story instead
+        data.packBinding,
+        data.timeAnchors,
+        data.worldStateRecords,
+        data.worldStateMarks,
       )
     }, 'Aventuras (.avt)')
   }
@@ -180,6 +156,31 @@
     <FileText class="text-muted-foreground h-4 w-4" />
     Plain Text (.txt)
   </DropdownMenu.Item>
+{/snippet}
+
+<!--
+  Settings, with the warning badge that says the generation config has a problem. Two
+  instances render it, at complementary breakpoints, and they were duplicated markup down
+  to the badge — which is the piece most likely to be restyled and then to disagree with
+  itself.
+-->
+{#snippet settingsButton(visibilityClass: string)}
+  <div class="relative {visibilityClass}">
+    <Button
+      icon={Settings}
+      label="Settings"
+      variant="text"
+      class="text-muted-foreground hover:text-primary min-h-11 min-w-11"
+      onclick={() => ui.openSettings()}
+    />
+    {#if settings.hasGenerationConfigIssues}
+      <span
+        class="pointer-events-none absolute top-1 right-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-amber-500"
+      >
+        <AlertTriangle class="h-2.5 w-2.5 text-white" />
+      </span>
+    {/if}
+  </div>
 {/snippet}
 
 <header
@@ -249,8 +250,8 @@
       {/if}
     </div>
 
-    <!-- Back to Library Button (right side) -->
     {#if story.currentStory}
+      <!-- Back to Library Button (right side) -->
       <div class="hidden sm:block">
         <Button
           icon={Library}
@@ -261,9 +262,7 @@
           title="Return to Library"
         />
       </div>
-    {/if}
 
-    {#if story.currentStory}
       <!-- Gallery Button -->
       <Button
         icon={ImageIcon}
@@ -297,27 +296,36 @@
       </div>
     {/if}
 
-    <!-- Mobile-only menu: Library, Import/Export, Settings -->
-    <DropdownMenu.Root bind:open={showMobileMenu}>
-      <DropdownMenu.Trigger>
-        {#snippet child({ props })}
-          <Button
-            {...props}
-            variant="text"
-            class="text-muted-foreground hover:text-primary min-h-11 min-w-11 sm:hidden"
-            title="Menu"
-            aria-label={showMobileMenu ? 'Close menu' : 'Open menu'}
-          >
-            {#if showMobileMenu}
-              <ChevronUp class="h-5 w-5" />
-            {:else}
-              <ChevronDown class="h-5 w-5" />
-            {/if}
-          </Button>
-        {/snippet}
-      </DropdownMenu.Trigger>
-      <DropdownMenu.Content align="end">
-        {#if story.currentStory}
+    <!--
+      Mobile-only menu: Library, Import/Export, Active Context, Settings.
+
+      Everything above Settings is story-scoped, so in the library the menu would hold a
+      single item — and a disclosure that opens onto one choice is a tap spent on nothing.
+      There it is rendered as the Settings button directly. The condition is the same
+      `story.currentStory` the items are already gated on rather than a count of them, so
+      the two cannot disagree: an item added below without a story to scope it is a second
+      entry, and would make the collapsed menu correct again by construction.
+    -->
+    {#if story.currentStory}
+      <DropdownMenu.Root bind:open={showMobileMenu}>
+        <DropdownMenu.Trigger>
+          {#snippet child({ props })}
+            <Button
+              {...props}
+              variant="text"
+              class="text-muted-foreground hover:text-primary min-h-11 min-w-11 sm:hidden"
+              title="Menu"
+              aria-label={showMobileMenu ? 'Close menu' : 'Open menu'}
+            >
+              {#if showMobileMenu}
+                <ChevronUp class="h-5 w-5" />
+              {:else}
+                <ChevronDown class="h-5 w-5" />
+              {/if}
+            </Button>
+          {/snippet}
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Content align="end">
           <DropdownMenu.Item onclick={goToLibrary}>
             <Library class="text-muted-foreground h-4 w-4" />
             Library
@@ -325,30 +333,52 @@
           <DropdownMenu.Separator />
           {@render importExportMenuItems()}
           <DropdownMenu.Separator />
-        {/if}
-        <DropdownMenu.Item onclick={() => ui.openSettings()}>
-          <Settings class="text-muted-foreground h-4 w-4" />
-          Settings
-          {#if settings.hasGenerationConfigIssues}
-            <AlertTriangle class="ml-auto h-3.5 w-3.5 text-amber-500" />
-          {/if}
-        </DropdownMenu.Item>
-      </DropdownMenu.Content>
-    </DropdownMenu.Root>
+          <DropdownMenu.Item class="sm:hidden" onclick={() => ui.toggleLorebookDebug()}>
+            <Bug class="text-muted-foreground h-4 w-4" />
+            Active Context
+            {#if activeContextCount > 0}
+              <span class="text-muted-foreground ml-auto font-mono text-xs"
+                >{activeContextCount}</span
+              >
+            {/if}
+          </DropdownMenu.Item>
+          <DropdownMenu.Separator class="sm:hidden" />
+          <DropdownMenu.Item onclick={() => ui.openSettings()}>
+            <Settings class="text-muted-foreground h-4 w-4" />
+            Settings
+            {#if settings.hasGenerationConfigIssues}
+              <AlertTriangle class="ml-auto h-3.5 w-3.5 text-amber-500" />
+            {/if}
+          </DropdownMenu.Item>
+        </DropdownMenu.Content>
+      </DropdownMenu.Root>
+    {:else}
+      <!--
+        The desktop Settings button below is `hidden sm:block`; this is its narrow-screen
+        twin, badge included. Behind the menu the warning only appeared once the menu was
+        opened, which is the wrong place for the one control that says something is
+        misconfigured.
+      -->
+      {@render settingsButton('sm:hidden')}
+    {/if}
 
-    {#if story.currentStory && story.lorebookEntries.length > 0}
+    <!-- Not gated on the lorebook having entries: the panel covers live world state too,
+         which every story has. -->
+    {#if story.currentStory}
       <Button
         variant="text"
         class="text-muted-foreground hover:text-primary relative hidden min-h-11 min-w-11 sm:flex"
         onclick={() => ui.toggleLorebookDebug()}
-        title="View active lorebook entries"
+        title="View active context"
       >
         <Bug class="h-5 w-5" />
-        {#if ui.lastLorebookRetrieval && ui.lastLorebookRetrieval.all.length > 0}
+        {#if activeContextCount > 0}
+          <!-- `min-w` with padding rather than a fixed circle: this counts lorebook and
+               world state together and reaches three digits on a mature story. -->
           <span
-            class="bg-accent-500 absolute top-1 right-1 flex h-3 w-3 items-center justify-center rounded-full text-[9px] font-medium text-white"
+            class="bg-accent-500 absolute top-1 right-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 text-[9px] leading-none font-medium text-white"
           >
-            {ui.lastLorebookRetrieval.all.length}
+            {activeContextCount > 99 ? '99+' : activeContextCount}
           </span>
         {/if}
       </Button>
@@ -360,7 +390,7 @@
         target="_blank"
         rel="noopener noreferrer"
         variant="text"
-        class="text-muted-foreground hover:text-primary min-h-[44px] min-w-[44px] sm:hidden"
+        class="text-muted-foreground hover:text-primary min-h-11 min-w-11 sm:hidden"
         title="Join our Discord community"
       >
         <svg class="h-5 w-5" viewBox="0 0 24 24" fill="currentColor">
@@ -371,31 +401,48 @@
       </Button>
     {/if}
 
-    <div class="relative hidden sm:block">
-      <Button
-        icon={Settings}
-        label="Settings"
-        variant="text"
-        class="text-muted-foreground hover:text-primary min-h-11 min-w-11"
-        onclick={() => ui.openSettings()}
-      />
-      {#if settings.hasGenerationConfigIssues}
-        <span
-          class="pointer-events-none absolute top-1 right-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-amber-500"
-        >
-          <AlertTriangle class="h-2.5 w-2.5 text-white" />
-        </span>
-      {/if}
-    </div>
+    {@render settingsButton('hidden sm:block')}
 
     {#if story.currentStory}
+      <!-- Desktop-only: on a narrow screen the panels menu below carries both. -->
+      <Button
+        icon={PanelLeft}
+        variant="text"
+        class="text-muted-foreground hover:text-primary hidden min-h-11 min-w-11 sm:flex"
+        onclick={() => ui.toggleNavPanel()}
+        title={ui.navPanelOpen ? 'Hide story navigation' : 'Go to an entry'}
+      />
       <Button
         icon={PanelRight}
         variant="text"
-        class="text-muted-foreground hover:text-primary min-h-11 min-w-11"
+        class="text-muted-foreground hover:text-primary hidden min-h-11 min-w-11 sm:flex"
         onclick={() => ui.toggleSidebar()}
         title={ui.sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
       />
+      <!-- Both panels from one button: the edge swipes are unreliable on some devices. -->
+      <DropdownMenu.Root bind:open={showPanelMenu}>
+        <DropdownMenu.Trigger>
+          {#snippet child({ props })}
+            <Button
+              {...props}
+              icon={Columns2}
+              variant="text"
+              class="text-muted-foreground hover:text-primary min-h-11 min-w-11 sm:hidden"
+              title="Panels"
+            />
+          {/snippet}
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Content align="end">
+          <DropdownMenu.Item onclick={() => ui.toggleNavPanel()}>
+            <PanelLeft class="text-muted-foreground h-4 w-4" />
+            Left panel
+          </DropdownMenu.Item>
+          <DropdownMenu.Item onclick={() => ui.toggleSidebar()}>
+            <PanelRight class="text-muted-foreground h-4 w-4" />
+            Right panel
+          </DropdownMenu.Item>
+        </DropdownMenu.Content>
+      </DropdownMenu.Root>
     {/if}
   </div>
 </header>

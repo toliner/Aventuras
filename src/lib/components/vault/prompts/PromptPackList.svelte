@@ -1,16 +1,26 @@
 <script lang="ts">
-  import type { PresetPack } from '$lib/services/packs/types'
-  import { packService } from '$lib/services/packs/pack-service'
-  import { database } from '$lib/services/database'
-  import { importExportService } from '$lib/services/packs/import-export'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { errMessage } from '$lib/utils/error'
-  import { Skeleton } from '$lib/components/ui/skeleton'
-  import { Button } from '$lib/components/ui/button'
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
+  import type { PresetPack } from '#lib/services/packs/types.ts'
+  import { packService } from '#lib/services/packs/pack-service.ts'
+  import { database } from '#lib/services/database.ts'
+  import {
+    importExportService,
+    type DirectoryExportPlan,
+    type ImportValidationResult,
+  } from '#lib/services/packs/import-export.ts'
+  import { supportsDirectoryTransfer } from '#lib/services/packs/directory/support.ts'
+  import type { PackUpdateSummary } from '#lib/services/packs/update-summary.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { errMessage } from '#lib/utils/error.ts'
+  import { Skeleton } from '#lib/components/ui/skeleton/index.ts'
+  import ConfirmModal from '#lib/components/shared/ConfirmModal.svelte'
+  import { packDeletionDescription } from './packDeletion'
+  import { Trash2 } from '@lucide/svelte'
   import { fade } from 'svelte/transition'
   import PromptPackCard from './PromptPackCard.svelte'
   import CreatePackDialog from './CreatePackDialog.svelte'
+  import ImportPreviewDialog from './ImportPreviewDialog.svelte'
+  import UpdatePackDialog from './UpdatePackDialog.svelte'
+  import ExportIntoFolderDialog from './ExportIntoFolderDialog.svelte'
 
   interface Props {
     onOpenPack: (packId: string) => void
@@ -27,6 +37,45 @@
   // Delete confirmation state
   let deleteTarget = $state<PresetPack | null>(null)
   let deleting = $state(false)
+  /** What the confirmation shows; kept past closing so the closing modal does not go blank. */
+  let deleteShown = $state<{ name: string; storyTitles: string[] }>({ name: '', storyTitles: [] })
+
+  /** Counts delete clicks, so only the latest one's lookup opens the confirmation. */
+  let deleteRequest = 0
+
+  /** Read when asked, not from the list's counts, which a story removed since loading leaves stale. */
+  async function askToDelete(pack: PresetPack) {
+    const request = ++deleteRequest
+    try {
+      const storyTitles = await database.getPackStoryTitles(pack.id)
+      if (request !== deleteRequest) return
+      deleteShown = { name: pack.name, storyTitles }
+      deleteTarget = pack
+    } catch (e) {
+      if (request !== deleteRequest) return
+      console.error('Failed to read the stories using the pack:', e)
+      ui.showToast(`Could not check the stories using this pack: ${errMessage(e)}`, 'error')
+    }
+  }
+
+  // Update-from-file state
+  let updateTarget = $state<PresetPack | null>(null)
+  let updateValidation = $state<ImportValidationResult | null>(null)
+  let updateSummary = $state<PackUpdateSummary | null>(null)
+  let updateErrors = $state<ImportValidationResult | null>(null)
+  let updateErrorSource = $state<'file' | 'folder'>('file')
+  let updating = $state(false)
+  let exportingBeforeUpdate = $state(false)
+
+  // A folder that already holds files but is not a previous export: nothing is pruned, but
+  // the user is asked before anything lands in it.
+  let pendingExport = $state<DirectoryExportPlan | null>(null)
+
+  // Two folder pickers open at once would run two exports, and the second could prune what
+  // the first had just written.
+  let directoryBusy = $state(false)
+
+  const canUseDirectories = supportsDirectoryTransfer()
 
   async function loadPacks() {
     loading = true
@@ -80,6 +129,139 @@
     }
   }
 
+  async function handleExportPackDirectory(packId: string) {
+    if (directoryBusy) return
+    directoryBusy = true
+    let awaitingConfirmation = false
+    try {
+      const plan = await importExportService.planPackDirectoryExport(packId)
+      if (!plan) return
+
+      if (plan.needsConfirmation) {
+        pendingExport = plan
+        awaitingConfirmation = true
+        return
+      }
+
+      await importExportService.applyDirectoryExport(plan)
+      ui.showToast('Pack exported to folder', 'info')
+    } catch (e) {
+      console.error('Folder export failed:', e)
+      ui.showToast(`Export failed: ${errMessage(e)}`, 'error')
+    } finally {
+      // The guard has to span the write, not just the planning: once the dialog closes the UI
+      // is live again, and a second export interleaving with this one reads a half-written
+      // tree or prunes what it has just put there. The confirmation keeps it until answered.
+      if (!awaitingConfirmation) directoryBusy = false
+    }
+  }
+
+  async function confirmExportIntoUsedFolder() {
+    if (!pendingExport) return
+    const plan = pendingExport
+    pendingExport = null
+    try {
+      await importExportService.applyDirectoryExport(plan)
+      ui.showToast('Pack exported to folder', 'info')
+    } catch (e) {
+      console.error('Folder export failed:', e)
+      ui.showToast(`Export failed: ${errMessage(e)}`, 'error')
+    } finally {
+      directoryBusy = false
+    }
+  }
+
+  function cancelExportIntoUsedFolder() {
+    pendingExport = null
+    directoryBusy = false
+  }
+
+  async function handleUpdateFromDirectory(pack: PresetPack) {
+    if (directoryBusy) return
+    directoryBusy = true
+    try {
+      const candidate = await importExportService.pickAndValidateDirectory()
+      if (!candidate) return
+
+      if (!candidate.validation.valid || !candidate.validation.pack) {
+        updateErrorSource = 'folder'
+        updateErrors = candidate.validation
+        return
+      }
+
+      await openUpdateConfirmation(pack, candidate.validation)
+    } catch (e) {
+      // The folder picker itself can reject; only the read past it is handled in the service.
+      console.error('Folder update failed:', e)
+      ui.showToast(`Update failed: ${errMessage(e)}`, 'error')
+    } finally {
+      directoryBusy = false
+    }
+  }
+
+  async function handleUpdateFromFile(pack: PresetPack) {
+    const content = await importExportService.pickAndReadImportFile()
+    if (!content) return
+
+    const result = importExportService.validateImport(content)
+    if (!result.valid || !result.pack) {
+      updateErrorSource = 'file'
+      updateErrors = result
+      return
+    }
+
+    await openUpdateConfirmation(pack, result)
+  }
+
+  /** The confirmation is the same whichever source the replacement came from. */
+  async function openUpdateConfirmation(pack: PresetPack, result: ImportValidationResult) {
+    if (!result.pack) return
+    try {
+      updateSummary = await importExportService.summarizeUpdate(pack.id, result.pack)
+      updateValidation = result
+      updateTarget = pack
+    } catch (e) {
+      console.error('[PromptPackList] Failed to summarize update:', e)
+      ui.showToast(`Could not read pack: ${errMessage(e)}`, 'error')
+    }
+  }
+
+  function closeUpdateDialog() {
+    updateTarget = null
+    updateValidation = null
+    updateSummary = null
+  }
+
+  async function handleExportBeforeUpdate() {
+    if (!updateTarget) return
+    exportingBeforeUpdate = true
+    try {
+      const success = await importExportService.exportPack(updateTarget.id)
+      if (success) ui.showToast('Pack exported successfully', 'info')
+    } catch (e) {
+      console.error('Export failed:', e)
+      ui.showToast(`Export failed: ${errMessage(e)}`, 'error')
+    } finally {
+      exportingBeforeUpdate = false
+    }
+  }
+
+  async function handleConfirmUpdate() {
+    if (!updateTarget || !updateValidation?.pack) return
+    updating = true
+    try {
+      await importExportService.updatePackFromFile(updateTarget.id, updateValidation.pack)
+      ui.showToast(`Updated "${updateTarget.name}"`, 'info')
+      closeUpdateDialog()
+      await loadPacks()
+    } catch (e) {
+      console.error('Update failed:', e)
+      ui.showToast(`Update failed: ${errMessage(e)}`, 'error')
+    } finally {
+      updating = false
+    }
+  }
+
   async function handleConfirmDelete() {
     if (!deleteTarget) return
     deleting = true
@@ -100,8 +282,9 @@
     }
   }
 
-  // Load on mount
+  // On mount, and again when the sync screen closes, which can have added or replaced packs.
   $effect(() => {
+    void ui.syncModalOpen
     loadPacks()
   })
 </script>
@@ -123,11 +306,12 @@
         usageCount={usageCounts.get(pack.id) ?? 0}
         onclick={() => onOpenPack(pack.id)}
         onExport={() => handleExportPack(pack.id)}
-        onDelete={pack.isDefault
+        onExportDirectory={() => handleExportPackDirectory(pack.id)}
+        onUpdateFromFile={pack.isDefault ? undefined : () => handleUpdateFromFile(pack)}
+        onUpdateFromDirectory={pack.isDefault || !canUseDirectories
           ? undefined
-          : () => {
-              deleteTarget = pack
-            }}
+          : () => handleUpdateFromDirectory(pack)}
+        onDelete={pack.isDefault ? undefined : () => void askToDelete(pack)}
       />
     {/each}
   </div>
@@ -139,30 +323,50 @@
   onCreated={handlePackCreated}
 />
 
-<!-- Delete confirmation -->
-<ResponsiveModal.Root
-  open={!!deleteTarget}
-  onOpenChange={(v) => {
-    if (!v) deleteTarget = null
+<UpdatePackDialog
+  open={!!updateTarget}
+  pack={updateTarget}
+  packData={updateValidation?.pack ?? null}
+  summary={updateSummary}
+  exporting={exportingBeforeUpdate}
+  {updating}
+  onExportFirst={handleExportBeforeUpdate}
+  onConfirm={handleConfirmUpdate}
+  onCancel={closeUpdateDialog}
+/>
+
+<!-- A file that fails validation never reaches the update confirmation; its errors are
+     reported through the import preview's error state. -->
+<ImportPreviewDialog
+  open={!!updateErrors}
+  validationResult={updateErrors}
+  conflictPack={null}
+  source={updateErrorSource}
+  onConfirm={() => {
+    updateErrors = null
   }}
->
-  <ResponsiveModal.Content class="p-0 sm:max-w-sm">
-    <ResponsiveModal.Header class="border-b px-6 py-4">
-      <ResponsiveModal.Title>Delete Pack</ResponsiveModal.Title>
-      <ResponsiveModal.Description>
-        Are you sure you want to delete "{deleteTarget?.name}"? This cannot be undone.
-      </ResponsiveModal.Description>
-    </ResponsiveModal.Header>
-    <ResponsiveModal.Footer class="border-t px-6 py-4">
-      <Button
-        variant="outline"
-        onclick={() => {
-          deleteTarget = null
-        }}>Cancel</Button
-      >
-      <Button variant="destructive" onclick={handleConfirmDelete} disabled={deleting}>
-        {deleting ? 'Deleting...' : 'Delete'}
-      </Button>
-    </ResponsiveModal.Footer>
-  </ResponsiveModal.Content>
-</ResponsiveModal.Root>
+  onCancel={() => {
+    updateErrors = null
+  }}
+/>
+
+<ExportIntoFolderDialog
+  plan={pendingExport}
+  onConfirm={confirmExportIntoUsedFolder}
+  onCancel={cancelExportIntoUsedFolder}
+/>
+
+<ConfirmModal
+  open={!!deleteTarget}
+  onCancel={() => (deleteTarget = null)}
+  title={`Delete the pack “${deleteShown.name}”`}
+  description={packDeletionDescription(deleteShown.storyTitles)}
+  action={{
+    label: 'Delete',
+    icon: Trash2,
+    tone: 'delete',
+    disabled: deleteShown.storyTitles.length > 0,
+    onConfirm: () => void handleConfirmDelete(),
+  }}
+  busy={deleting}
+/>

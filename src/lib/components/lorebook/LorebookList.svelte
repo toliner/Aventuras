@@ -1,7 +1,7 @@
 <script lang="ts">
-  import type { Entry, EntryType } from '$lib/types'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { story } from '$lib/stores/story.svelte'
+  import type { Entry, EntryType } from '#lib/types/index.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
   import {
     Search,
     Plus,
@@ -12,14 +12,16 @@
     Filter,
     ArrowUpDown,
     Archive,
-  } from 'lucide-svelte'
+  } from '@lucide/svelte'
   import LorebookEntryCard from './LorebookEntryCard.svelte'
 
-  import { Input } from '$lib/components/ui/input'
-  import { Button } from '$lib/components/ui/button'
-  import { ScrollArea } from '$lib/components/ui/scroll-area'
-  import { Checkbox } from '$lib/components/ui/checkbox'
-  import * as Dialog from '$lib/components/ui/dialog'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { ScrollArea } from '#lib/components/ui/scroll-area/index.ts'
+  import { Checkbox } from '#lib/components/ui/checkbox/index.ts'
+  import ConfirmModal from '#lib/components/shared/ConfirmModal.svelte'
+  import { cn } from '#lib/utils/cn.ts'
+  import { FEATURE_COLORS } from '#lib/components/shared/featureColors.ts'
   import {
     DropdownMenu,
     DropdownMenuContent,
@@ -29,7 +31,7 @@
     DropdownMenuRadioItem,
     DropdownMenuSeparator,
     DropdownMenuTrigger,
-  } from '$lib/components/ui/dropdown-menu'
+  } from '#lib/components/ui/dropdown-menu/index.ts'
 
   interface Props {
     onNewEntry?: () => void
@@ -215,7 +217,7 @@
             value={ui.lorebookTypeFilter}
             onValueChange={(val) => ui.setLorebookTypeFilter(val as EntryType | 'all')}
           >
-            {#each entryTypes as entryType (entryType)}
+            {#each entryTypes as entryType, i (i)}
               <DropdownMenuRadioItem value={entryType} class="capitalize">
                 <span>{entryType === 'all' ? 'All Types' : entryType}</span>
               </DropdownMenuRadioItem>
@@ -285,11 +287,11 @@
         <DropdownMenuLabel>Vault</DropdownMenuLabel>
         <DropdownMenuSeparator />
         <DropdownMenuItem onclick={onImportFromVault}>
-          <Upload class="mr-2 h-4 w-4" />
+          <Download class="mr-2 h-4 w-4" />
           Import from Vault
         </DropdownMenuItem>
         <DropdownMenuItem onclick={onSaveToVault} disabled={story.lorebookEntries.length === 0}>
-          <Download class="mr-2 h-4 w-4" />
+          <Upload class="mr-2 h-4 w-4" />
           Save to Vault
         </DropdownMenuItem>
       </DropdownMenuContent>
@@ -301,56 +303,35 @@
       disabled={isLoreManagementActive}
       title={isLoreManagementActive ? 'Import disabled during lore management' : 'Import from file'}
     >
-      <Upload class="h-4 w-4" />
-    </Button>
-    <Button variant="outline" size="icon" onclick={() => ui.openLorebookExport()} title="Export">
       <Download class="h-4 w-4" />
     </Button>
+    <Button variant="outline" size="icon" onclick={() => ui.openLorebookExport()} title="Export">
+      <Upload class="h-4 w-4" />
+    </Button>
     {#if story.lorebookEntries.length > 0 && !isLoreManagementActive}
-      <Dialog.Root bind:open={deleteAllDialogOpen}>
-        <Dialog.Trigger>
-          {#snippet child({ props })}
-            <Button
-              {...props}
-              variant="outline"
-              size="icon"
-              class="border-destructive/50 text-destructive hover:bg-destructive hover:text-destructive-foreground"
-              title="Delete all entries"
-            >
-              <Trash2 class="h-4 w-4" />
-            </Button>
-          {/snippet}
-        </Dialog.Trigger>
-        <Dialog.Portal>
-          <Dialog.Overlay />
-          <Dialog.Content>
-            <Dialog.Header>
-              <Dialog.Title>Delete all lorebook entries?</Dialog.Title>
-              <Dialog.Description>
-                This will permanently delete all {story.lorebookEntries.length} entr{story
-                  .lorebookEntries.length === 1
-                  ? 'y'
-                  : 'ies'} from this story's lorebook. This action cannot be undone.
-              </Dialog.Description>
-            </Dialog.Header>
-            <Dialog.Footer>
-              <Dialog.Close>
-                {#snippet child({ props })}
-                  <Button {...props} variant="outline">Cancel</Button>
-                {/snippet}
-              </Dialog.Close>
-              <Button
-                class="bg-destructive text-destructive-foreground hover:bg-destructive/80"
-                onclick={handleDeleteAll}
-                disabled={isDeleting}
-              >
-                <Trash2 class="mr-2 h-4 w-4" />
-                Delete all entries
-              </Button>
-            </Dialog.Footer>
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
+      <Button
+        variant="outline"
+        size="icon"
+        class={cn('text-muted-foreground', FEATURE_COLORS.delete.revealText)}
+        title="Delete all entries"
+        onclick={() => (deleteAllDialogOpen = true)}
+      >
+        <Trash2 class="size-4" />
+      </Button>
+      <ConfirmModal
+        bind:open={deleteAllDialogOpen}
+        title="Delete all lorebook entries"
+        description={story.lorebookEntries.length === 1
+          ? "The one entry in this story's lorebook will be deleted."
+          : `All ${story.lorebookEntries.length} entries in this story's lorebook will be deleted.`}
+        action={{
+          label: 'Delete',
+          icon: Trash2,
+          tone: 'delete',
+          onConfirm: () => void handleDeleteAll(),
+        }}
+        busy={isDeleting}
+      />
     {/if}
   </div>
 

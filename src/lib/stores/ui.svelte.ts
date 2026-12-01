@@ -1,6 +1,7 @@
 import type {
   ActivePanel,
   SidebarTab,
+  NavPanelTab,
   EntryType,
   StoryEntry,
   Character,
@@ -13,27 +14,49 @@ import type {
   TimeTracker,
   EmbeddedImageMeta,
   PersistentCharacterSnapshot,
-} from '$lib/types'
-import type { ActionChoice } from '$lib/services/ai/sdk/schemas/actionchoices'
-import type { Suggestion } from '$lib/services/ai/sdk/schemas/suggestions'
-import type { StyleReviewResult } from '$lib/services/ai/generation/StyleReviewerService'
+} from '#lib/types/index.ts'
+import * as z from 'zod'
+import type { BranchScope } from '#lib/utils/branchScope.ts'
+import type { ActionChoice } from '#lib/services/ai/sdk/schemas/actionchoices.ts'
+import type { Suggestion } from '#lib/services/ai/sdk/schemas/suggestions.ts'
+import { actionChoiceSchema, suggestionSchema } from '#lib/services/ai/sdk/schemas/index.ts'
+import type { StyleReviewResult } from '#lib/services/ai/generation/StyleReviewerService.ts'
 import type {
   EntryRetrievalResult,
   ActivationTracker,
-} from '$lib/services/ai/retrieval/EntryRetrievalService'
-import type { RetrievalResult } from '$lib/services/generation/types'
-import type { SyncMode } from '$lib/types/sync'
-import { SimpleActivationTracker } from '$lib/services/ai/retrieval/EntryRetrievalService'
-import { database } from '$lib/services/database'
+} from '#lib/services/ai/retrieval/EntryRetrievalService.ts'
+import type { RetrievalResult } from '#lib/services/generation/types.ts'
+import type { WorldStateInjectionResult } from '#lib/services/ai/generation/WorldStateInjector.ts'
+
+/** What a cached retrieval result was computed for. All four must match to reuse it. */
+export interface RetrievalCacheKey {
+  storyId: string
+  branchId: string | null
+  /** `story.entries.length` when retrieval ran, the user action included. */
+  position: number
+  actionContent: string
+}
+import type { SyncMode } from '#lib/types/sync.ts'
+import { DESKTOP_BREAKPOINT } from '#lib/constants/layout.ts'
+import { SimpleActivationTracker } from '#lib/services/ai/retrieval/EntryRetrievalService.ts'
+import { database } from '#lib/services/database.ts'
+import { eventBus, type EventType } from '#lib/services/events.ts'
 import { SvelteMap, SvelteSet } from 'svelte/reactivity'
-import { StreamingHtmlRenderer } from '$lib/utils/htmlStreaming'
-import { countTokens } from '$lib/services/tokenizer'
+import { StreamingHtmlRenderer } from '#lib/utils/htmlStreaming.ts'
+import { countTokens } from '#lib/services/tokenizer.ts'
+import { branchScopeKey } from '#lib/utils/branchScope.ts'
+import type { LandmarkFilterGroup } from '#lib/utils/storyNavigation.ts'
+import type { RevertKeep } from '#lib/services/stateTracking/index.ts'
 
 export type VaultTab = 'characters' | 'lorebooks' | 'scenarios' | 'prompts'
 
 // Backup for retry functionality - captures state before each user message
 export interface RetryBackup {
   storyId: string
+  // The branch the generation was bound to. A snapshot is only ever offered, or restored, on
+  // its own branch: positions are reused across siblings, so applying one elsewhere deletes
+  // rows that happen to share a number.
+  branchId: string | null
   timestamp: number
   // State snapshots (captured BEFORE user action is added)
   // These may be empty if loaded from persistent storage (entry-only restore)
@@ -42,6 +65,8 @@ export interface RetryBackup {
   locations: Location[]
   items: Item[]
   storyBeats: StoryBeat[]
+  // Taken while State Tracking was on: no world state is copied, a retry rewinds the records
+  throughRecords: boolean
   // The user's input to re-trigger
   userActionContent: string
   rawInput: string
@@ -95,21 +120,93 @@ interface PersistedActivationData {
 }
 
 // UI State using Svelte 5 runes
+export const NAV_FILTER_SETTING: Record<LandmarkFilterGroup, string> = {
+  firstLast: 'nav_show_first_last',
+  chapters: 'nav_show_chapters',
+  checkpoints: 'nav_show_checkpoints',
+}
+
+/** A chapter's failed lore management session, to run again as it was. */
+export interface LoreRetry extends BranchScope {
+  chapterId: string
+  readAfterChapter: boolean
+}
+
+/** Prefixes the setting each `shared/ExplanationFold` saves its state under. */
+export const EXPLANATION_FOLD_PREFIX = 'explanation_folded:'
+
+/** One per explanation: each names its own saved fold state. */
+export const EXPLANATION_FOLD_IDS = [
+  'checkpoint_help',
+  'story_edit_help',
+  'pack_refresh_help',
+  'pack_update_help',
+  'entry_time_help',
+  'time_anchor_help',
+] as const
+export type ExplanationFoldId = (typeof EXPLANATION_FOLD_IDS)[number]
+
+export function isExplanationFoldId(id: string): id is ExplanationFoldId {
+  return (EXPLANATION_FOLD_IDS as readonly string[]).includes(id)
+}
+
+/** `retry` restores the backup taken before the last action; otherwise the narration alone. */
+export interface RegenerateRequest {
+  entryId: string
+  retry: boolean
+}
 class UIStore {
   activePanel = $state<ActivePanel>('story')
   sidebarTab = $state<SidebarTab>('characters')
+  // Held here rather than in the panel so it survives closing and reopening, as the sidebar's
+  // does. It opens on Navigation until the reader leaves it somewhere else.
+  navPanelTab = $state<NavPanelTab>('navigation')
+  // The story-level entry modals, each opened for one entry at a time.
+  checkpointFormEntryId = $state<string | null>(null)
+  deleteEntryId = $state<string | null>(null)
+  deleteChapterId = $state<string | null>(null)
+  regenerateRequest = $state<RegenerateRequest | null>(null)
+  // From the press until its generation holds the lease or the reader cancels.
+  regeneratePending = $state(false)
+  branchCheckpointId = $state<string | null>(null)
   sidebarOpen = $state(typeof window !== 'undefined' ? window.innerWidth >= 640 : false)
+  // Persisted like `sidebarOpen`, but defaults closed at every width: it is a place the
+  // reader opts into, not an ambient reference the way the sidebar is.
+  navPanelOpen = $state(false)
   settingsModalOpen = $state(false)
+  // Root-level so the blocking dialog outlives the settings tab that started the restore.
+  restoreInProgress = $state(false)
+  restoreComplete = $state(false)
+  restoreCloseHint = $state<string | null>(null)
   isGenerating = $state(false)
-  isRetryingLastMessage = $state(false) // Hide stop button during completed-message retries
   vaultTab = $state<VaultTab>('characters')
 
-  // Image generation state
-  imageAnalysisInProgress = $state(false) // LLM analyzing narrative for imageable scenes
+  // Image generation state. Both are counts, because the narration analysis and the
+  // background-image analysis run concurrently: as a boolean, whichever finished first
+  // cleared the other one's indicator.
+  private analysesRunning = $state(0) // LLM analyzing narrative for imageable scenes
   imagesGenerating = $state(0) // Count of images currently being generated
+
+  get imageAnalysisInProgress(): boolean {
+    return this.analysesRunning > 0
+  }
+
+  private imageTrackingCleanup: (() => void) | null = null
 
   // Gallery image cache - persists across component unmounts
   private galleryImageCache = new SvelteMap<string, EmbeddedImageMeta[]>()
+
+  galleryNewestFirst = $state(false)
+  /** Which groups of rows the landmark list shows. */
+  navFilter = $state<Record<LandmarkFilterGroup, boolean>>({
+    firstLast: true,
+    chapters: true,
+    checkpoints: true,
+  })
+  /** Whether the landmark list shows snapshots. Kept for the session only, not saved. */
+  navShowSnapshots = $state(false)
+  /** Which folding explanations are folded; an id missing here is open. */
+  explanationFolded = new SvelteMap<ExplanationFoldId, boolean>()
 
   // Streaming state
   streamingContent = $state('')
@@ -118,9 +215,19 @@ class UIStore {
   streamingContentTokens = $state(0)
   generationStatus = $state('') // Status message during generation steps (e.g. "Retrieving memories...")
   isStreaming = $state(false)
+  /** The narration entry the stream becomes; the view swaps one for the other in one render. */
+  streamingNarrationEntryId = $state<string | null>(null)
   private htmlRenderer: StreamingHtmlRenderer | null = null
   private visualProseEntryId: string | null = null
-  private tokenCountInterval: ReturnType<typeof setInterval> | null = null
+  /**
+   * When the streaming token count was last recomputed.
+   *
+   * Counting is a full BPE pass over everything received so far, so a timer re-tokenizes
+   * the whole response several times a second for as long as it runs — and keeps doing it
+   * while the stream is stalled. Throttling the appends instead keeps the same cadence on
+   * screen and does the work only when there is new text.
+   */
+  private lastTokenCountAt = 0
 
   // Scroll break state - persists until user sends a new message
   userScrolledUp = $state(false)
@@ -133,27 +240,28 @@ class UIStore {
   // Error state for retry
   lastGenerationError = $state<GenerationError | null>(null)
 
-  // Retry backups - per-story backups for "retry last message" feature
-  // Stored by storyId so they persist across story switches within a session
+  // Retry backups, keyed by story *and* branch so they survive a story or branch switch
+  // within a session. Branch is part of the key because a snapshot restored onto another
+  // branch deletes rows there: positions are reused across siblings after a fork.
   private retryBackups = new SvelteMap<string, RetryBackup>()
-  private currentRetryStoryId = $state<string | null>(null)
+  private currentRetryScope = $state<{ storyId: string; branchId: string | null } | null>(null)
   retryStateWrite = Promise.resolve()
 
-  // Computed getter for current story's retry backup
+  // Computed getter for the current story and branch's retry backup
   get retryBackup(): RetryBackup | null {
-    if (!this.currentRetryStoryId) {
+    if (!this.currentRetryScope) {
       return null
     }
-    const backup = this.retryBackups.get(this.currentRetryStoryId) ?? null
-    return backup
+    const key = branchScopeKey(this.currentRetryScope.storyId, this.currentRetryScope.branchId)
+    return this.retryBackups.get(key) ?? null
   }
 
   /**
-   * Set the current story ID for retry backup tracking.
-   * Called when switching stories to ensure the correct backup is returned.
+   * Point retry tracking at a story and branch.
+   * Called when switching stories and when switching branches.
    */
-  setCurrentRetryStoryId(storyId: string | null) {
-    this.currentRetryStoryId = storyId
+  setCurrentRetryScope(storyId: string | null, branchId: string | null) {
+    this.currentRetryScope = storyId ? { storyId, branchId } : null
   }
 
   // Gallery image cache methods
@@ -193,11 +301,19 @@ class UIStore {
   private currentStyleReviewStoryId = $state<string | null>(null)
   styleReviewStateWrite = Promise.resolve()
 
-  // Cached retrieval result (for regenerate skip)
+  // Cached retrieval result, reused by retry and regenerate to skip the whole phase.
   lastRetrievalResult = $state<RetrievalResult | null>(null)
+  private lastRetrievalKey: RetrievalCacheKey | null = null
 
   // Lorebook debug state
   lastLorebookRetrieval = $state<EntryRetrievalResult | null>(null)
+  lastWorldStateRetrieval = $state<WorldStateInjectionResult | null>(null)
+  /**
+   * The memory block as the narrator got it: the agentic synthesis, or static mode's Q&A.
+   *
+   * The rendered text rather than either mode's result shape. Cleared with the other two.
+   */
+  lastMemoryRetrieval = $state<string | null>(null)
   lorebookDebugOpen = $state(false)
 
   // Lorebook manager state
@@ -221,6 +337,11 @@ class UIStore {
   resummarizeChapterId = $state<string | null>(null)
   memoryLoading = $state(false)
 
+  // Entry time dialogs, one pair for the story view. The id outlives closing so the fade can finish.
+  timeDialogEntryId = $state<string | null>(null)
+  anchorModalOpen = $state(false)
+  entryTimeModalOpen = $state(false)
+
   // Sync modal state
   syncModalOpen = $state(false)
   syncMode = $state<SyncMode>('select')
@@ -230,9 +351,34 @@ class UIStore {
 
   // Lore management mode state
   // When active, the AI is reviewing/updating the lorebook - user editing is locked
+  /**
+   * Branches whose background tasks — chapter threshold check, lore management, style
+   * review — are still running, as `storyId:branchId`.
+   *
+   * They create chapters, so the Memory view must not offer to create one at the same time:
+   * two chapters built from overlapping ranges of the same entries. Per branch rather than
+   * global, because chapters belong to a branch and two branches never collide.
+   *
+   * A **count**, not a flag: the run is not awaited, so turns overlap and a flag would be
+   * cleared by whichever finished first, marking the branch idle with work still in flight.
+   */
+  backgroundTaskBranches = $state<SvelteMap<string, number>>(new SvelteMap())
+  /** Branches whose chapter check is asking the model, after the turn that started it. */
+  chapterCheckBranches = $state<SvelteMap<string, number>>(new SvelteMap())
   loreManagementActive = $state(false)
   loreManagementProgress = $state('')
   loreManagementChanges = $state<number>(0)
+  /**
+   * What the last session reported it did, kept after the run ends.
+   *
+   * It is the only account of what changed in the lorebook, and it used to live in the
+   * progress line and be wiped two seconds later — long enough to notice, not to read.
+   */
+  lastLoreManagementSummary = $state<string | null>(null)
+  lastLoreManagementChanges = $state<number>(0)
+  loreManagementError = $state<string | null>(null)
+  /** The chapter whose session failed, which Retry runs again; null to run Tidy. */
+  loreManagementRetry = $state<LoreRetry | null>(null)
 
   // Lorebook activation tracking for stickiness
   // Maps entry ID -> last activation position (story entry index)
@@ -243,7 +389,16 @@ class UIStore {
   private retryCallback: (() => Promise<void>) | null = null
 
   // Retry last message callback - set by ActionInput for edit-and-retry feature
-  private retryLastMessageCallback: (() => Promise<void>) | null = null
+  private retryLastMessageCallback: ((keep: RevertKeep) => Promise<void>) | null = null
+
+  // Regenerate narration callback - set by ActionInput. Lighter-weight fallback used when
+  // no full retry backup is available (e.g. the latest narration survived a manual delete
+  // of the entries that came after it).
+  private regenerateNarrationCallback:
+    ((entryId: string, keep?: RevertKeep) => Promise<void>) | null = null
+
+  // Generate from action callback - set by ActionInput, for an action nothing answers.
+  private generateFromActionCallback: ((entryId: string) => Promise<void>) | null = null
 
   // Reasoning block state persistence
   streamingReasoningExpanded = $state(false)
@@ -301,15 +456,78 @@ class UIStore {
     this.sidebarTab = tab
   }
 
+  setNavPanelTab(tab: NavPanelTab) {
+    this.navPanelTab = tab
+  }
+
+  requestCheckpointForm(entryId: string | null) {
+    this.checkpointFormEntryId = entryId
+  }
+
+  requestEntryDelete(entryId: string | null) {
+    this.deleteEntryId = entryId
+  }
+
+  requestChapterDelete(chapterId: string | null) {
+    this.deleteChapterId = chapterId
+  }
+
+  requestRegenerate(request: RegenerateRequest) {
+    if (this.regeneratePending) return
+    this.regeneratePending = true
+    this.regenerateRequest = request
+  }
+
+  takeRegenerateRequest(): RegenerateRequest | null {
+    const request = this.regenerateRequest
+    this.regenerateRequest = null
+    return request
+  }
+
+  settleRegenerate() {
+    this.regeneratePending = false
+  }
+
+  requestBranchFrom(checkpointId: string | null) {
+    this.branchCheckpointId = checkpointId
+  }
+
   setVaultTab(tab: VaultTab) {
     this.vaultTab = tab
   }
 
   toggleSidebar() {
+    // Where the panels overlay the story, the sidebar would open over the navigation panel.
+    if (!this.sidebarOpen) this.closeNavPanelOnMobile()
     this.sidebarOpen = !this.sidebarOpen
     database
       .setSetting('sidebar_open', this.sidebarOpen.toString())
       .catch((err) => console.warn('[UI] Failed to persist sidebar state:', err))
+  }
+
+  toggleGalleryOrder() {
+    this.setGalleryNewestFirst(!this.galleryNewestFirst)
+  }
+
+  setGalleryNewestFirst(newestFirst: boolean): Promise<void> {
+    this.galleryNewestFirst = newestFirst
+    return database
+      .setSetting('gallery_newest_first', newestFirst.toString())
+      .catch((err) => console.warn('[UI] Failed to persist gallery order:', err))
+  }
+
+  setExplanationFolded(id: ExplanationFoldId, folded: boolean): Promise<void> {
+    this.explanationFolded.set(id, folded)
+    return database
+      .setSetting(EXPLANATION_FOLD_PREFIX + id, folded.toString())
+      .catch((err) => console.warn(`[UI] Failed to persist the ${id} fold:`, err))
+  }
+
+  setNavFilter(group: LandmarkFilterGroup, show: boolean): Promise<void> {
+    this.navFilter[group] = show
+    return database
+      .setSetting(NAV_FILTER_SETTING[group], show.toString())
+      .catch((err) => console.warn('[UI] Failed to persist landmark filter:', err))
   }
 
   /**
@@ -322,6 +540,113 @@ class UIStore {
       // No DB persist — this is a layout constraint, not a user preference.
       // Persisting here would overwrite the desktop sidebar preference.
     }
+    // Where the panel overlays rather than sits beside the story, a remembered "open" would
+    // put the reader in front of the panel instead of the story they just opened.
+    this.closeNavPanelOnMobile()
+  }
+
+  /**
+   * Get the sidebar out of the way when a sidebar control acts on the main content.
+   * Below DESKTOP_BREAKPOINT the sidebar is a near-fullscreen overlay (see AppShell's
+   * `@media (max-width: 768px)`), so the result of such an action would be invisible.
+   * Not persisted, for the same reason as setMobileDefaults: a mobile layout constraint
+   * must not overwrite the desktop sidebar preference.
+   */
+  closeSidebarOnMobile() {
+    if (typeof window !== 'undefined' && window.innerWidth <= DESKTOP_BREAKPOINT) {
+      this.sidebarOpen = false
+    }
+  }
+
+  toggleNavPanel() {
+    if (!this.navPanelOpen) this.closeSidebarOnMobile()
+    this.setNavPanelOpen(!this.navPanelOpen)
+  }
+
+  /** Dismissal the reader asked for — the close button, the scrim, the swipe — so it sticks. */
+  closeNavPanel() {
+    this.setNavPanelOpen(false)
+  }
+
+  setNavPanelOpen(open: boolean): Promise<void> {
+    this.navPanelOpen = open
+    return database
+      .setSetting('nav_panel_open', open.toString())
+      .catch((err) => console.warn('[UI] Failed to persist nav panel state:', err))
+  }
+
+  /**
+   * The story navigation panel's twin of `closeSidebarOnMobile`, for the same reason — and
+   * likewise not persisted: getting out of the way of a jump on a narrow screen is a layout
+   * constraint, and must not overwrite the width where the panel sits beside the story.
+   */
+  closeNavPanelOnMobile() {
+    if (typeof window !== 'undefined' && window.innerWidth <= DESKTOP_BREAKPOINT) {
+      this.navPanelOpen = false
+    }
+  }
+
+  /**
+   * A pending request for the story view to bring one entry into view.
+   *
+   * Deliberately durable state rather than an event: the requester is typically another
+   * panel (the Branches sidebar), and AppShell destroys StoryView whenever activePanel
+   * isn't 'story'. An event emitted while switching back would reach nobody, because the
+   * subscriber remounts a tick later. StoryView consumes this once it has a container.
+   */
+  pendingEntryScrollId = $state<string | null>(null)
+
+  /**
+   * A branch switch whose caller will position the view itself.
+   *
+   * The story view lands at the end of a branch on every switch. When the switch is one step
+   * of "go to this landmark on another branch", that landing and the entry the caller is
+   * about to request both run, computing different render windows and fighting over the
+   * scroll. The caller claims the landing so only its own jump happens.
+   *
+   * Not reactive: it is claimed and consumed synchronously around a single await, never read
+   * from a template. The claimer clears it unconditionally, because the only consumer is a
+   * mounted story view and it must not leak into an unrelated switch later.
+   */
+  private branchLandingClaim: { branchId: string | null } | null = null
+
+  claimBranchLanding(branchId: string | null) {
+    this.branchLandingClaim = { branchId }
+  }
+
+  /**
+   * Take the claim if it was made for this branch, and clear it.
+   *
+   * Keyed rather than a bare flag: switches queue, so one already in flight can reach its own
+   * `BranchSwitched` while a claim for a different branch is standing, and an unkeyed claim
+   * would be spent on it — suppressing that switch's landing and leaving this one unclaimed.
+   */
+  consumeBranchLandingClaim(branchId: string | null): boolean {
+    if (!this.branchLandingClaim || this.branchLandingClaim.branchId !== branchId) return false
+    this.branchLandingClaim = null
+    return true
+  }
+
+  clearBranchLandingClaim() {
+    this.branchLandingClaim = null
+  }
+
+  requestEntryScroll(entryId: string) {
+    this.pendingEntryScrollId = entryId
+  }
+
+  /** Bumped to move the story view to its end, regardless of the auto-scroll setting. */
+  storyEndScrollRequest = $state(0)
+
+  requestStoryEndScroll() {
+    this.storyEndScrollRequest++
+  }
+
+  /** Take the pending request, if any, and clear it. */
+  consumeEntryScroll(): string | null {
+    const entryId = this.pendingEntryScrollId
+    this.pendingEntryScrollId = null
+    return entryId
   }
 
   openSettings() {
@@ -343,36 +668,57 @@ class UIStore {
     this.generationStatus = status
   }
 
-  setRetryingLastMessage(value: boolean) {
-    this.isRetryingLastMessage = value
+  /**
+   * Track image analysis/generation progress off the event bus.
+   *
+   * This lived in `Header.svelte` — the only component that reads the counts — which made
+   * app-wide bookkeeping depend on a component staying mounted, and made adding an event
+   * three edits instead of one. That is how the `*Failed` events came to be missed.
+   *
+   * Every pair below is exact at the emitting end: a `Started` is always followed by one
+   * `Complete` and a `Queued` by one `Ready`, on the failure paths too. `ImageAnalysisFailed`
+   * is deliberately absent: it is emitted for a failed *generation* as well, where no
+   * analysis is open, so counting it would close an analysis that never started.
+   */
+  initImageTracking() {
+    if (this.imageTrackingCleanup) return
+
+    const endAnalysis = () => {
+      this.analysesRunning = Math.max(0, this.analysesRunning - 1)
+    }
+    const endImage = () => {
+      this.imagesGenerating = Math.max(0, this.imagesGenerating - 1)
+    }
+
+    const handlers: [EventType, () => void][] = [
+      ['ImageAnalysisStarted', () => this.analysesRunning++],
+      ['ImageAnalysisComplete', endAnalysis],
+      ['BackgroundImageAnalysisStarted', () => this.analysesRunning++],
+      ['BackgroundImageAnalysisComplete', endAnalysis],
+      ['ImageQueued', () => this.imagesGenerating++],
+      ['ImageReady', endImage],
+      ['BackgroundImageQueued', () => this.imagesGenerating++],
+      ['BackgroundImageReady', endImage],
+    ]
+
+    const unsubscribes = handlers.map(([type, handler]) => eventBus.subscribe(type, handler))
+    this.imageTrackingCleanup = () => unsubscribes.forEach((unsubscribe) => unsubscribe())
   }
 
-  // Image generation state methods
-  setImageAnalysisInProgress(value: boolean) {
-    this.imageAnalysisInProgress = value
-  }
-
-  incrementImagesGenerating() {
-    this.imagesGenerating++
-  }
-
-  decrementImagesGenerating() {
-    this.imagesGenerating = Math.max(0, this.imagesGenerating - 1)
+  /** Clean up the image tracking listeners. */
+  destroyImageTracking() {
+    this.imageTrackingCleanup?.()
+    this.imageTrackingCleanup = null
   }
 
   resetImageGenerationState() {
-    this.imageAnalysisInProgress = false
+    this.analysesRunning = 0
     this.imagesGenerating = 0
   }
 
   // Streaming methods
   startStreaming(visualProseMode = false, entryId?: string) {
-    // Ensure any existing interval is cleared to prevent leaks
-    if (this.tokenCountInterval) {
-      clearInterval(this.tokenCountInterval)
-      this.tokenCountInterval = null
-    }
-
+    this.lastTokenCountAt = 0
     this.isStreaming = true
     this.streamingContent = ''
     this.streamingReasoning = ''
@@ -385,10 +731,14 @@ class UIStore {
       this.htmlRenderer = null
       this.visualProseEntryId = null
     }
-    // Start periodic token counting (every 500ms to avoid performance issues)
-    this.tokenCountInterval = setInterval(() => {
-      this.updateStreamingTokenCount()
-    }, 500)
+  }
+
+  /** Recount at most twice a second, and only when a chunk has just landed. */
+  private countStreamingTokensThrottled() {
+    const now = Date.now()
+    if (now - this.lastTokenCountAt < 500) return
+    this.lastTokenCountAt = now
+    this.updateStreamingTokenCount()
   }
 
   private updateStreamingTokenCount() {
@@ -405,18 +755,15 @@ class UIStore {
     } else {
       this.streamingContent += content
     }
+    this.countStreamingTokensThrottled()
   }
 
   appendReasoningContent(content: string) {
     this.streamingReasoning += content
+    this.countStreamingTokensThrottled()
   }
 
   endStreaming(): string {
-    // Clear token count interval
-    if (this.tokenCountInterval) {
-      clearInterval(this.tokenCountInterval)
-      this.tokenCountInterval = null
-    }
     // Final token count update
     this.updateStreamingTokenCount()
 
@@ -430,7 +777,12 @@ class UIStore {
     }
     this.isStreaming = false
     this.streamingContent = ''
+    this.streamingNarrationEntryId = null
     return finalContent
+  }
+
+  setStreamingNarrationEntry(entryId: string) {
+    this.streamingNarrationEntryId = entryId
   }
 
   /**
@@ -479,6 +831,7 @@ class UIStore {
    */
   createRetryBackup(
     storyId: string,
+    branchId: string | null,
     entries: StoryEntry[],
     characters: Character[],
     locations: Location[],
@@ -490,8 +843,10 @@ class UIStore {
     actionType: ActionInputType,
     wasRawActionChoice: boolean,
     timeTracker: TimeTracker | null,
+    throughRecords: boolean,
   ) {
     const timestamp = Date.now()
+    const copiesWorld = !throughRecords
     const nextEntryPosition =
       entries.reduce((max, entry) => Math.max(max, entry.position ?? -1), -1) + 1
 
@@ -502,11 +857,23 @@ class UIStore {
     const storyBeatIds = storyBeats.map((sb) => sb.id)
     const characterSnapshots: PersistentCharacterSnapshot[] = characters.map((c) => ({
       id: c.id,
+      name: c.name,
+      description: c.description ?? null,
+      npcState: c.npcState ?? null,
       traits: [...(c.traits ?? [])],
       status: c.status,
       relationship: c.relationship ?? null,
       visualDescriptors: { ...(c.visualDescriptors ?? {}) },
       portrait: c.portrait,
+      translations: {
+        translatedName: c.translatedName ?? null,
+        translatedDescription: c.translatedDescription ?? null,
+        translatedRelationship: c.translatedRelationship ?? null,
+        translatedTraits: c.translatedTraits ? [...c.translatedTraits] : null,
+        translatedVisualDescriptors: c.translatedVisualDescriptors
+          ? { ...c.translatedVisualDescriptors }
+          : null,
+      },
     }))
 
     // Create new backup and store by story ID
@@ -542,14 +909,16 @@ class UIStore {
 
     const backup: RetryBackup = {
       storyId,
+      branchId,
       timestamp,
       // Large data - shallow copy to break potential proxy chains
       entries: [...entries],
       // Smaller data - shallow copy to break proxy chains
-      characters: copyCharacters(characters),
-      locations: copyLocations(locations),
-      items: shallowCopyArray(items),
-      storyBeats: shallowCopyArray(storyBeats),
+      characters: copiesWorld ? copyCharacters(characters) : [],
+      locations: copiesWorld ? copyLocations(locations) : [],
+      items: copiesWorld ? shallowCopyArray(items) : [],
+      storyBeats: copiesWorld ? shallowCopyArray(storyBeats) : [],
+      throughRecords,
       characterSnapshots,
       userActionContent,
       rawInput,
@@ -561,7 +930,7 @@ class UIStore {
       storyPosition: this.currentStoryPosition,
       // New fields for persistent retry
       entryCountBeforeAction: nextEntryPosition,
-      hasFullState: true,
+      hasFullState: copiesWorld,
       hasEntityIds: true,
       // Entity IDs for persistent restore
       characterIds,
@@ -588,11 +957,11 @@ class UIStore {
         JSON.stringify(charDescriptorsAtBackup) === JSON.stringify(charDescriptorsInBackup),
     })
 
-    this.retryBackups.set(storyId, backup)
-    this.currentRetryStoryId = storyId
+    this.retryBackups.set(branchScopeKey(storyId, branchId), backup)
+    this.currentRetryScope = { storyId, branchId }
 
     // Debug: Verify the stored backup is correct immediately after storing
-    const storedBackup = this.retryBackups.get(storyId)
+    const storedBackup = this.retryBackups.get(branchScopeKey(storyId, branchId))
     if (storedBackup) {
       const storedCharDescriptors = storedBackup.characters.map((c) => ({
         name: c.name,
@@ -610,6 +979,7 @@ class UIStore {
       () =>
         database.saveRetryState(storyId, {
           timestamp,
+          branchId,
           entryCountBeforeAction: nextEntryPosition,
           userActionContent,
           rawInput,
@@ -624,11 +994,13 @@ class UIStore {
           timeTracker: timeTracker ? { ...timeTracker } : null,
           activationData: Object.fromEntries(Object.entries(this.activationData)),
           storyPosition: this.currentStoryPosition,
+          throughRecords,
         }),
       'persist',
     )
 
-    console.log('[UI] *** IN-MEMORY BACKUP CREATED (hasFullState: true) ***', {
+    console.log('[UI] *** IN-MEMORY BACKUP CREATED ***', {
+      hasFullState: copiesWorld,
       storyId,
       entriesCount: entries.length,
       charactersCount: characters.length,
@@ -646,18 +1018,37 @@ class UIStore {
    * @param storyId - Optional story ID. If not provided, clears the current story's backup.
    */
   clearRetryBackup(clearFromDb: boolean = false, storyId?: string) {
-    const targetStoryId = storyId ?? this.currentRetryStoryId
+    // A story-scoped clear drops every branch's backup for it: the caller is dismissing the
+    // story's retry state, and the persisted blob it clears is a single per-story slot.
+    if (storyId) {
+      for (const key of [...this.retryBackups.keys()]) {
+        if (key.startsWith(`${storyId}:`)) this.retryBackups.delete(key)
+      }
+      if (clearFromDb) {
+        this.queueRetryStateWrite(() => database.clearRetryState(storyId), 'clear')
+      }
+      console.log('[UI] Retry backups cleared for story', { clearFromDb, storyId })
+      return
+    }
 
-    if (targetStoryId) {
-      this.retryBackups.delete(targetStoryId)
+    const scope = this.currentRetryScope
+    if (scope) {
+      this.retryBackups.delete(branchScopeKey(scope.storyId, scope.branchId))
 
       // Only clear from database if explicitly requested (user dismissed or used retry)
       if (clearFromDb) {
-        this.queueRetryStateWrite(() => database.clearRetryState(targetStoryId), 'clear')
+        this.queueRetryStateWrite(async () => {
+          // One persisted slot per story, so clearing it for this branch would take whichever
+          // branch's state is actually in it. Clear only when it is this branch's.
+          const stored = (await database.getStory(scope.storyId))?.retryState
+          if (!stored || (stored.branchId ?? null) === scope.branchId) {
+            await database.clearRetryState(scope.storyId)
+          }
+        }, 'clear')
       }
     }
 
-    console.log('[UI] Retry backup cleared', { clearFromDb, storyId: targetStoryId })
+    console.log('[UI] Retry backup cleared', { clearFromDb, scope })
   }
 
   private queueRetryStateWrite(task: () => Promise<void>, label: string) {
@@ -693,18 +1084,29 @@ class UIStore {
       timeTracker?: TimeTracker | null
       activationData?: Record<string, number>
       storyPosition?: number
+      branchId?: string | null
+      throughRecords?: boolean
     },
   ) {
-    // Skip if we already have an in-memory backup for this story (it's more complete)
-    if (this.retryBackups.has(storyId)) {
-      const existing = this.retryBackups.get(storyId)
+    // Restoring a branchless snapshot could rewind a different branch.
+    if (!Object.prototype.hasOwnProperty.call(retryState, 'branchId')) return
+    const branchId = retryState.branchId ?? null
+    const key = branchScopeKey(storyId, branchId)
+
+    // Skip if we already have an in-memory backup for it (it's more complete)
+    if (this.retryBackups.has(key)) {
+      const existing = this.retryBackups.get(key)
       console.log('[UI] Skipping persistent retry state load - in-memory backup exists', {
         storyId,
+        branchId,
         existingHasFullState: existing?.hasFullState,
       })
       return
     }
-    console.log('[UI] Loading persistent retry backup (no in-memory backup found)', { storyId })
+    console.log('[UI] Loading persistent retry backup (no in-memory backup found)', {
+      storyId,
+      branchId,
+    })
 
     // Validate required fields exist
     if (
@@ -727,6 +1129,7 @@ class UIStore {
 
     const backup: RetryBackup = {
       storyId,
+      branchId,
       timestamp: retryState.timestamp,
       // Empty state arrays - will use ID-based restore
       entries: [],
@@ -745,6 +1148,7 @@ class UIStore {
       // Persistent retry fields
       entryCountBeforeAction: retryState.entryCountBeforeAction,
       hasFullState: false, // Indicates ID-based restore
+      throughRecords: retryState.throughRecords ?? false,
       hasEntityIds,
       // Entity IDs for restore - delete any entities not in these lists
       characterIds: retryState.characterIds ?? [],
@@ -758,9 +1162,10 @@ class UIStore {
         ? (retryState.timeTracker ?? null)
         : undefined,
     }
-    this.retryBackups.set(storyId, backup)
+    this.retryBackups.set(key, backup)
     console.log('[UI] *** PERSISTENT BACKUP LOADED (hasFullState: false) ***', {
       storyId,
+      branchId,
       entryCountBeforeAction: retryState.entryCountBeforeAction,
       userAction: retryState.userActionContent.substring(0, 50),
       characterSnapshotsCount: backup.characterSnapshots?.length ?? 0,
@@ -807,20 +1212,22 @@ class UIStore {
    */
   updateRetryBackupContent(newContent: string) {
     const backup = this.retryBackup
-    if (backup && this.currentRetryStoryId) {
+    const scope = this.currentRetryScope
+    if (backup && scope) {
       const updatedBackup: RetryBackup = {
         ...backup,
         userActionContent: newContent,
         rawInput: newContent,
       }
-      this.retryBackups.set(this.currentRetryStoryId, updatedBackup)
+      this.retryBackups.set(branchScopeKey(scope.storyId, scope.branchId), updatedBackup)
 
       // Also persist the updated content to the database
-      const storyId = this.currentRetryStoryId
+      const storyId = scope.storyId
       this.queueRetryStateWrite(
         () =>
           database.saveRetryState(storyId, {
             timestamp: backup.timestamp,
+            branchId: backup.branchId,
             entryCountBeforeAction: backup.entryCountBeforeAction,
             userActionContent: newContent,
             rawInput: newContent,
@@ -998,41 +1405,67 @@ class UIStore {
    * @param storyMode - 'adventure' or 'creative-writing'
    * @param savedActions - JSON string of ActionChoice[] or Suggestion[] from the entry
    * @param storyId - story ID for persistence
-   * @returns true if actions were restored, false if no saved actions existed
+   * @returns true if actions were restored; false if none could be, in which case the mode's
+   *          actions are left empty rather than holding whatever was on screen before
    */
   restoreSuggestedActionsFromEntry(
     storyMode: string,
     savedActions: string | null | undefined,
     storyId: string,
   ): boolean {
-    if (!savedActions) {
-      // No saved actions — clear current ones
+    // One contract for every failure path below: a false return leaves nothing set. Only the
+    // absent-blob case used to clear, so a malformed or unparseable blob returned false with the
+    // previous entry's choices still on screen, where they read as belonging to this entry.
+    // Callers judge by the return value alone, so the two must not disagree.
+    // The persisted copy goes with the in-memory one, or the next load restores it.
+    const clearForMode = () => {
       if (storyMode === 'adventure') {
-        this.actionChoices = []
+        this.clearActionChoices(storyId)
       } else {
-        this.suggestions = []
+        this.clearSuggestions(storyId)
       }
+    }
+
+    if (!savedActions) {
+      clearForMode()
       return false
     }
 
     try {
       const parsed = JSON.parse(savedActions)
       if (!Array.isArray(parsed) || parsed.length === 0) {
+        clearForMode()
         return false
       }
 
+      // Validated, not cast. This blob is written by our own generator, but it also arrives from
+      // an imported `.avt` or a synced device, and nothing between the file and here checks its
+      // shape. `ActionChoices.svelte` looks up its icon by `choice.type` and renders the result
+      // unconditionally, so a single entry missing that field takes down the whole view.
       if (storyMode === 'adventure') {
-        this.actionChoices = parsed as ActionChoice[]
+        const validated = z.array(actionChoiceSchema).safeParse(parsed)
+        if (!validated.success) {
+          console.warn('[UI] Discarding malformed saved action choices:', validated.error)
+          clearForMode()
+          return false
+        }
+        this.actionChoices = validated.data
         // Also persist to settings so they survive app restart
-        const data: PersistedActionChoices = { storyId, choices: parsed as ActionChoice[] }
+        const data: PersistedActionChoices = { storyId, choices: validated.data }
         database
           .setSetting(this.getActionChoicesKey(storyId), JSON.stringify(data))
           .catch((err) => {
             console.warn('[UI] Failed to persist restored action choices:', err)
           })
       } else {
-        this.suggestions = parsed as Suggestion[]
-        const data: PersistedSuggestions = { storyId, suggestions: parsed as Suggestion[] }
+        const validated = z.array(suggestionSchema).safeParse(parsed)
+        if (!validated.success) {
+          console.warn('[UI] Discarding malformed saved suggestions:', validated.error)
+          clearForMode()
+          return false
+        }
+        this.suggestions = validated.data
+        const data: PersistedSuggestions = { storyId, suggestions: validated.data }
         database.setSetting(this.getSuggestionsKey(storyId), JSON.stringify(data)).catch((err) => {
           console.warn('[UI] Failed to persist restored suggestions:', err)
         })
@@ -1042,6 +1475,7 @@ class UIStore {
       return true
     } catch (err) {
       console.warn('[UI] Failed to parse saved suggested actions:', err)
+      clearForMode()
       return false
     }
   }
@@ -1062,20 +1496,43 @@ class UIStore {
   }
 
   // Retry last message callback management (for edit-and-retry feature)
-  setRetryLastMessageCallback(callback: (() => Promise<void>) | null) {
+  setRetryLastMessageCallback(callback: ((keep: RevertKeep) => Promise<void>) | null) {
     this.retryLastMessageCallback = callback
   }
 
-  async triggerRetryLastMessage() {
+  async triggerRetryLastMessage(keep: RevertKeep) {
     console.log('[UI] triggerRetryLastMessage called', {
       hasCallback: !!this.retryLastMessageCallback,
     })
     if (this.retryLastMessageCallback) {
-      await this.retryLastMessageCallback()
+      await this.retryLastMessageCallback(keep)
       console.log('[UI] retryLastMessageCallback completed')
     } else {
       console.log('[UI] No retry last message callback registered!')
     }
+  }
+
+  // Regenerate narration callback management (fallback when no retry backup exists)
+  setRegenerateNarrationCallback(
+    callback: ((entryId: string, keep?: RevertKeep) => Promise<void>) | null,
+  ) {
+    this.regenerateNarrationCallback = callback
+  }
+
+  async triggerRegenerateNarration(entryId: string, keep?: RevertKeep) {
+    if (this.regenerateNarrationCallback) {
+      await this.regenerateNarrationCallback(entryId, keep)
+    } else {
+      console.log('[UI] No regenerate narration callback registered!')
+    }
+  }
+
+  setGenerateFromActionCallback(callback: ((entryId: string) => Promise<void>) | null) {
+    this.generateFromActionCallback = callback
+  }
+
+  async triggerGenerateFromAction(entryId: string) {
+    await this.generateFromActionCallback?.(entryId)
   }
 
   // Style reviewer methods
@@ -1128,8 +1585,8 @@ class UIStore {
    */
   clearGenerationCaches() {
     this.clearStyleReviewState()
-    this.lastRetrievalResult = null
-    this.lastLorebookRetrieval = null
+    this.setLastRetrievalResult(null)
+    this.setLastLorebookRetrieval(null, null)
   }
 
   /**
@@ -1195,13 +1652,39 @@ class UIStore {
   }
 
   // Retrieval cache methods
-  setLastRetrievalResult(result: RetrievalResult | null) {
+  setLastRetrievalResult(result: RetrievalResult | null, key: RetrievalCacheKey | null = null) {
     this.lastRetrievalResult = result
+    this.lastRetrievalKey = result ? key : null
+  }
+
+  /**
+   * The cached retrieval, but only if it was built for exactly this situation.
+   *
+   * Branch is part of the key because `switchBranch` does not clear this cache and must
+   * not reuse across branches: the same position on another branch is a different story.
+   * Position and action text cover the rest — a retry or a regenerate rewinds to the state
+   * the retrieval was computed in, so an unchanged key means unchanged inputs.
+   */
+  retrievalResultFor(key: RetrievalCacheKey): RetrievalResult | null {
+    const cached = this.lastRetrievalKey
+    if (!cached || !this.lastRetrievalResult) return null
+    const matches =
+      cached.storyId === key.storyId &&
+      cached.branchId === key.branchId &&
+      cached.position === key.position &&
+      cached.actionContent === key.actionContent
+    return matches ? this.lastRetrievalResult : null
   }
 
   // Lorebook debug methods
-  setLastLorebookRetrieval(result: EntryRetrievalResult | null) {
+  setLastLorebookRetrieval(
+    result: EntryRetrievalResult | null,
+    worldState: WorldStateInjectionResult | null = null,
+    memory: string | null = null,
+  ) {
     this.lastLorebookRetrieval = result
+    this.lastWorldStateRetrieval = worldState
+    this.lastMemoryRetrieval = memory
   }
 
   openLorebookDebug() {
@@ -1287,10 +1770,38 @@ class UIStore {
   }
 
   // Lore management mode methods
+  backgroundTasksActiveFor(storyId: string, branchId: string | null): boolean {
+    return (this.backgroundTaskBranches.get(branchScopeKey(storyId, branchId)) ?? 0) > 0
+  }
+
+  chapterCheckActiveFor(storyId: string, branchId: string | null): boolean {
+    return (this.chapterCheckBranches.get(branchScopeKey(storyId, branchId)) ?? 0) > 0
+  }
+
+  setChapterCheckActive(storyId: string, branchId: string | null, active: boolean) {
+    const key = branchScopeKey(storyId, branchId)
+    const running = this.chapterCheckBranches.get(key) ?? 0
+    if (active) this.chapterCheckBranches.set(key, running + 1)
+    else if (running <= 1) this.chapterCheckBranches.delete(key)
+    else this.chapterCheckBranches.set(key, running - 1)
+  }
+
+  setBackgroundTasksActive(storyId: string, branchId: string | null, active: boolean) {
+    const key = branchScopeKey(storyId, branchId)
+    const running = this.backgroundTaskBranches.get(key) ?? 0
+    if (active) this.backgroundTaskBranches.set(key, running + 1)
+    else if (running <= 1) this.backgroundTaskBranches.delete(key)
+    else this.backgroundTaskBranches.set(key, running - 1)
+  }
+
   startLoreManagement() {
     this.loreManagementActive = true
     this.loreManagementProgress = 'Analyzing story content...'
     this.loreManagementChanges = 0
+    this.loreManagementError = null
+    this.loreManagementRetry = null
+    // The previous run's account stops being true the moment a new one starts writing.
+    this.lastLoreManagementSummary = null
     // Close any open modals/edit modes since user can't edit during lore management
     this.lorebookEditMode = false
     this.lorebookImportModalOpen = false
@@ -1302,6 +1813,22 @@ class UIStore {
     if (changesCount !== undefined) {
       this.loreManagementChanges = changesCount
     }
+  }
+
+  /** Record what a finished session reported, for the panel to show once it is over. */
+  setLoreManagementSummary(summary: string, changeCount: number) {
+    this.lastLoreManagementSummary = summary
+    this.lastLoreManagementChanges = changeCount
+  }
+
+  setLoreManagementError(error: string | null, retry: LoreRetry | null = null) {
+    this.loreManagementError = error
+    this.loreManagementRetry = retry
+  }
+
+  clearLoreManagementError() {
+    this.loreManagementError = null
+    this.loreManagementRetry = null
   }
 
   finishLoreManagement() {
@@ -1337,6 +1864,16 @@ class UIStore {
 
   closeManualChapterModal() {
     this.manualChapterModalOpen = false
+  }
+
+  openAnchorModal(entryId: string) {
+    this.timeDialogEntryId = entryId
+    this.anchorModalOpen = true
+  }
+
+  openEntryTimeModal(entryId: string) {
+    this.timeDialogEntryId = entryId
+    this.entryTimeModalOpen = true
   }
 
   openResummarizeModal(chapterId: string) {
@@ -1397,20 +1934,10 @@ class UIStore {
    * The tracker maintains references to our state so activations are persisted.
    */
   getActivationTracker(storyPosition: number): ActivationTracker {
-    const previousPosition = this.currentStoryPosition
     this.currentStoryPosition = storyPosition
     const tracker = new SimpleActivationTracker(storyPosition)
     // Create a fresh copy of activation data for the tracker
-    const activationDataCopy = Object.fromEntries(Object.entries(this.activationData))
-    tracker.loadActivationData(activationDataCopy)
-
-    console.log('[UI] getActivationTracker called', {
-      previousPosition,
-      newPosition: storyPosition,
-      activationDataEntryCount: Object.keys(activationDataCopy).length,
-      activationEntryIds: Object.keys(activationDataCopy),
-    })
-
+    tracker.loadActivationData(Object.fromEntries(Object.entries(this.activationData)))
     return tracker
   }
 
@@ -1419,8 +1946,8 @@ class UIStore {
    * Called with the tracker that was modified during retrieval.
    */
   updateActivationData(tracker: SimpleActivationTracker, storyId?: string) {
-    this.activationData = tracker.getActivationData()
-    // Prune old activations (beyond max stickiness of 10 turns)
+    // Prune first, then read once. Reading before the prune as well was dead: the value
+    // was overwritten two lines later without ever being observed.
     tracker.pruneOldActivations(10)
     this.activationData = tracker.getActivationData()
 
@@ -1441,6 +1968,18 @@ class UIStore {
   }
 
   /**
+   * Forget one entry's activation, so its carry-over ends now instead of at its countdown.
+   *
+   * Only the in-memory copy: the next retrieval writes the whole map back to the database
+   * through `updateActivationData`, so persisting here would be overwritten a turn later.
+   */
+  clearActivationFor(entryId: string) {
+    if (!(entryId in this.activationData)) return
+    const { [entryId]: _dropped, ...rest } = this.activationData
+    this.activationData = rest
+  }
+
+  /**
    * Save activation data to the database for persistence.
    */
   saveActivationData(storyId: string) {
@@ -1450,7 +1989,7 @@ class UIStore {
       activationData: { ...this.activationData },
       storyPosition: this.currentStoryPosition,
     }
-    database.setSetting('lorebook_activation', JSON.stringify(data)).catch((err) => {
+    database.setSetting(`lorebook_activation_${storyId}`, JSON.stringify(data)).catch((err) => {
       console.warn('[UI] Failed to persist activation data:', err)
     })
   }
@@ -1461,7 +2000,33 @@ class UIStore {
    */
   async loadActivationData(storyId: string) {
     try {
-      const data = await database.getSetting('lorebook_activation')
+      let data = await database.getSetting(`lorebook_activation_${storyId}`)
+      // Activation data used to live under one global key, so only the last story played
+      // had any. Migrate it to whichever story it belonged to, then drop it -- kept around
+      // it would be read on every load of every story, forever, to answer "not yours".
+      //
+      // The migration deliberately does not depend on which story triggered it. Deleting
+      // the legacy row while only adopting it for the story being opened threw away data
+      // belonging to a *different* story, before that story was ever loaded -- the one
+      // outcome this whole path exists to avoid.
+      if (!data) {
+        const legacyData = await database.getSetting('lorebook_activation')
+        if (legacyData) {
+          let ownerId: string | null = null
+          try {
+            ownerId = (JSON.parse(legacyData) as PersistedActivationData).storyId ?? null
+          } catch (err) {
+            // Unparseable: there is no story to give it to, so dropping it below is right.
+            console.warn('[UI] Discarding unreadable legacy activation data:', err)
+          }
+
+          if (ownerId) {
+            await database.setSetting(`lorebook_activation_${ownerId}`, legacyData)
+            if (ownerId === storyId) data = legacyData
+          }
+          await database.deleteSetting('lorebook_activation')
+        }
+      }
       if (data) {
         const parsed: PersistedActivationData = JSON.parse(data)
         // Only restore if it's for the same story

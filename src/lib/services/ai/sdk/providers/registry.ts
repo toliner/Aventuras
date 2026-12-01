@@ -8,6 +8,7 @@ import { createOpenAI } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { createAnthropic } from '@ai-sdk/anthropic'
 import { createGoogleGenerativeAI } from '@ai-sdk/google'
+import type { LanguageModelV4 } from '@ai-sdk/provider'
 import { createOpenRouter } from '@openrouter/ai-sdk-provider'
 import { createPollinations } from 'ai-sdk-pollinations'
 import { createXai } from '@ai-sdk/xai'
@@ -15,11 +16,11 @@ import { createGroq } from '@ai-sdk/groq'
 import { createDeepSeek } from '@ai-sdk/deepseek'
 import { createMistral } from '@ai-sdk/mistral'
 
-import type { APIProfile } from '$lib/types'
+import type { APIProfile } from '#lib/types/index.ts'
+import { normalizeBaseUrl } from '#lib/utils/url.ts'
 import { createTimeoutFetch } from './fetch'
 import { PROVIDERS, getBaseUrl } from './config'
-import { settings } from '$lib/stores/settings.svelte'
-import type { LanguageModelV3 } from '@ai-sdk/provider'
+import { settings } from '#lib/stores/settings.svelte.ts'
 
 export function createModelFromProfile(options: {
   profile: APIProfile
@@ -28,29 +29,51 @@ export function createModelFromProfile(options: {
   debugId?: string
   structuredOutputs?: boolean
   manualBody?: string
-}): LanguageModelV3 {
-  const { profile, modelId, presetId, debugId, structuredOutputs, manualBody } = options
+  serviceId?: string
+  sensitive?: boolean
+}): LanguageModelV4 {
+  const {
+    profile,
+    modelId,
+    presetId,
+    debugId,
+    structuredOutputs,
+    manualBody,
+    serviceId,
+    sensitive,
+  } = options
   const provider = createProviderFromProfile({
     profile,
     presetId,
     debugId,
     structuredOutputs,
     manualBody,
+    serviceId,
+    sensitive,
   })
 
-  return provider(modelId) as LanguageModelV3
+  return provider(modelId) as LanguageModelV4
 }
 
-export function createProviderFromProfile(options: {
+function createProviderFromProfile(options: {
   profile: APIProfile
   presetId: string
   debugId?: string
   structuredOutputs?: boolean
   manualBody?: string
+  serviceId?: string
+  sensitive?: boolean
 }) {
-  const { profile, presetId, debugId, structuredOutputs, manualBody } = options
-  const fetch = createTimeoutFetch(settings.apiSettings.llmTimeoutMs, presetId, manualBody, debugId)
-  const baseURL = profile.baseUrl || getBaseUrl(profile.providerType)
+  const { profile, presetId, debugId, structuredOutputs, manualBody, serviceId, sensitive } =
+    options
+  const fetch = createTimeoutFetch(
+    settings.apiSettings.llmTimeoutMs,
+    serviceId ?? presetId,
+    manualBody,
+    debugId,
+    sensitive,
+  )
+  const baseURL = normalizeBaseUrl(profile.baseUrl) || getBaseUrl(profile.providerType)
   const supportsStructuredOutputs = structuredOutputs ?? false
 
   switch (profile.providerType) {
@@ -152,7 +175,13 @@ export function createProviderFromProfile(options: {
       if (!baseURL) {
         throw new Error('Zhipu provider requires a custom base URL') // It does not
       }
-      return createOpenAICompatible({ name: 'zhipu', apiKey: profile.apiKey, baseURL, fetch })
+      return createOpenAICompatible({
+        name: 'zhipu',
+        apiKey: profile.apiKey,
+        baseURL,
+        supportsStructuredOutputs,
+        fetch,
+      })
 
     case 'deepseek':
       return createDeepSeek({ apiKey: profile.apiKey, baseURL, fetch })

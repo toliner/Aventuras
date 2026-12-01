@@ -2,7 +2,8 @@
  * Shared types for lorebook import/export operations
  */
 
-import type { Entry, EntryType, EntryInjectionMode } from '$lib/types'
+import type { Entry, EntryType, EntryInjectionMode } from '#lib/types/index.ts'
+import type { BranchScope } from '#lib/utils/branchScope.ts'
 
 // ===== Import Types =====
 
@@ -12,8 +13,13 @@ export type ImportedEntry = {
   description: string
   keywords: string[]
   aliases: string[]
+  /** An empty alias list is deliberate, so keywords do not fill it. */
+  aliasesStated?: boolean
   injectionMode: EntryInjectionMode
   priority: number
+  /** Story-side, from an Aventura export: kept by a story import, dropped by the vault. */
+  hiddenInfo?: string | null
+  loreManagementBlacklisted?: boolean
   originalData?: SillyTavernEntry
 }
 
@@ -22,6 +28,14 @@ export type LorebookImportResult = {
   entries: ImportedEntry[]
   errors: string[]
   warnings: string[]
+  /** Lorebook-level fields; present only for an Aventura export. */
+  lorebook?: {
+    name: string
+    description: string | null
+    tags: string[]
+    favorite: boolean
+    metadata: Record<string, unknown>
+  }
   metadata: {
     format: 'aventura' | 'sillytavern' | 'unknown'
     totalEntries: number
@@ -38,15 +52,17 @@ export type ImportProgress = {
 }
 
 export type ImportOptions = {
-  storyId: string
+  scope: BranchScope
   useAIClassification: boolean
-  storyMode: import('$lib/types').StoryMode
+  storyMode: import('#lib/types/index.ts').StoryMode
   onProgress?: (progress: ImportProgress) => void
 }
 
 export type ImportResult = {
   success: boolean
   entriesImported: number
+  /** The rows that were written; an entry that failed to save is absent. */
+  entries: Entry[]
   errors: string[]
   warnings: string[]
 }
@@ -58,6 +74,8 @@ export type ExportFormat = 'aventura' | 'sillytavern' | 'text'
 export type LorebookExportOptions = {
   format: ExportFormat
   entries: Entry[]
+  /** Lorebook-level name written into an Aventura export; defaults to the filename. */
+  name?: string
   filename?: string
 }
 

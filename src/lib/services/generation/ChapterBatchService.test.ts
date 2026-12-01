@@ -17,8 +17,8 @@ import {
   type ChapterBatchInput,
   type ChapterBatchCallbacks,
 } from './ChapterBatchService'
-import type { Chapter, StoryEntry, TimeTracker } from '$lib/types'
-import type { ClassificationResult } from '$lib/services/ai/sdk'
+import type { Chapter, StoryEntry, TimeTracker } from '#lib/types/index.ts'
+import type { ClassificationResult } from '#lib/services/ai/sdk/index.ts'
 
 /** `count` narration entries, 1000 tokens each — one boundary per entry at
  * threshold 1000 (all-narration avoids the turn-alignment extension, which
@@ -88,7 +88,7 @@ function baseInput(overrides: Partial<ChapterBatchInput> = {}): ChapterBatchInpu
     includeClassification: false,
     storyId: 'story-1',
     currentBranchId: null,
-    lorebookEntries: [],
+    getLorebookEntries: () => [],
     mode: 'adventure',
     pov: 'second',
     tense: 'present',
@@ -100,12 +100,7 @@ function baseCallbacks(overrides: Partial<ChapterBatchCallbacks> = {}): ChapterB
   return {
     isCancelled: () => false,
     onChapterProgress: vi.fn(),
-    loreCallbacks: {
-      onCreateEntry: vi.fn(async () => {}),
-      onUpdateEntry: vi.fn(async () => {}),
-      onDeleteEntry: vi.fn(async () => {}),
-      onMergeEntries: vi.fn(async () => {}),
-    },
+    loreCallbacks: { onSaveSession: vi.fn(async () => {}) },
     ...overrides,
   }
 }
@@ -209,6 +204,16 @@ describe('ChapterBatchService — lorebook pass', () => {
 
     const chaptersArg = vi.mocked(deps.runLoreManagement).mock.calls[0][4]
     expect(chaptersArg).toHaveLength(3)
+  })
+
+  it('passes no newChapter — the batch has no single chapter that triggered it', async () => {
+    const deps = baseDeps()
+    const service = new ChapterBatchService(deps)
+
+    await service.run(baseInput({ includeLorebook: true }), baseCallbacks())
+
+    const options = vi.mocked(deps.runLoreManagement).mock.calls[0][6]
+    expect(options?.newChapter).toBeUndefined()
   })
 
   it('does not run the lorebook pass when includeLorebook is false', async () => {

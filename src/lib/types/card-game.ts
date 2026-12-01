@@ -1,12 +1,7 @@
 export type CardType = 'monster' | 'spell' | 'trap'
 export type CardRulingStyle = 'permissive' | 'dramatic' | 'balanced'
 export type CardZone =
-  | 'deck'
-  | 'hand'
-  | 'monster-field'
-  | 'spell-trap-field'
-  | 'graveyard'
-  | 'banished'
+  'deck' | 'hand' | 'monster-field' | 'spell-trap-field' | 'graveyard' | 'banished'
 
 export interface CardDefinition {
   id: string

@@ -2,6 +2,7 @@
  * Swipe gesture detection utilities for mobile touch interactions.
  * Implements a Svelte action for easy attachment to any element.
  */
+import { isIos } from './platform'
 
 export type SwipeDirection = 'left' | 'right' | 'up' | 'down'
 
@@ -31,6 +32,12 @@ export interface SwipeOptions {
   preventDefault?: boolean
 }
 
+/** Text entry owns its own horizontal drags: a caret or a selection is not a swipe. */
+function startsInTextEntry(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  return !!target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]')
+}
+
 interface TouchState {
   startX: number
   startY: number
@@ -56,6 +63,7 @@ export function swipe(node: HTMLElement, options: SwipeOptions = {}) {
 
   function handleTouchStart(e: TouchEvent) {
     if (e.touches.length !== 1) return
+    if (startsInTextEntry(e.target)) return
 
     const touch = e.touches[0]
     state = {
@@ -178,5 +186,5 @@ export function isTouchDevice(): boolean {
  */
 export function isMobileDevice(): boolean {
   if (typeof window === 'undefined') return false
-  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent)
+  return isIos() || /Android|webOS|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent)
 }

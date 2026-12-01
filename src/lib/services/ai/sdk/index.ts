@@ -5,7 +5,7 @@
  *
  * Usage:
  * ```typescript
- * import { generateStructured, suggestionsResultSchema } from '$lib/services/ai/sdk';
+ * import { generateStructured, suggestionsResultSchema } from '#lib/services/ai/sdk/index.ts';
  *
  * const result = await generateStructured({
  *   presetId: 'suggestions',
@@ -17,28 +17,20 @@
  */
 
 // Generate functions
-export {
-  generateStructured,
-  generatePlainText,
-  streamPlainText,
-  streamStructured,
-  buildProviderOptions,
-} from './generate'
+export { generateStructured, generatePlainText } from './generate'
+export { buildProviderOptions } from './presetResolution'
 
 // Provider registry
-export { createProviderFromProfile, PROVIDERS } from './providers'
+export { PROVIDERS } from './providers'
 
 // Agent factory and stop conditions
 export {
   createAgentFromPreset,
-  resolveAgentConfig,
   extractToolResults,
   extractTerminalToolResult,
   stopOnTerminalTool,
-  stopOnAnyToolCall,
-  stopOnAny,
-  stopOnCostExceeded,
   stopWhenDone,
+  finishOnlyOnLastStep,
 } from './agents'
 
 // Tool factories
@@ -50,7 +42,7 @@ export {
 } from './tools'
 
 // Types
-export type { ProviderType, APIProfile } from '$lib/types'
+export type { ProviderType, APIProfile } from '#lib/types/index.ts'
 export type { ProviderConfig, ServiceModelDefaults } from './providers'
 export type { ResolvedAgentConfig, CreateAgentOptions, AgentResult } from './agents'
 export type {

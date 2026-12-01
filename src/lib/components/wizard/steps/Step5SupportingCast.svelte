@@ -12,22 +12,23 @@
     Trash2,
     ChevronDown,
     User,
-  } from 'lucide-svelte'
-  import UniversalVaultBrowser from '$lib/components/vault/UniversalVaultBrowser.svelte'
-  import { characterVault } from '$lib/stores/characterVault.svelte'
-  import type { GeneratedCharacter, GeneratedProtagonist } from '$lib/services/ai/sdk'
-  import type { VaultCharacter } from '$lib/types'
+  } from '@lucide/svelte'
+  import UniversalVaultBrowser from '#lib/components/vault/UniversalVaultBrowser.svelte'
+  import { characterVault } from '#lib/stores/characterVault.svelte.ts'
+  import type { GeneratedCharacter, GeneratedProtagonist } from '#lib/services/ai/sdk/index.ts'
+  import type { VaultCharacter } from '#lib/types/index.ts'
 
   // Shadcn Components
-  import * as Card from '$lib/components/ui/card'
-  import * as Collapsible from '$lib/components/ui/collapsible'
-  import * as Avatar from '$lib/components/ui/avatar'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Label } from '$lib/components/ui/label'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Separator } from '$lib/components/ui/separator'
-  import { Badge } from '$lib/components/ui/badge'
+  import * as Card from '#lib/components/ui/card/index.ts'
+  import * as Collapsible from '#lib/components/ui/collapsible/index.ts'
+  import * as Avatar from '#lib/components/ui/avatar/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Separator } from '#lib/components/ui/separator/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import TermsInput from '#lib/components/shared/TermsInput.svelte'
 
   interface Props {
     protagonist: GeneratedProtagonist | null
@@ -37,10 +38,11 @@
     showSupportingCharacterForm: boolean
     editingSupportingCharacterIndex: number | null
     supportingCharacterName: string
+    supportingNameTaken: boolean
     supportingCharacterRole: string
     supportingCharacterDescription: string
     supportingCharacterRelationship: string
-    supportingCharacterTraits: string
+    supportingCharacterTraits: string[]
     supportingCharacterGuidance: string
 
     // Loading states
@@ -52,7 +54,7 @@
     onSupportingRoleChange: (value: string) => void
     onSupportingDescriptionChange: (value: string) => void
     onSupportingRelationshipChange: (value: string) => void
-    onSupportingTraitsChange: (value: string) => void
+    onSupportingTraitsChange: (value: string[]) => void
     onSupportingGuidanceChange: (value: string) => void
 
     // Action handlers
@@ -75,6 +77,7 @@
     showSupportingCharacterForm,
     editingSupportingCharacterIndex,
     supportingCharacterName,
+    supportingNameTaken,
     supportingCharacterRole,
     supportingCharacterDescription,
     supportingCharacterRelationship,
@@ -263,6 +266,11 @@
             placeholder="e.g., ally, antagonist..."
           />
         </div>
+        {#if supportingNameTaken}
+          <p class="text-sm text-amber-400" role="status">
+            Another cast member already has this name. Choose a different one.
+          </p>
+        {/if}
 
         <div class="space-y-1.5">
           <Label for="supp-desc" class="text-xs">Description</Label>
@@ -283,11 +291,11 @@
             oninput={(e) => onSupportingRelationshipChange(e.currentTarget.value)}
             placeholder="e.g., Childhood friend..."
           />
-          <Input
+          <TermsInput
             label="Traits"
             id="supp-traits"
             value={supportingCharacterTraits}
-            oninput={(e) => onSupportingTraitsChange(e.currentTarget.value)}
+            onChange={onSupportingTraitsChange}
             placeholder="e.g., cunning, loyal..."
           />
         </div>
@@ -332,7 +340,9 @@
               size="sm"
               class="w-full gap-2"
               onclick={onElaborateSupportingCharacter}
-              disabled={isElaboratingSupportingCharacter || !supportingCharacterName.trim()}
+              disabled={isElaboratingSupportingCharacter ||
+                !supportingCharacterName.trim() ||
+                supportingNameTaken}
             >
               {#if isElaboratingSupportingCharacter}
                 <Loader2 class="h-3.5 w-3.5 animate-spin" />
@@ -352,7 +362,7 @@
           <Button
             class="gap-2"
             onclick={onUseSupportingAsIs}
-            disabled={!supportingCharacterName.trim()}
+            disabled={!supportingCharacterName.trim() || supportingNameTaken}
           >
             <Check class="h-4 w-4" />
             {editingSupportingCharacterIndex !== null ? 'Update' : 'Add Character'}
@@ -391,7 +401,7 @@
                 </div>
 
                 <div
-                  class="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100"
+                  class="can-hover:opacity-0 flex items-center gap-0.5 transition-opacity group-hover:opacity-100"
                 >
                   <Button
                     variant="ghost"
@@ -419,7 +429,14 @@
               </p>
 
               {#if char.relationship}
-                <p class="text-muted-foreground/70 mt-0.5 text-[10px] italic">
+                <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                <p
+                  class="text-muted-foreground/70 mt-0.5 max-h-12 overflow-y-auto text-[10px] break-words italic"
+                  title={char.relationship}
+                  tabindex={0}
+                  role="region"
+                  aria-label="Character relationship"
+                >
                   {char.relationship}
                 </p>
               {/if}

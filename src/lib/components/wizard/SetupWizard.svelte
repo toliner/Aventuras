@@ -1,13 +1,27 @@
 <script lang="ts">
-  import { WizardStore } from '$lib/stores/wizard/wizard.svelte'
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
-  import { Button } from '$lib/components/ui/button'
-  import { ChevronLeft, ChevronRight, Play } from 'lucide-svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { lorebookVault } from '$lib/stores/lorebookVault.svelte'
-  import { characterVault } from '$lib/stores/characterVault.svelte'
-  import { hasRequiredCredentials } from '$lib/services/ai/image'
-  import type { VaultCharacter } from '$lib/types'
+  import { onDestroy, untrack } from 'svelte'
+  import { WizardStore } from '#lib/stores/wizard/wizard.svelte.ts'
+  import * as ResponsiveModal from '#lib/components/ui/responsive-modal/index.ts'
+  import { releaseOrphanScrollLock, blurFocusedElement } from '#lib/utils/scrollLock.ts'
+  import { MODAL_CLOSE_TRANSITION_MS } from '#lib/constants/layout.ts'
+  import { createIsMobile } from '#lib/hooks/is-mobile.svelte.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { ChevronLeft, ChevronRight, Play, X } from '@lucide/svelte'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { lorebookVault } from '#lib/stores/lorebookVault.svelte.ts'
+  import { characterVault } from '#lib/stores/characterVault.svelte.ts'
+  import { hasRequiredCredentials } from '#lib/services/ai/image/index.ts'
+  import {
+    resolveNarratorSettingAvailability,
+    type NarratorSettingReasons,
+  } from '#lib/services/context/index.ts'
+  import type { VaultCharacter } from '#lib/types/index.ts'
+  import type { StoryTemplate } from '#lib/services/storyTemplate/index.ts'
+
+  import DiscardConfirm from '#lib/components/shared/DiscardConfirm.svelte'
+  import { beginStoryBlocker } from '#lib/components/wizard/beginStory.ts'
+  import { cn } from '#lib/utils/cn.ts'
+  import { PendingQuestion } from '#lib/components/shared/pendingQuestion.svelte.ts'
 
   // Step components
   import {
@@ -21,22 +35,72 @@
     Step7WritingStyle,
     Step8Opening,
     StepCardDeck,
-  } from './steps'
+  } from './steps/index.ts'
 
   interface Props {
     onClose: () => void
+    /** An existing story to start from; read once, when the wizard mounts. */
+    template?: StoryTemplate | null
   }
 
-  let { onClose }: Props = $props()
+  let { onClose, template = null }: Props = $props()
+
+  const isMobile = createIsMobile()
+
+  let isOpen = $state(true)
+  const exitQuestion = new PendingQuestion()
+
+  /**
+   * A close driven from this side never reaches `vaul`'s restore, and `onClose()` unmounts
+   * the component, so the teardown is done by hand. See `#lib/utils/scrollLock.ts`.
+   */
+  function handleClose() {
+    blurFocusedElement(isMobile.current)
+    isOpen = false
+    setTimeout(() => {
+      releaseOrphanScrollLock()
+      onClose()
+    }, MODAL_CLOSE_TRANSITION_MS)
+  }
+
+  onDestroy(() => {
+    releaseOrphanScrollLock()
+    exitQuestion.answer(false)
+  })
 
   // Initialize Wizard Store
-  const wizard = new WizardStore(() => onClose())
+  const wizard = new WizardStore(() => handleClose())
+  untrack(() => {
+    if (template) wizard.applyTemplate(template)
+  })
+
+  /**
+   * Past the first step the wizard holds answers that exist nowhere else, so a stray tap on
+   * the backdrop has to be confirmed instead of silently discarding them.
+   */
+  const guardDismiss = $derived(wizard.currentStep > 1 && !wizard.isCreatingStory)
+
+  /**
+   * A drawer swipe has no event to intercept, so it is switched off rather than confirmed;
+   * the header's close button is the deliberate way out on mobile.
+   */
+  const allowSwipeDismiss = $derived(!guardDismiss && !wizard.isCreatingStory)
+
+  async function requestDismiss() {
+    if (guardDismiss) {
+      const confirmed = await exitQuestion.ask({
+        title: 'Discard this story?',
+        description: 'Everything you have filled in so far will be lost.',
+      })
+      if (!confirmed) return
+    }
+    handleClose()
+  }
 
   // Auto-link embedded lorebook when selecting a vault character
   function autoLinkCharacterLorebook(char: VaultCharacter, isProtagonist = false) {
     const linkedId = (char.metadata as Record<string, unknown>)?.linkedLorebookId as
-      | string
-      | undefined
+      string | undefined
     if (!linkedId) return
     if (isProtagonist) wizard.setProtagonistLinkedLorebook(linkedId)
     const lorebook = lorebookVault.getById(linkedId)
@@ -60,17 +124,19 @@
   })
 
   // Step Titles
-  const stepTitles = [
+  const stepTitles = $derived([
     'Choose Your Mode',
     'Prompt Pack',
     'World & Setting',
     'Create Your Character',
     'Supporting Cast (Optional)',
     'Import Lorebook (Optional)',
-    'Character Portraits (Optional)',
+    wizard.narrative.selectedMode === 'card-game'
+      ? 'Build Your Deck'
+      : 'Character Portraits (Optional)',
     'Writing Style',
     'Generate Opening',
-  ]
+  ])
 
   // Load packs when entering step 2
   $effect(() => {
@@ -78,21 +144,89 @@
       wizard.loadPacks()
     }
   })
+
+  let narratorSettings = $state<NarratorSettingReasons>({})
+  $effect(() => {
+    const packId = wizard.selectedPackId
+    const mode = wizard.narrative.selectedMode
+    let cancelled = false
+    // A failed lookup leaves both controls enabled rather than locking them on a read error.
+    resolveNarratorSettingAvailability(packId, mode, wizard.promptOverride)
+      .then((reasons) => {
+        if (!cancelled) narratorSettings = reasons
+      })
+      .catch((error) => {
+        console.warn('[SetupWizard] Narrator setting check failed:', error)
+        if (!cancelled) narratorSettings = {}
+      })
+    return () => {
+      cancelled = true
+    }
+  })
+
+  const beginBlocker = $derived(
+    beginStoryBlocker({
+      title: wizard.narrative.storyTitle,
+      opening: wizard.narrative.generatedOpening
+        ? 'generated'
+        : wizard.narrative.manualOpeningText.trim()
+          ? 'written'
+          : wizard.character.selectedGreeting
+            ? 'imported'
+            : null,
+      startIsValid: wizard.narrative.startingTime !== null,
+      busy: wizard.narrative.isGeneratingOpening
+        ? 'generating'
+        : wizard.narrative.isRefiningOpening
+          ? 'refining'
+          : wizard.narrative.isEditingOpening
+            ? 'editing'
+            : null,
+    }),
+  )
 </script>
 
-<ResponsiveModal.Root open={true} onOpenChange={(open) => !open && onClose()}>
+<ResponsiveModal.Root
+  open={isOpen}
+  dismissible={allowSwipeDismiss}
+  onOpenChange={(open) => !open && !wizard.isCreatingStory && handleClose()}
+>
+  <!-- One height for every step: the dialog sized itself to each, so the footer and the progress
+       bar moved under the cursor as the reader walked through it. -->
   <ResponsiveModal.Content
-    class="flex h-full flex-col gap-0 p-0 sm:h-auto sm:max-h-[90vh] sm:max-w-3xl"
+    class="flex h-full flex-col gap-0 p-0 sm:h-[90vh] sm:max-w-3xl"
+    interactOutsideBehavior={wizard.isCreatingStory ? 'ignore' : 'close'}
+    escapeKeydownBehavior={wizard.isCreatingStory ? 'ignore' : 'close'}
+    onInteractOutside={(e: PointerEvent) => {
+      e.preventDefault()
+      void requestDismiss()
+    }}
+    onEscapeKeydown={(e: KeyboardEvent) => {
+      e.preventDefault()
+      if (exitQuestion.open) exitQuestion.answer(false)
+      else void requestDismiss()
+    }}
   >
     <!-- Header -->
-    <div class="flex flex-col border-b p-4 pb-4">
-      <div class="mb-4 flex items-center justify-between">
-        <div>
-          <ResponsiveModal.Title class="text-xl">Create New Story</ResponsiveModal.Title>
+    <div class="flex flex-col border-b p-4 pb-4" inert={exitQuestion.open}>
+      <div class="mb-4 flex items-center justify-between gap-2">
+        <div class="min-w-0">
+          <ResponsiveModal.Title class="text-xl">
+            {template ? 'Clone Story' : 'Create New Story'}
+          </ResponsiveModal.Title>
           <ResponsiveModal.Description>
             Step {wizard.currentStep} of {wizard.totalSteps}: {stepTitles[wizard.currentStep - 1]}
           </ResponsiveModal.Description>
         </div>
+        <Button
+          variant="ghost"
+          class="text-muted-foreground hover:text-foreground h-9 w-9 shrink-0 p-0"
+          title="Close wizard"
+          disabled={wizard.isCreatingStory}
+          onclick={requestDismiss}
+        >
+          <X class="h-5 w-5" />
+        </Button>
       </div>
 
       <!-- Progress Bar -->
@@ -110,7 +244,7 @@
     </div>
 
     <!-- Content -->
-    <div class="min-h-0 flex-1 overflow-y-auto p-4">
+    <div class="min-h-0 flex-1 overflow-y-auto p-4" inert={exitQuestion.open}>
       {#if wizard.currentStep === 1}
         <Step1Mode
           selectedMode={wizard.narrative.selectedMode}
@@ -135,6 +269,7 @@
           settingError={wizard.setting.settingError}
           isEditingSetting={wizard.setting.isEditingSetting}
           selectedScenarioId={wizard.setting.selectedScenarioId}
+          loadedVaultScenario={wizard.setting.loadedVaultScenario}
           importedCardNpcs={wizard.character.importedCardNpcs}
           cardImportError={wizard.character.cardImportError}
           isImportingCard={wizard.character.isImportingCard}
@@ -160,10 +295,7 @@
           onEditSetting={() => wizard.setting.editSetting()}
           onCancelEdit={() => wizard.setting.cancelSettingEdit()}
           onSelectScenario={(id) => wizard.selectScenario(id)}
-          onClearCardImport={() => {
-            wizard.clearScenarioLinkedLorebook()
-            wizard.character.clearCardImport()
-          }}
+          onClearCardImport={() => wizard.clearCardImport()}
           onSaveToVault={() =>
             wizard.setting.saveScenarioToVault(
               wizard.narrative.storyTitle,
@@ -228,7 +360,6 @@
               wizard.narrative.selectedMode,
               wizard.narrative.selectedPOV,
               wizard.narrative.customGenre,
-              wizard.selectedPackId,
             )}
           onSaveToVault={() =>
             wizard.character.handleSaveProtagonistToVault(
@@ -256,6 +387,7 @@
           showSupportingCharacterForm={wizard.character.showSupportingCharacterForm}
           editingSupportingCharacterIndex={wizard.character.editingSupportingCharacterIndex}
           supportingCharacterName={wizard.character.supportingCharacterName}
+          supportingNameTaken={wizard.character.supportingNameTaken}
           supportingCharacterRole={wizard.character.supportingCharacterRole}
           supportingCharacterDescription={wizard.character.supportingCharacterDescription}
           supportingCharacterRelationship={wizard.character.supportingCharacterRelationship}
@@ -296,12 +428,13 @@
               wizard.narrative.customGenre,
             )}
           onSelectSupportingFromVault={(c) => {
-            wizard.character.handleSelectSupportingFromVault(
+            const added = wizard.character.handleSelectSupportingFromVault(
               c,
               (name, v) => (wizard.image.supportingCharacterVisualDescriptors[name] = v),
               (name, v) => (wizard.image.supportingCharacterPortraits[name] = v),
             )
-            autoLinkCharacterLorebook(c)
+            if (added) autoLinkCharacterLorebook(c)
+            else ui.showToast(`${c.name} is already in the cast`, 'error')
           }}
           onNavigateToVault={() => {
             ui.setActivePanel('vault')
@@ -340,7 +473,8 @@
             onUpdateCard={(index, changes) => wizard.card.updateCard(index, changes)}
             onRegenerateCard={(index) => wizard.card.regenerateCard(index, wizard.selectedPackId)}
           />
-        {:else}<Step6Portraits
+        {:else}
+          <Step6Portraits
             protagonist={wizard.character.protagonist}
             supportingCharacters={wizard.character.supportingCharacters}
             {imageGenerationEnabled}
@@ -374,7 +508,8 @@
               wizard.image.removeSupportingCharacterPortrait(name)}
             onSupportingPortraitUpload={(e, name) =>
               wizard.image.handleSupportingCharacterPortraitUpload(e, name)}
-          />{/if}
+          />
+        {/if}
       {:else if wizard.currentStep === 8}
         <Step7WritingStyle
           selectedPOV={wizard.narrative.selectedPOV}
@@ -390,8 +525,14 @@
           onImageGenerationModeChange={(v) => (wizard.narrative.imageGenerationMode = v)}
           backgroundImagesEnabled={wizard.narrative.backgroundImagesEnabled}
           referenceMode={wizard.narrative.referenceMode}
+          targetLength={wizard.narrative.targetLength}
+          narratorReinforcement={wizard.narrative.narratorReinforcement}
           onBackgroundImagesEnabledChange={(v) => (wizard.narrative.backgroundImagesEnabled = v)}
           onReferenceModeChange={(v) => (wizard.narrative.referenceMode = v)}
+          onTargetLengthChange={(v) => (wizard.narrative.targetLength = v)}
+          onNarratorReinforcementChange={(v) => (wizard.narrative.narratorReinforcement = v)}
+          targetLengthDisabledReason={narratorSettings.targetResponseLength}
+          narratorReinforcementDisabledReason={narratorSettings.narratorReinforcement}
         />
       {:else if wizard.currentStep === 9}
         <Step8Opening
@@ -404,7 +545,14 @@
           openingDraft={wizard.narrative.openingDraft}
           openingError={wizard.narrative.openingError}
           manualOpeningText={wizard.narrative.manualOpeningText}
+          importedStartText={wizard.narrative.importedStartText}
+          manualStartText={wizard.narrative.manualStartText}
+          guidanceStartText={wizard.narrative.guidanceStartText}
+          resultStartText={wizard.narrative.resultStartText}
+          resultStartSource={wizard.narrative.resultStartSource}
+          openingReceivesStart={wizard.narrative.openingReceivesStart}
           cardImportedFirstMessage={wizard.character.cardImportedFirstMessage}
+          cardImportedStartingTime={wizard.character.cardImportedStartingTime}
           cardImportedAlternateGreetings={wizard.character.cardImportedAlternateGreetings}
           selectedGreetingIndex={wizard.character.selectedGreetingIndex}
           selectedMode={wizard.narrative.selectedMode}
@@ -416,8 +564,13 @@
           protagonist={wizard.character.protagonistDisplay}
           importedEntriesCount={wizard.narrative.importedEntries.length}
           onTitleChange={(v) => (wizard.narrative.storyTitle = v)}
+          onImportedStartChange={(v) => (wizard.narrative.importedStartText = v)}
+          onManualStartChange={(v) => (wizard.narrative.manualStartText = v)}
+          onGuidanceStartChange={(v) => (wizard.narrative.guidanceStartText = v)}
+          onResultStartChange={(v) => (wizard.narrative.resultStartText = v)}
+          onCheckStartReception={() => void wizard.narrative.checkOpeningReceivesStart()}
           onGuidanceChange={(v) => (wizard.narrative.openingGuidance = v)}
-          onSelectedGreetingChange={(v) => (wizard.character.selectedGreetingIndex = v)}
+          onSelectedGreetingChange={(v) => wizard.selectGreeting(v)}
           onGenerateOpening={() => wizard.generateOpeningScene()}
           onRefineOpening={() => wizard.refineOpeningScene()}
           onStartEdit={() => wizard.narrative.startOpeningEdit()}
@@ -425,10 +578,7 @@
           onSaveEdit={() => wizard.narrative.saveOpeningEdit()}
           onDraftChange={(v) => (wizard.narrative.openingDraft = v)}
           onUseCardOpening={() => wizard.useCardOpening()}
-          onClearCardOpening={() => {
-            wizard.clearScenarioLinkedLorebook()
-            wizard.character.clearCardImport()
-          }}
+          onClearCardOpening={() => wizard.clearCardImport()}
           onManualOpeningChange={(v) => (wizard.narrative.manualOpeningText = v)}
           onClearGenerated={() => wizard.narrative.clearGeneratedOpening()}
         />
@@ -436,7 +586,18 @@
     </div>
 
     <!-- Footer Navigation -->
-    <div class="flex shrink-0 justify-between border-t p-4">
+    {#if wizard.currentStep === wizard.totalSteps && beginBlocker}
+      <p class="shrink-0 border-t px-4 pt-3 text-right text-sm text-amber-400" role="status">
+        {beginBlocker}
+      </p>
+    {/if}
+    <div
+      class={cn(
+        'flex shrink-0 justify-between p-4',
+        !(wizard.currentStep === wizard.totalSteps && beginBlocker) && 'border-t',
+      )}
+      inert={exitQuestion.open}
+    >
       {#if wizard.currentStep > 1}
         <Button variant="secondary" class="gap-1 pl-2" onclick={() => wizard.prevStep()}>
           <ChevronLeft class="h-4 w-4" />
@@ -451,13 +612,7 @@
           variant="default"
           class="flex items-center gap-2"
           onclick={() => wizard.createStory()}
-          disabled={!wizard.narrative.storyTitle.trim() ||
-            wizard.narrative.isGeneratingOpening ||
-            wizard.narrative.isRefiningOpening ||
-            wizard.narrative.isEditingOpening ||
-            (!wizard.narrative.generatedOpening &&
-              !wizard.narrative.manualOpeningText.trim() &&
-              !wizard.character.cardImportedFirstMessage)}
+          disabled={beginBlocker !== null}
         >
           <Play class="h-4 w-4" />
           Begin Story
@@ -474,5 +629,7 @@
         </Button>
       {/if}
     </div>
+
+    <DiscardConfirm question={exitQuestion} />
   </ResponsiveModal.Content>
 </ResponsiveModal.Root>

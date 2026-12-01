@@ -1,9 +1,9 @@
 <script lang="ts">
-  import type { Entry } from '$lib/types'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { story } from '$lib/stores/story.svelte'
-  import { lorebookVault } from '$lib/stores/lorebookVault.svelte'
-  import { LorebookImportExport } from '$lib/services/lorebookImportExport'
+  import type { Entry } from '#lib/types/index.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { lorebookVault } from '#lib/stores/lorebookVault.svelte.ts'
+  import { LorebookImportExport } from '#lib/services/lorebookImportExport/index.ts'
   import { onMount } from 'svelte'
   import LorebookList from './LorebookList.svelte'
   import LorebookDetail from './LorebookDetail.svelte'
@@ -11,18 +11,42 @@
   import LorebookImportModal from './LorebookImportModal.svelte'
   import LorebookExportModal from './LorebookExportModal.svelte'
   import LorebookVaultImportModal from './LorebookVaultImportModal.svelte'
-  import { BookOpen, Plus, ArrowLeft, Loader2, Bot } from 'lucide-svelte'
+  import { BookOpen, Plus, ArrowLeft, Loader2, Bot, AlertCircle, RotateCcw } from '@lucide/svelte'
+  import { runManualLoreManagement } from '#lib/services/generation/index.ts'
+  import { chapterCards } from '#lib/stores/chapterCards.svelte.ts'
+  import { sameBranchScope } from '#lib/utils/branchScope.ts'
 
-  import { Button } from '$lib/components/ui/button'
-  import { Alert, AlertDescription, AlertTitle } from '$lib/components/ui/alert'
-  import { EmptyState } from '$lib/components/ui/empty-state'
-  import { cn } from '$lib/utils/cn'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Alert, AlertDescription, AlertTitle } from '#lib/components/ui/alert/index.ts'
+  import { EmptyState } from '#lib/components/ui/empty-state/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
 
   // Lore management active state
   const isLoreManagementActive = $derived(ui.loreManagementActive)
 
   // Track if we're in "new entry" mode
   let creatingNew = $state(false)
+
+  /** A failed chapter session runs again for its chapter, so its changes stay the chapter's. */
+  function retryLoreManagement() {
+    const retry = ui.loreManagementRetry
+    if (!retry) {
+      void runManualLoreManagement()
+      return
+    }
+    const open = !!story.currentScope && sameBranchScope(story.currentScope, retry)
+    const chapter = open ? story.chapters.find((ch) => ch.id === retry.chapterId) : undefined
+    if (!chapter) {
+      ui.showToast(
+        open
+          ? 'The chapter whose lore management failed no longer exists.'
+          : 'Open the branch of the chapter whose lore management failed to retry it.',
+        'warning',
+      )
+      return
+    }
+    void chapterCards.restartLore(chapter, { readAfterChapter: retry.readAfterChapter })
+  }
 
   // Vault import modal open state
   let vaultImportOpen = $state(false)
@@ -147,6 +171,49 @@
             </span>
           {/if}
         </AlertDescription>
+      </Alert>
+    </div>
+  {/if}
+
+  <!-- Lore Management Error Banner with Retry -->
+  {#if ui.loreManagementError}
+    <div class="bg-destructive/10 border-destructive/20 border-b p-4">
+      <Alert variant="destructive" class="border-none bg-transparent p-0">
+        <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div class="flex items-start gap-2.5">
+            <AlertCircle class="text-destructive mt-0.5 h-5 w-5 flex-shrink-0" />
+            <div>
+              <AlertTitle class="text-destructive mb-0 text-sm font-semibold"
+                >Lore Management Failed</AlertTitle
+              >
+              <AlertDescription class="text-destructive/90 mt-0.5 text-xs">
+                {ui.loreManagementError}
+              </AlertDescription>
+            </div>
+          </div>
+          <div class="flex items-center gap-2 self-end sm:self-auto">
+            <!-- Retry does not dismiss the banner: `startLoreManagement` clears it once a run
+                 actually begins, and one that cannot start — no story loaded, or a session
+                 already going — would otherwise look like it worked. -->
+            <Button
+              variant="outline"
+              size="sm"
+              class="border-destructive/30 text-destructive hover:bg-destructive/10 h-8 text-xs"
+              onclick={retryLoreManagement}
+            >
+              <RotateCcw class="mr-1.5 h-3.5 w-3.5" />
+              Retry
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="text-muted-foreground h-8 text-xs"
+              onclick={() => ui.clearLoreManagementError()}
+            >
+              Dismiss
+            </Button>
+          </div>
+        </div>
       </Alert>
     </div>
   {/if}

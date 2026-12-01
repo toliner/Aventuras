@@ -2,10 +2,10 @@
  * Type definitions and constants for the Setup Wizard
  */
 
-import type { Wand2 } from 'lucide-svelte'
-import type { Genre, Tense } from '$lib/services/ai/wizard'
-import { LorebookImportExport } from '$lib/services/lorebookImportExport'
-import type { POV, EntryType } from '$lib/types'
+import type { Wand2 } from '@lucide/svelte'
+import type { Genre, Tense } from '#lib/services/ai/wizard/index.ts'
+import { LorebookImportExport } from '#lib/services/lorebookImportExport/index.ts'
+import type { POV, EntryType } from '#lib/types/index.ts'
 
 /**
  * An imported lorebook with its entries and metadata
@@ -106,7 +106,8 @@ export function styleUserPlaceholders(text: string): string {
  */
 export function replaceUserPlaceholders(text: string, name: string): string {
   if (!text) return text
-  return text.replace(/\{\{user\}\}/gi, name)
+  // A function, so `$` sequences in a name stay literal.
+  return text.replace(/\{\{user\}\}/gi, () => name)
 }
 
 /**

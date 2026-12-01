@@ -1,11 +1,12 @@
 <script lang="ts">
-  import type { VaultPendingChange } from '$lib/services/ai/sdk/schemas/vault'
+  import type { VaultPendingChange } from '#lib/services/ai/sdk/schemas/vault.ts'
   import type {
+    TimeTracker,
     VaultCharacter,
     VaultLorebookEntry,
     VaultScenarioNpc,
     VisualDescriptors,
-  } from '$lib/types'
+  } from '#lib/types/index.ts'
   import {
     Check,
     X,
@@ -20,10 +21,11 @@
     CheckCircle2,
     XCircle,
     Zap,
-  } from 'lucide-svelte'
+  } from '@lucide/svelte'
   import { fade } from 'svelte/transition'
-  import { vaultEditor } from '$lib/stores/vaultEditorStore.svelte'
-  import { computeDelta } from '$lib/utils/vaultMerge'
+  import { vaultEditor } from '#lib/stores/vaultEditorStore.svelte.ts'
+  import { computeDelta } from '#lib/utils/vaultMerge.ts'
+  import { formatStoryTime } from '#lib/services/storyTime/index.ts'
 
   interface Props {
     change: VaultPendingChange
@@ -184,6 +186,8 @@
       const msg = String(data.firstMessage)
       lines.push(`First Message: ${msg.length > 150 ? msg.slice(0, 150) + '...' : msg}`)
     }
+    if ('startingTime' in data && data.startingTime)
+      lines.push(`Starting Time: ${formatStoryTime(data.startingTime as TimeTracker)}`)
     if ('tags' in data && (data.tags as string[])?.length)
       lines.push(`Tags: ${(data.tags as string[]).join(', ')}`)
     return lines.join('\n')
@@ -258,17 +262,15 @@
   const afterData = $derived.by(() => {
     if (change.action !== 'update') return null
     if (change.entityType !== 'character' && change.entityType !== 'scenario') return null
-    if (!('previous' in change) || !change.previous) return null
 
     const effective = vaultEditor.getEffectiveChange(change)
-    const data = (effective as { data?: Record<string, unknown> }).data
-    const prev = (effective as { previous?: Record<string, unknown> }).previous
-    if (!data) return null
+    if (effective.action !== 'update') return null
+    if (effective.entityType !== 'character' && effective.entityType !== 'scenario') return null
 
-    const base = JSON.parse(JSON.stringify(change.previous)) as Record<string, unknown>
-    const delta = computeDelta(data, prev ?? (change.previous as Record<string, unknown>))
-    Object.assign(base, delta)
-    return base
+    return {
+      ...$state.snapshot(change.previous),
+      ...computeDelta(effective.data, effective.previous),
+    }
   })
 </script>
 

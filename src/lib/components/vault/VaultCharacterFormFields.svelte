@@ -1,13 +1,14 @@
 <script lang="ts">
-  import type { VaultCharacterInput } from '$lib/services/ai/sdk/schemas/vault'
-  import { descriptorsToString, stringToDescriptors } from '$lib/utils/visualDescriptors'
-  import { X, User, ImageUp, Loader2 } from 'lucide-svelte'
-  import { normalizeImageDataUrl } from '$lib/utils/image'
-  import TagInput from '$lib/components/tags/TagInput.svelte'
-  import { Input } from '$lib/components/ui/input'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Button } from '$lib/components/ui/button'
-  import { Label } from '$lib/components/ui/label'
+  import type { VaultCharacterInput } from '#lib/services/ai/sdk/schemas/vault.ts'
+  import { descriptorsToString, stringToDescriptors } from '#lib/utils/visualDescriptors.ts'
+  import { X, User, ImageUp, Loader2 } from '@lucide/svelte'
+  import { normalizeImageDataUrl } from '#lib/utils/image.ts'
+  import TagInput from '#lib/components/tags/TagInput.svelte'
+  import TermsInput from '#lib/components/shared/TermsInput.svelte'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
 
   import { untrack } from 'svelte'
 
@@ -26,7 +27,6 @@
 
   // Local state for complex string-to-object conversions
   let visualDescriptorsStr = $state(untrack(() => descriptorsToString(data.visualDescriptors)))
-  let traitsStr = $state(untrack(() => data.traits.join(', ')))
 
   let uploadingPortrait = $state(false)
   let error = $state<string | null>(null)
@@ -41,20 +41,9 @@
   // but don't overwrite the user's in-progress input when the change came from handleInput itself.
   $effect(() => {
     const externalStr = descriptorsToString(data.visualDescriptors)
-    const externalTraitsStr = data.traits.join(', ')
     untrack(() => {
       if (externalStr !== descriptorsToString(stringToDescriptors(visualDescriptorsStr))) {
         visualDescriptorsStr = externalStr
-      }
-      if (
-        externalTraitsStr !==
-        traitsStr
-          .split(',')
-          .map((t) => t.trim())
-          .filter(Boolean)
-          .join(', ')
-      ) {
-        traitsStr = externalTraitsStr
       }
     })
   })
@@ -62,10 +51,6 @@
   function handleInput() {
     onUpdate({
       ...data,
-      traits: traitsStr
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean),
       visualDescriptors: stringToDescriptors(visualDescriptorsStr),
     })
   }
@@ -143,11 +128,10 @@
   <!-- Traits -->
   <div class="space-y-2 {changed('traits')}">
     <Label for="traits">Traits</Label>
-    <Input
+    <TermsInput
       id="traits"
-      type="text"
-      bind:value={traitsStr}
-      oninput={handleInput}
+      value={data.traits}
+      onChange={(terms) => onUpdate({ ...data, traits: terms })}
       placeholder="Brave, Curious, Stubborn (comma-separated)"
     />
     <p class="text-muted-foreground text-[0.8rem]">Comma-separated personality traits</p>
@@ -186,7 +170,7 @@
           />
           <button
             type="button"
-            class="bg-destructive text-destructive-foreground hover:bg-destructive/90 absolute -top-2 -right-2 rounded-full p-1 opacity-0 shadow-sm transition-opacity group-hover:opacity-100"
+            class="bg-destructive text-destructive-foreground hover:bg-destructive/90 can-hover:opacity-0 absolute -top-2 -right-2 rounded-full p-1 shadow-sm transition-opacity group-hover:opacity-100"
             onclick={removePortrait}
           >
             <X class="h-3 w-3" />

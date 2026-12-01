@@ -1,37 +1,48 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import type { FullPack } from '$lib/services/packs/types'
+  import type { FullPack } from '#lib/services/packs/types.ts'
   import { allSamples } from './sampleContext'
-  import { packService } from '$lib/services/packs/pack-service'
-  import { createIsMobile } from '$lib/hooks/is-mobile.svelte'
+  import { packService } from '#lib/services/packs/pack-service.ts'
+  import type { ClassifiedTemplates, RefreshScope } from '#lib/services/packs/staleness.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { errMessage } from '#lib/utils/error.ts'
+  import { createIsMobile } from '#lib/hooks/is-mobile.svelte.ts'
   import TemplateGroupList from './TemplateGroupList.svelte'
   import TemplateEditor from './TemplateEditor.svelte'
   import VariableManager from './VariableManager.svelte'
   import RuntimeVariableManager from './RuntimeVariableManager.svelte'
   import VariablePalette from './VariablePalette.svelte'
-  import { Button } from '$lib/components/ui/button'
-  import { Badge } from '$lib/components/ui/badge'
-  import { Skeleton } from '$lib/components/ui/skeleton'
-  import * as Dialog from '$lib/components/ui/dialog'
-  import * as Drawer from '$lib/components/ui/drawer'
-  import * as ToggleGroup from '$lib/components/ui/toggle-group'
-  import { Input } from '$lib/components/ui/input'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Label } from '$lib/components/ui/label'
-  import { renderDescription } from '$lib/utils/markdown'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import { Skeleton } from '#lib/components/ui/skeleton/index.ts'
+  import * as Dialog from '#lib/components/ui/dialog/index.ts'
+  import * as Drawer from '#lib/components/ui/drawer/index.ts'
+  import * as ToggleGroup from '#lib/components/ui/toggle-group/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { renderDescription } from '#lib/utils/markdown.ts'
   import TestVariablesModal from './TestVariablesModal.svelte'
+  import RefreshTemplatesDialog from './RefreshTemplatesDialog.svelte'
+  import ExportIntoFolderDialog from './ExportIntoFolderDialog.svelte'
+  import {
+    importExportService,
+    type DirectoryExportPlan,
+  } from '#lib/services/packs/import-export.ts'
+  import { supportsDirectoryTransfer } from '#lib/services/packs/directory/support.ts'
   import {
     ChevronLeft,
     Menu,
     Save,
     Undo2,
     RotateCcw,
+    FolderUp,
     Pencil,
     Eye,
     Check,
     X,
     Settings,
-  } from 'lucide-svelte'
+  } from '@lucide/svelte'
 
   interface Props {
     packId: string
@@ -104,10 +115,107 @@
     loading = true
     try {
       fullPack = await packService.getFullPack(packId)
+      await loadClassification()
     } catch (error) {
       console.error('[PromptPackEditor] Failed to load pack:', error)
     } finally {
       loading = false
+    }
+  }
+
+  // Which of the built-in pack's templates carry edits, and which of those the app has
+  // shipped newer text for. Null until loaded; empty groups mean the pack matches shipped.
+  let classified = $state<ClassifiedTemplates | null>(null)
+  let refreshDialogOpen = $state(false)
+  let refreshing = $state(false)
+  let exportingBaseline = $state(false)
+
+  // A folder that already holds files and was not written by a previous export. Nothing is
+  // pruned there, but a file of the same name is still overwritten.
+  let pendingExport = $state<DirectoryExportPlan | null>(null)
+
+  const canUseDirectories = supportsDirectoryTransfer()
+
+  let editedCount = $derived(
+    (classified?.behind.length ?? 0) + (classified?.customised.length ?? 0),
+  )
+  let behindCount = $derived(classified?.behind.length ?? 0)
+
+  async function loadClassification() {
+    if (!fullPack?.pack.isDefault) {
+      classified = null
+      return
+    }
+    try {
+      classified = await packService.classifyPackTemplates(packId)
+    } catch (error) {
+      console.error('[PromptPackEditor] Failed to classify templates:', error)
+      classified = null
+    }
+  }
+
+  async function handleExportShippedBaseline() {
+    if (exportingBaseline) return
+    exportingBaseline = true
+    let awaitingConfirmation = false
+    try {
+      const plan = await importExportService.planShippedBaselineExport()
+      if (!plan) return
+
+      // Nothing is pruned from a folder this export does not own, but a file of the same name
+      // is still overwritten, so the folder is confirmed before anything is written.
+      if (plan.needsConfirmation) {
+        pendingExport = plan
+        awaitingConfirmation = true
+        return
+      }
+
+      await importExportService.applyDirectoryExport(plan)
+      ui.showToast('Shipped prompts exported to folder', 'info')
+    } catch (e) {
+      console.error('Shipped baseline export failed:', e)
+      ui.showToast(`Export failed: ${errMessage(e)}`, 'error')
+    } finally {
+      // Held until the confirmation is answered, so the guard spans the write itself.
+      if (!awaitingConfirmation) exportingBaseline = false
+    }
+  }
+
+  async function confirmExportIntoUsedFolder() {
+    if (!pendingExport) return
+    const plan = pendingExport
+    pendingExport = null
+    try {
+      await importExportService.applyDirectoryExport(plan)
+      ui.showToast('Shipped prompts exported to folder', 'info')
+    } catch (e) {
+      console.error('Shipped baseline export failed:', e)
+      ui.showToast(`Export failed: ${errMessage(e)}`, 'error')
+    } finally {
+      exportingBaseline = false
+    }
+  }
+
+  function cancelExportIntoUsedFolder() {
+    pendingExport = null
+    exportingBaseline = false
+  }
+
+  async function handleRefresh(scope: RefreshScope) {
+    refreshing = true
+    try {
+      const count = await packService.refreshTemplates(packId, scope)
+      ui.showToast(count === 1 ? '1 template replaced' : `${count} templates replaced`, 'info')
+      refreshDialogOpen = false
+      // The action lives in Pack Settings, which only renders with no template open, so
+      // there is no editor holding stale content to reload.
+      await refreshPack()
+      await loadClassification()
+    } catch (e) {
+      console.error('Refresh failed:', e)
+      ui.showToast(`Refresh failed: ${errMessage(e)}`, 'error')
+    } finally {
+      refreshing = false
     }
   }
 
@@ -500,7 +608,6 @@
               activeTab={editorActiveTab}
               {mobileView}
               {testValues}
-              hasCustomVariables={(fullPack?.variables.length ?? 0) > 0}
               onTestVarsOpen={() => (showTestVars = true)}
               onDirtyChange={handleDirtyChange}
               onActiveTabChange={(tab) => (editorActiveTab = tab)}
@@ -529,6 +636,64 @@
                   </Button>
                 {/if}
               </div>
+
+              {#if fullPack.pack.isDefault && classified}
+                <div class="flex flex-col gap-3 rounded-lg border p-4">
+                  <div class="flex flex-col gap-1">
+                    <h4 class="text-sm font-medium">Shipped prompts</h4>
+                    {#if editedCount === 0}
+                      <p class="text-muted-foreground text-sm">
+                        Every template matches the prompts this version of the app ships.
+                      </p>
+                    {:else}
+                      <p class="text-muted-foreground text-sm">
+                        {editedCount}
+                        {editedCount === 1 ? 'template carries' : 'templates carry'} your edits,
+                        {#if behindCount === 0}
+                          and the app ships nothing newer for any of them.
+                        {:else}
+                          {behindCount} of {editedCount === 1 ? 'which is' : 'them are'} behind newer
+                          shipped text.
+                        {/if}
+                      </p>
+                      <p class="text-muted-foreground text-xs">
+                        An edited template stops receiving shipped improvements until it is
+                        replaced.
+                      </p>
+                    {/if}
+                  </div>
+                  <div class="flex flex-wrap gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      class="h-7 gap-1.5 text-xs"
+                      disabled={editedCount === 0}
+                      onclick={() => (refreshDialogOpen = true)}
+                    >
+                      <RotateCcw class="h-3.5 w-3.5" />
+                      Refresh from shipped prompts
+                    </Button>
+                    {#if canUseDirectories}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        class="h-7 gap-1.5 text-xs"
+                        disabled={exportingBaseline}
+                        onclick={handleExportShippedBaseline}
+                      >
+                        <FolderUp class="h-3.5 w-3.5" />
+                        {exportingBaseline ? 'Exporting…' : 'Export shipped prompts to folder'}
+                      </Button>
+                    {/if}
+                  </div>
+                  {#if canUseDirectories}
+                    <p class="text-muted-foreground text-xs">
+                      Writes the prompts this version ships, not this pack, so no edit above can
+                      reach it — the merge base to carry your own edits onto after an update.
+                    </p>
+                  {/if}
+                </div>
+              {/if}
 
               {#if editingSettings}
                 <!-- Edit mode -->
@@ -637,6 +802,15 @@
   onTestValuesChange={handleTestValuesChange}
 />
 
+<RefreshTemplatesDialog
+  open={refreshDialogOpen}
+  packName={fullPack?.pack.name ?? ''}
+  {classified}
+  {refreshing}
+  onConfirm={handleRefresh}
+  onCancel={() => (refreshDialogOpen = false)}
+/>
+
 <!-- Dirty guard dialog -->
 <Dialog.Root bind:open={showDirtyDialog}>
   <Dialog.Content class="gap-4 py-6 sm:max-w-md">
@@ -651,3 +825,9 @@
     </Dialog.Footer>
   </Dialog.Content>
 </Dialog.Root>
+
+<ExportIntoFolderDialog
+  plan={pendingExport}
+  onConfirm={confirmExportIntoUsedFolder}
+  onCancel={cancelExportIntoUsedFolder}
+/>

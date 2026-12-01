@@ -1,11 +1,12 @@
-import { emitBackgroundImageAnalysisFailed } from '$lib/services/events'
-import { ContextBuilder } from '$lib/services/context'
-import { settings } from '$lib/stores/settings.svelte'
-import type { StoryEntry } from '$lib/types'
-import { createLogger } from '$lib/log'
+import { emitBackgroundImageAnalysisFailed } from '#lib/services/events.ts'
+import { ContextBuilder } from '#lib/services/context/index.ts'
+import { settings, type ServiceId } from '#lib/stores/settings.svelte.ts'
+import type { StoryEntry } from '#lib/types/index.ts'
+import { createLogger } from '#lib/log.ts'
 import { backgroundImageAnalysisResultSchema, type BackgroundImageAnalysisResult } from '../sdk'
 import { BaseAIService } from '../BaseAIService'
 import { generateImage } from './providers/registry'
+import { describeActivityError, isAbortError } from '#lib/services/activity/index.ts'
 
 const log = createLogger('BackgroundImageService')
 
@@ -13,7 +14,7 @@ export class BackgroundImageService extends BaseAIService {
   private imageSettings: typeof settings.systemServicesSettings.imageGeneration
 
   constructor(
-    serviceId: string,
+    serviceId: ServiceId,
     imageSettings: typeof settings.systemServicesSettings.imageGeneration,
   ) {
     super(serviceId)
@@ -21,8 +22,10 @@ export class BackgroundImageService extends BaseAIService {
   }
 
   async analyzeResponsesForBackgroundImage(
+    storyId: string | undefined,
     visibleEntries: StoryEntry[],
-  ): Promise<BackgroundImageAnalysisResult> {
+    activityParentId?: string,
+  ): Promise<BackgroundImageAnalysisResult & { failure?: string }> {
     log('analyzeResponsesForBackgroundImage called', {
       visibleEntriesCount: visibleEntries.length,
     })
@@ -40,7 +43,7 @@ export class BackgroundImageService extends BaseAIService {
     const previousResponse = narrationEntries[narrationEntries.length - 2]?.content
     const currentResponse = narrationEntries[narrationEntries.length - 1]?.content
 
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPack(storyId)
     ctx.add({ previousResponse, currentResponse })
     const { system, user: prompt } = await ctx.render('background-image-prompt-analysis')
 
@@ -50,20 +53,24 @@ export class BackgroundImageService extends BaseAIService {
         system,
         prompt,
         'background-image-prompt-analysis',
+        activityParentId,
       )
 
       return result
     } catch (error) {
       emitBackgroundImageAnalysisFailed()
       log('Query generation failed:', error)
+      if (isAbortError(error)) throw error
       return {
         changeNecessary: false,
         prompt: '',
+        failure: describeActivityError(error),
       }
     }
   }
 
-  async generateBackgroundImage(prompt: string): Promise<string> {
+  /** The image, or an empty one and why. */
+  async generateBackgroundImage(prompt: string): Promise<{ image: string; failure?: string }> {
     log('generateBackgroundImage called', { prompt })
     const profileId = this.imageSettings.backgroundProfileId
 
@@ -86,10 +93,11 @@ export class BackgroundImageService extends BaseAIService {
 
       log('Background image generated successfully')
 
-      return result.base64
+      return { image: result.base64 }
     } catch (error) {
       log('Background image generation failed:', error)
-      return ''
+      if (isAbortError(error)) throw error
+      return { image: '', failure: describeActivityError(error) }
     }
   }
 }

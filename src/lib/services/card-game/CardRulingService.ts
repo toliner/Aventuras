@@ -1,9 +1,9 @@
-import { BaseAIService } from '$lib/services/ai/BaseAIService'
-import { cardRulingSchema } from '$lib/services/ai/sdk/schemas/card-game'
-import type { CardCampaignState, CardRuling, CardRulingStyle } from '$lib/types'
-import { applyCardRuling, CardStateError } from './reducer'
-import { publicCardState } from './visibility'
-import { ContextBuilder } from '$lib/services/context/context-builder'
+import { BaseAIService } from '#lib/services/ai/BaseAIService.ts'
+import { cardRulingSchema } from '#lib/services/ai/sdk/schemas/card-game.ts'
+import type { CardCampaignState, CardRuling, CardRulingStyle } from '#lib/types/index.ts'
+import { applyCardRuling, CardStateError } from './reducer.ts'
+import { publicCardState } from './visibility.ts'
+import { ContextBuilder } from '#lib/services/context/context-builder.ts'
 
 export interface CardAdjudicationResult {
   ruling: CardRuling
@@ -18,7 +18,7 @@ export class CardRulingService extends BaseAIService {
   private async context(): Promise<ContextBuilder> {
     return this.storyId
       ? ContextBuilder.forStory(this.storyId)
-      : ContextBuilder.forPack('default-pack')
+      : ContextBuilder.forPackId('default-pack')
   }
 
   async adjudicate(

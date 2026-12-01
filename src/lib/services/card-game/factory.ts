@@ -1,4 +1,9 @@
-import type { CardCampaignState, CardDefinition, CardInstance, CardParticipant } from '$lib/types'
+import type {
+  CardCampaignState,
+  CardDefinition,
+  CardInstance,
+  CardParticipant,
+} from '#lib/types/index.ts'
 
 function shuffled<T>(values: T[]): T[] {
   const result = [...values]

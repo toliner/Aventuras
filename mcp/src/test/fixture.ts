@@ -28,7 +28,7 @@ function migrationDirectory(): string {
 function migrationFiles(directory: string): string[] {
   return readdirSync(directory)
     .filter((file) => file.endsWith('.sql'))
-    .sort()
+    .sort((left, right) => Number.parseInt(left, 10) - Number.parseInt(right, 10))
     .map((file) => join(directory, file))
 }
 
@@ -38,6 +38,7 @@ export function createMigratedDb(): MigratedDbFixture {
   const db = new Database(dbPath)
 
   try {
+    db.pragma('synchronous = OFF')
     for (const file of migrationFiles(migrationDirectory())) {
       db.exec(readFileSync(file, 'utf8'))
     }

@@ -1,9 +1,9 @@
 <script lang="ts">
-  import type { DiscoveryCard } from '$lib/services/discovery'
-  import { Download, Check, Eye } from 'lucide-svelte'
-  import { Card, CardContent } from '$lib/components/ui/card'
-  import { Badge } from '$lib/components/ui/badge'
-  import { Button } from '$lib/components/ui/button'
+  import type { DiscoveryCard } from '#lib/services/discovery/index.ts'
+  import { Download, Check, Eye } from '@lucide/svelte'
+  import { Card, CardContent } from '#lib/components/ui/card/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
 
   type NsfwMode = 'disable' | 'blur' | 'enable'
 
@@ -90,7 +90,7 @@
       <!-- Hover Actions (Only visible when NOT imported) -->
       {#if !isImported}
         <div
-          class="absolute inset-0 hidden items-center justify-center gap-2 bg-black/60 p-4 opacity-0 transition-opacity group-hover:opacity-100 sm:flex"
+          class="can-hover:flex absolute inset-0 hidden items-center justify-center gap-2 bg-black/60 p-4 opacity-0 transition-opacity group-hover:opacity-100"
         >
           <Button
             size="icon"

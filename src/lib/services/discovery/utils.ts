@@ -1,28 +1,30 @@
-import { fetch } from '@tauri-apps/plugin-http'
+import { httpFetch, loggedFetch } from '#lib/services/http/index.ts'
 
-export async function corsFetch(url: string, options?: RequestInit): Promise<Response> {
+interface CorsFetchOptions extends RequestInit {
+  /** Writes the request and response to the debug log under this service. Off unless given. */
+  debug?: { serviceId: string }
+}
+
+export async function corsFetch(url: string, options?: CorsFetchOptions): Promise<Response> {
   // Tauri's fetch implementation automatically bypasses CORS
   // We wrap it just in case we need to add global headers or error handling later
+  const { debug, ...init } = options ?? {}
+  const request = {
+    ...init,
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      ...init.headers,
+    },
+  }
   try {
-    const response = await fetch(url, {
-      ...options,
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        ...options?.headers,
-      },
-    })
-    return response
+    return debug
+      ? await loggedFetch(url, request, { serviceId: debug.serviceId, signal: init.signal })
+      : await httpFetch(url, request)
   } catch (error) {
     console.error('[Discovery] Fetch error:', error)
     throw error
   }
-}
-
-export function buildProxyUrl(url: string): string {
-  // For now, we rely on Tauri's native capability.
-  // If we were on web, we would use a proxy service here.
-  return url
 }
 
 export const GENERIC_ICON =

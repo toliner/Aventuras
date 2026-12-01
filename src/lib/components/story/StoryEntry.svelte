@@ -1,8 +1,24 @@
+<script lang="ts" module>
+  // Read once. The font-size setting scales `.story-text`, not the root, so this never changes,
+  // and the reader below runs on every resize tick.
+  let rootFontPx = 0
+
+  function remToPx(rem: number): number {
+    if (!rootFontPx) {
+      rootFontPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16
+    }
+    return rem * rootFontPx
+  }
+</script>
+
 <script lang="ts">
-  import type { StoryEntry, EmbeddedImage, TimeTracker } from '$lib/types'
-  import { story } from '$lib/stores/story.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { settings } from '$lib/stores/settings.svelte'
+  import type { Character, StoryEntry, EmbeddedImage, TimeTracker } from '#lib/types/index.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { cn } from '#lib/utils/cn.ts'
+  import { FEATURE_COLORS } from '#lib/components/shared/featureColors.ts'
+  import { normalizeImageDataUrl } from '#lib/utils/image.ts'
+  import { settings } from '#lib/stores/settings.svelte.ts'
   import {
     User,
     BookOpen,
@@ -13,44 +29,74 @@
     X,
     RefreshCw,
     RotateCcw,
+    Send,
     Loader2,
     GitBranch,
+    Anchor,
     Bookmark,
     Volume2,
     Image as ImageIcon,
-  } from 'lucide-svelte'
-  import { aiService } from '$lib/services/ai'
-  import { aiTTSService } from '$lib/services/ai/utils/TTSService'
-  import { parseMarkdown } from '$lib/utils/markdown'
-  import { sanitizeTextForTTS } from '$lib/utils/htmlSanitize'
+    Copy,
+    Clock,
+    Metronome,
+    MoreVertical,
+    MilestoneIcon,
+    CornerLeftUp,
+  } from '@lucide/svelte'
+  import { aiService } from '#lib/services/ai/index.ts'
+  import { aiTTSService } from '#lib/services/ai/utils/TTSService.ts'
+  import {
+    prepareTTSSegments,
+    resolveDialogueVoice,
+    resolveTTSSanitizeOptions,
+  } from '#lib/services/ai/utils/ttsText.ts'
+  import { parseMarkdown, parseStoryMarkdown } from '#lib/utils/markdown.ts'
+  import {
+    findPrecedingUserAction,
+    isGenerationErrorEntry,
+    trailingAction,
+  } from '#lib/utils/storyEntries.ts'
+  import { isSentinelAction } from '#lib/utils/sentinelActions.ts'
+  import { canCreateCheckpointAt, entryNumber } from '#lib/utils/storyNavigation.ts'
+  import { sanitizeTextForTTS } from '#lib/utils/htmlSanitize.ts'
   import {
     processStoryContent,
     processVisualProseStoryContent,
     getPlacedImageIds,
-  } from '$lib/services/image'
+  } from '#lib/services/image/index.ts'
   import {
     eventBus,
     type ImageReadyEvent,
     type ImageQueuedEvent,
     type ImageAnalysisFailedEvent,
     type TTSQueuedEvent,
-  } from '$lib/services/events'
-  import { inlineImageService, retryImageGeneration } from '$lib/services/ai/image'
-  import { database } from '$lib/services/database'
+  } from '#lib/services/events.ts'
+  import {
+    imageSetupMessage,
+    inlineImageService,
+    resolveStylePrompt,
+    retryImageGeneration,
+  } from '#lib/services/ai/image/index.ts'
+  import { database } from '#lib/services/database.ts'
   import { onMount } from 'svelte'
   import ReasoningBlock from './ReasoningBlock.svelte'
-  import { countTokens } from '$lib/services/tokenizer'
-  import { Button } from '$lib/components/ui/button'
-  import * as Popover from '$lib/components/ui/popover'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Input } from '$lib/components/ui/input'
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
-  import {
-    IMAGE_STUCK_THRESHOLD_MS,
-    DEFAULT_FALLBACK_STYLE_PROMPT,
-  } from '$lib/services/ai/image/constants'
-  import { SvelteSet } from 'svelte/reactivity'
-  import { escapeRegex, extractSentenceAt, expandRangeBidirectional } from '$lib/utils/text'
+  import ActivitySummary from './ActivitySummary.svelte'
+  import ActivityTimeline from './ActivityTimeline.svelte'
+  import { activity } from '#lib/stores/activity.svelte.ts'
+  import { formatDuration, turnDuration } from '#lib/services/activity/index.ts'
+  import { reportRenderError } from '#lib/utils/activityDisplay.ts'
+  import { countTokens } from '#lib/services/tokenizer.ts'
+  import { errMessage } from '#lib/utils/error.ts'
+  import { sameBranchScope } from '#lib/utils/branchScope.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import * as Popover from '#lib/components/ui/popover/index.ts'
+  import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import * as ResponsiveModal from '#lib/components/ui/responsive-modal/index.ts'
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity'
+  import { escapeHtml } from '#lib/utils/inlineImageParser.ts'
+  import { extractSentenceAt, expandRangeBidirectional } from '#lib/utils/text.ts'
+  import { storyImageMode } from '#lib/utils/image.ts'
 
   let { entry }: { entry: StoryEntry } = $props()
 
@@ -59,19 +105,41 @@
   const reasoningTokens = $derived(entry.reasoning ? countTokens(entry.reasoning) : 0)
 
   // Check if reasoning is enabled in API settings
-  const isReasoningEnabled = $derived(settings.apiSettings.reasoningEffort !== 'off')
+  const isReasoningEnabled = $derived(settings.apiSettings.reasoningEffort !== 'none')
 
   // TTS generation state
   let isGeneratingTTS = $state(false)
   let isPlayingTTS = $state(false)
 
-  // Check if this entry is an error entry (either tracked or detected by content)
-  const isErrorEntry = $derived(
-    entry.type === 'system' &&
-      (ui.lastGenerationError?.errorEntryId === entry.id ||
-        entry.content.toLowerCase().includes('generation failed') ||
-        entry.content.toLowerCase().includes('failed to generate') ||
-        entry.content.toLowerCase().includes('empty response')),
+  // Copy state
+  let isCopied = $state(false)
+  let copyTimeout: ReturnType<typeof setTimeout> | null = null
+
+  async function handleCopyContent() {
+    if (!entry.content) return
+
+    try {
+      await navigator.clipboard.writeText(entry.content)
+      isCopied = true
+      ui.showToast('Copied to clipboard', 'info', 2000)
+
+      if (copyTimeout) clearTimeout(copyTimeout)
+      copyTimeout = setTimeout(() => {
+        isCopied = false
+      }, 2000)
+    } catch (error) {
+      if (copyTimeout) clearTimeout(copyTimeout)
+      isCopied = false
+      console.error('[StoryEntry] Failed to copy content:', error)
+      ui.showToast('Failed to copy text', 'error')
+    }
+  }
+
+  // By its marker alone, not its text: rewording or translating the message cannot take its
+  // Retry away.
+  const isErrorEntry = $derived(isGenerationErrorEntry(entry))
+  const isCardCommit = $derived(
+    entry.type === 'system' && (entry.metadata?.source === 'card-game' || !!entry.cardGameState),
   )
 
   // Check if Visual Prose mode is enabled for this story
@@ -80,13 +148,43 @@
   // Generation info shown in the "info" popover (model/profile/effort/timestamp)
   const showInfo = $derived(entry.type === 'narration')
 
-  function formatStoryTime(time: TimeTracker | null | undefined): string {
+  // Only while this turn's record is still retained; an evicted one offers nothing rather
+  // than an empty panel. See RETAINED_TURNS.
+  const activityRecord = $derived(
+    // A system entry has one only when it took the place of a turn's narration: see rebindTurn.
+    settings.uiSettings.activityReporting !== 'off' &&
+      (entry.type === 'narration' || entry.type === 'system')
+      ? activity.recordFor(entry.id)
+      : null,
+  )
+  // Held in the store, keyed by entry: a choice made while the streaming entry was on screen
+  // has to survive this entry replacing it.
+  const showActivityRecord = $derived(!!activityRecord && activity.isReportVisible(entry.id))
+
+  // The duration chip and its fallback in Response info must never both be absent. The fallback
+  // renders in a portal outside the card, where a container query cannot reach, so one measured
+  // width decides both.
+  const ACTIVITY_CHIP_MIN_REM = 30
+  let cardRect = $state<DOMRectReadOnly>()
+  const activityChipFits = $derived.by(() => {
+    if (!cardRect) return true
+    return cardRect.width >= remToPx(ACTIVITY_CHIP_MIN_REM)
+  })
+
+  // An action is an instant and a system entry is not story, so neither has a span to show.
+  const showEntryMeta = $derived(
+    settings.uiSettings.showEntryNumberAndTime && entry.type === 'narration',
+  )
+
+  function compactStoryTime(time: TimeTracker | null | undefined): string {
     if (!time) return ''
     const parts: string[] = []
     // TimeTracker's fields are all required, but this data is persisted JSON: a story imported
     // from an older .avt can carry a partial tracker that the type system never sees.
-    if (time.years && time.years > 0) parts.push(`Y${time.years}`)
-    if (time.days && time.days > 0) parts.push(`D${time.days}`)
+    // Counted from one, as `formatStoryTime` and every other story-time surface reads them.
+    // A zero is the first year or day and is left out, so a same-day stamp is just the clock.
+    if (time.years && time.years > 0) parts.push(`Y${time.years + 1}`)
+    if (time.days && time.days > 0) parts.push(`D${time.days + 1}`)
     const hours = time.hours ?? 0
     const minutes = time.minutes ?? 0
     parts.push(`${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}`)
@@ -95,10 +193,10 @@
 
   const generationInfo = $derived.by(() => {
     const m = entry.metadata
-    // In-story time range for this message (start → end after time progression)
-    const start = formatStoryTime(m?.timeStart)
-    const end = formatStoryTime(m?.timeEnd)
-    const storyTime = start && end && start !== end ? `${start} → ${end}` : start || end || null
+    // Both ends always show: an equal pair is a zero-length entry, which is itself a finding.
+    const start = compactStoryTime(m?.timeStart) || 'not recorded'
+    const end = compactStoryTime(m?.timeEnd) || 'not recorded'
+    const storyTime = `${start} → ${end}`
     return {
       model: m?.model,
       profileName: m?.profileName,
@@ -120,23 +218,83 @@
   })
 
   // Check if retry is available for this entry
+  // One notion of busy for every affordance in this file, so none of them offers what the
+  // store will refuse. The lease, not just `isGenerating`: that flag is unset for the
+  // preparation before a turn and for the drain after Stop, and the store refuses across
+  // both. A retry restore rewrites the same entries a generation does, so it counts too.
+  const entriesLocked = $derived(
+    ui.isGenerating ||
+      ui.regeneratePending ||
+      story.isRetryInProgress ||
+      story.isGenerationLeaseHeld,
+  )
+
+  // The tracked failure counts only while its error entry ends this story and branch: it is held in
+  // memory and outlives a switch to another one.
+  const errorPending = $derived(
+    !!ui.lastGenerationError &&
+      story.entries[story.entries.length - 1]?.id === ui.lastGenerationError.errorEntryId,
+  )
+
+  // Branch as well as story: a snapshot taken elsewhere would be refused on restore, and
+  // offering it here hides the regenerate that does work on this branch. A trailing action holds
+  // the backup after a Stop, so a retry would answer it, not this narration.
+  const isLastEntry = $derived(story.entries[story.entries.length - 1]?.id === entry.id)
+  const canRetryErrorEntry = $derived(
+    story.storyMode !== 'card-game' ||
+      (isLastEntry && story.entries.at(-2)?.type === 'user_action'),
+  )
   const canRetry = $derived(
     isLatestNarration &&
+      (story.storyMode !== 'card-game' || isLastEntry) &&
+      !trailingAction(story.entries) &&
       ui.retryBackup &&
-      story.currentStory &&
-      ui.retryBackup.storyId === story.currentStory.id &&
-      !ui.isGenerating &&
-      !ui.lastGenerationError,
+      story.currentScope &&
+      sameBranchScope(ui.retryBackup, story.currentScope) &&
+      !entriesLocked &&
+      !errorPending,
   )
+
+  // Fallback regenerate: no matching retry backup exists, so there is no pre-generation
+  // snapshot to restore. Common rather than exceptional -- retry backups live in memory
+  // and do not survive an app restart or a story switch.
+  //
+  // Requires being the last entry outright, not just the last narration: with a trailing
+  // user_action the replacement would be appended below it while answering the prompt
+  // above it. `undoNarrationForRegenerate` enforces the same rule and throws, but the
+  // button should not offer what will be refused.
+  //
+  // findPrecedingUserAction is an O(n) scan of the whole story and this component is
+  // mounted once per entry, so it must stay behind the cheap guards -- evaluating it
+  // eagerly would make every mutation of story.entries an O(n^2) sweep across the list.
+  const canSimpleRegenerate = $derived(
+    isLatestNarration &&
+      isLastEntry &&
+      !canRetry &&
+      !entriesLocked &&
+      !errorPending &&
+      !!findPrecedingUserAction(story.entries, entry.id),
+  )
+
+  const canGenerate = $derived(trailingAction(story.entries)?.id === entry.id && !entriesLocked)
 
   /**
    * Dismiss/delete this error entry from the story.
    */
   async function handleDismissError() {
+    try {
+      await story.deleteEntry(entry.id)
+    } catch (error) {
+      // A branch forking from this entry refuses the delete; without this the button
+      // would simply do nothing.
+      ui.showToast(errMessage(error), 'error')
+      return
+    }
+    // Only once the entry is gone: a refused delete leaves it on screen, and clearing the
+    // tracked error would take its Retry away with it.
     if (ui.lastGenerationError?.errorEntryId === entry.id) {
       ui.clearGenerationError()
     }
-    await story.deleteEntry(entry.id)
   }
 
   /**
@@ -149,8 +307,8 @@
       isGenerating: ui.isGenerating,
     })
 
-    if (ui.isGenerating) {
-      console.log('[StoryEntry] Already generating, returning')
+    if (entriesLocked || isCardCommit || !canRetryErrorEntry) {
+      console.log('[StoryEntry] Cannot generate from this entry')
       return
     }
 
@@ -163,20 +321,7 @@
 
     // For legacy/untracked errors, find the previous user action and set up retry
     console.log('[StoryEntry] Legacy error, finding previous user action')
-    const entryIndex = story.entries.findIndex((e) => e.id === entry.id)
-    if (entryIndex <= 0) {
-      console.log('[StoryEntry] Entry not found or is first entry')
-      return
-    }
-
-    // Find the most recent user action before this error
-    let userActionEntry = null
-    for (let i = entryIndex - 1; i >= 0; i--) {
-      if (story.entries[i].type === 'user_action') {
-        userActionEntry = story.entries[i]
-        break
-      }
-    }
+    const userActionEntry = findPrecedingUserAction(story.entries, entry.id)
 
     if (!userActionEntry) {
       console.log('[StoryEntry] No user action found before error')
@@ -203,83 +348,92 @@
 
   let isEditing = $state(false)
   let editContent = $state('')
-  let isDeleting = $state(false)
-
   // Embedded images state
   let embeddedImages = $state<EmbeddedImage[]>([])
   let expandedImageId = $state<string | null>(null)
   let clickedElement = $state<HTMLElement | null>(null)
 
-  // Branching state
-  let isBranching = $state(false)
-  let branchName = $state('')
+  const hasEmbeddedImages = $derived(embeddedImages.length > 0)
+  const canGenerateStoryImages = $derived(
+    entry.type === 'narration' && storyImageMode(story.currentStory?.settings) === 'agentic',
+  )
+  const storyImagesLabel = $derived(
+    hasEmbeddedImages ? 'Images already generated' : 'Generate story images',
+  )
+  const ttsLabel = $derived(isPlayingTTS ? 'Stop narration' : 'Narrate')
+  const copyLabel = $derived(isCopied ? 'Copied!' : 'Copy message text')
 
   // Inline image edit state
 
-  // Timer for checking stuck images
+  // Clock for the stuck-image affordance, moved only when that affordance can change.
   let now = $state(Date.now())
-
-  onMount(() => {
-    const interval = setInterval(() => {
-      now = Date.now()
-    }, 1000)
-    return () => {
-      clearInterval(interval)
-    }
-  })
-
-  // Helper to get which branch a checkpoint belongs to (by checking its last entry's branchId)
-  function getCheckpointBranchId(checkpoint: {
-    entriesSnapshot: { id: string; branchId?: string | null }[]
-    lastEntryId: string
-  }): string | null {
-    const lastEntry = checkpoint.entriesSnapshot.find((e) => e.id === checkpoint.lastEntryId)
-    return lastEntry?.branchId ?? null
-  }
 
   // Check if this entry has an associated checkpoint (can be branched from)
   // Only show checkpoints that belong to the current branch to prevent incorrect branch lineage
   const currentBranchId = $derived(story.currentStory?.currentBranchId ?? null)
   const entryCheckpoint = $derived(
-    story.checkpoints.find(
-      (cp) => cp.lastEntryId === entry.id && getCheckpointBranchId(cp) === currentBranchId,
-    ),
+    story.checkpoints.find((cp) => cp.lastEntryId === entry.id && cp.branchId === currentBranchId),
   )
   const canBranch = $derived(!!entryCheckpoint)
 
-  // Handle creating a branch from this entry
-  async function handleCreateBranch() {
-    if (!branchName.trim()) return
-    if (!entryCheckpoint) {
-      alert('Cannot branch from this entry - no checkpoint available')
-      return
+  // Fork point marker: the entry the ACTIVE branch diverged from its parent at.
+  // Independent of entryCheckpoint above — that checkpoint belongs to the parent
+  // branch, so it is deliberately invisible from in here (see Branch.forkEntryId).
+  const activeBranch = $derived(
+    currentBranchId ? story.branches.find((b) => b.id === currentBranchId) : undefined,
+  )
+  // Main branch has no Branch record, so no divergence point
+  const isForkPoint = $derived(!!activeBranch && activeBranch.forkEntryId === entry.id)
+
+  // An inherited entry belongs to an ancestor branch: it is edited, deleted, branched from and
+  // checkpointed there, so here it only carries a marker that says so.
+  const ownerBranchName = $derived(
+    entry.branchId
+      ? (story.branches.find((b) => b.id === entry.branchId)?.name ?? 'a parent branch')
+      : 'Main',
+  )
+
+  // The activity report is rendered only while the entry shows its text: editing takes the
+  // content area, and the report gives way as the text does.
+  const showReport = $derived(showActivityRecord && !isEditing)
+
+  let adjustmentsOpen = $state(false)
+  /** Outlives the submenu by one tap: the click that closed it must not land on a live item. */
+  let menuLocked = $state(false)
+  let closingByTap = false
+
+  /** While the adjustments submenu is open, a touch anywhere else in the menu only closes it. */
+  function closeAdjustmentsFromOutside(event: PointerEvent) {
+    if (!menuLocked) return
+    if ((event.target as Element | null)?.closest('[data-adjustments-menu]')) return
+    event.preventDefault()
+    closingByTap = true
+    adjustmentsOpen = false
+    const gestureEnd = new AbortController()
+    const release = () => {
+      closingByTap = false
+      menuLocked = false
+      gestureEnd.abort()
     }
-    try {
-      await story.createBranchFromCheckpoint(branchName.trim(), entry.id, entryCheckpoint.id)
-      isBranching = false
-      branchName = ''
-    } catch (error) {
-      console.error('[StoryEntry] Failed to create branch:', error)
-      alert(error instanceof Error ? error.message : 'Failed to create branch')
-    }
+    window.addEventListener('click', release, { capture: true, signal: gestureEnd.signal })
+    window.addEventListener('pointercancel', release, { capture: true, signal: gestureEnd.signal })
   }
-
-  function cancelBranch() {
-    isBranching = false
-    branchName = ''
-  }
-
-  // Checkpoint creation state
-  let isCreatingCheckpoint = $state(false)
-  let checkpointName = $state('')
-
-  // Check if this is the latest entry (checkpoints can only be created at the latest entry)
   const isLatestEntry = $derived(
     story.entries.length > 0 && story.entries[story.entries.length - 1].id === entry.id,
   )
+  const isOwnedEntry = $derived(
+    (entry.branchId ?? null) === (story.currentStory?.currentBranchId ?? null),
+  )
 
-  // Can create checkpoint: latest entry, not a system entry, and no checkpoint exists yet
-  const canCreateCheckpoint = $derived(isLatestEntry && entry.type !== 'system' && !entryCheckpoint)
+  const canCreateCheckpoint = $derived(
+    canCreateCheckpointAt(entry, {
+      entries: story.entries,
+      checkpoints: story.checkpoints,
+      currentBranchId: story.currentStory?.currentBranchId ?? null,
+      tracking: settings.experimentalFeatures.stateTracking,
+      locked: entriesLocked,
+    }),
+  )
 
   // Is this the last user_action in the story? (used for the regeneration hint)
   const isLastUserAction = $derived(
@@ -287,37 +441,77 @@
   )
 
   // Show regeneration hint when editing the last user_action and retry is available
+  // Same scope check as `canRetry`: the two derive availability from one value and must not
+  // disagree about what makes it usable.
   const canSaveAndRegenerate = $derived(
     isLastUserAction &&
       !!ui.retryBackup &&
-      !!story.currentStory &&
-      ui.retryBackup.storyId === story.currentStory.id,
+      !!story.currentScope &&
+      sameBranchScope(ui.retryBackup, story.currentScope),
   )
 
-  async function handleCreateCheckpoint() {
-    if (!checkpointName.trim()) return
+  // Reads of this entry's images race each other: five callers fire the full load without
+  // awaiting it, and the single-row refreshes below run alongside them. Every read takes a
+  // ticket when it leaves, so an arriving snapshot can be told which rows were read after
+  // it and keep those instead of reinstating its own older copy — dropping the snapshot
+  // outright would leave the entry holding only the rows a refresh happened to bring in.
+  let readTicket = 0
+  let loadTicket = 0
+  let loadsInFlight = 0
+  const refreshedRows = new SvelteMap<string, { ticket: number; image: EmbeddedImage }>()
+
+  async function loadEmbeddedImages() {
+    if (entry.type !== 'narration') return
+    const ticket = ++readTicket
+    loadTicket = ticket
+    loadsInFlight++
     try {
-      await story.createCheckpoint(checkpointName.trim())
-      isCreatingCheckpoint = false
-      checkpointName = ''
-    } catch (error) {
-      console.error('[StoryEntry] Failed to create checkpoint:', error)
-      alert(error instanceof Error ? error.message : 'Failed to create checkpoint')
+      const loaded = await database.getEmbeddedImagesForEntry(entry.id)
+      if (loadTicket !== ticket) return
+
+      // What is left is newer than this snapshot; the rest is the snapshot's to supply.
+      for (const [id, row] of refreshedRows) {
+        if (row.ticket < ticket) refreshedRows.delete(id)
+      }
+
+      const merged = loaded.map((img) => refreshedRows.get(img.id)?.image ?? img)
+      const loadedIds = new Set(loaded.map((img) => img.id))
+      for (const [id, row] of refreshedRows) {
+        if (!loadedIds.has(id)) merged.push(row.image)
+      }
+      embeddedImages = merged
+    } catch (err) {
+      console.error('[StoryEntry] Failed to load embedded images:', err)
+    } finally {
+      loadsInFlight--
+      if (loadsInFlight === 0) refreshedRows.clear()
     }
   }
 
-  function cancelCheckpoint() {
-    isCreatingCheckpoint = false
-    checkpointName = ''
-  }
-
-  // Load embedded images for narration entries
-  async function loadEmbeddedImages() {
+  /**
+   * Refresh one image rather than the whole entry.
+   *
+   * A full reload pulls every image's base64 back through the IPC bridge, and a burst of
+   * four generations raises eight of these — the payload that `getEmbeddedImageMetaForStory`
+   * exists to keep off Android's heap.
+   */
+  async function refreshEmbeddedImage(imageId: string) {
     if (entry.type !== 'narration') return
+    const ticket = ++readTicket
     try {
-      embeddedImages = await database.getEmbeddedImagesForEntry(entry.id)
+      const image = await database.getEmbeddedImage(imageId)
+      if (!image || image.entryId !== entry.id) return
+
+      // Only a load that is still out needs to be told about this row; with none in
+      // flight the map would just hold a second copy of every payload.
+      if (loadsInFlight > 0) refreshedRows.set(imageId, { ticket, image })
+      const index = embeddedImages.findIndex((img) => img.id === imageId)
+      embeddedImages =
+        index === -1
+          ? [...embeddedImages, image]
+          : embeddedImages.map((img) => (img.id === imageId ? image : img))
     } catch (err) {
-      console.error('[StoryEntry] Failed to load embedded images:', err)
+      console.error('[StoryEntry] Failed to refresh embedded image:', err)
     }
   }
 
@@ -335,8 +529,16 @@
       referenceMode: story.currentStory.settings?.referenceMode ?? false,
     }
 
-    await inlineImageService.processNarrativeForInlineImages(context)
-    await loadEmbeddedImages()
+    try {
+      const queued = await inlineImageService.processNarrativeForInlineImages(context)
+      await loadEmbeddedImages()
+      if (queued === 0) {
+        ui.showToast('Nothing left to recreate for this entry', 'info')
+      }
+    } catch (err) {
+      console.error('[StoryEntry] Failed to recreate missing images:', err)
+      ui.showToast('Could not recreate the missing image', 'error')
+    }
   }
 
   // State for inline image view modal
@@ -617,15 +819,7 @@
 
   async function fetchCurrentStylePrompt(): Promise<string> {
     const styleId = settings.systemServicesSettings.imageGeneration.styleId
-    try {
-      const template = await database.getPackTemplate('default-pack', styleId)
-      if (template?.content) {
-        return template.content
-      }
-    } catch {
-      // Template not found, use fallback
-    }
-    return DEFAULT_FALLBACK_STYLE_PROMPT
+    return resolveStylePrompt(story.currentStory?.id, styleId)
   }
 
   // Open the image view/edit modal
@@ -771,10 +965,14 @@
 
     try {
       // Use centralized retry logic from ImageGenerationService
-      await retryImageGeneration(imageId, finalPrompt)
+      const missing = await retryImageGeneration(imageId, finalPrompt)
+      if (missing) ui.showToast(imageSetupMessage(missing), 'error')
 
       // Reload images to show updated state
       await loadEmbeddedImages()
+    } catch (error) {
+      console.error('[StoryEntry] Regenerate failed:', error)
+      ui.showToast(`Failed to regenerate image: ${errMessage(error)}`, 'error')
     } finally {
       // Remove from regenerating set
       const newSet = new SvelteSet(regeneratingImageIds)
@@ -785,9 +983,9 @@
 
   // Manage inline image display
   $effect(() => {
-    // Clean up any existing inline image displays
-    const existingDisplays = document.querySelectorAll('.inline-image-display')
-    existingDisplays.forEach((el) => el.remove())
+    // Scoped to this entry: a document-wide query would tear the open display out of
+    // every other entry while leaving their expandedImageId set.
+    storyTextContainer?.querySelectorAll('.inline-image-display').forEach((el) => el.remove())
 
     if (!expandedImageId || !clickedElement || !expandedImage) return
 
@@ -805,7 +1003,7 @@
       if (isRegenerating) {
         innerHtml += `
           <div class="inline-image-content-wrapper">
-            <img src="data:image/png;base64,${expandedImage.imageData}" alt="${expandedImage.sourceText}" class="inline-image-content regenerating-image" />
+            <img src="${normalizeImageDataUrl(expandedImage.imageData)}" alt="${escapeHtml(expandedImage.sourceText)}" class="inline-image-content regenerating-image" />
             <div class="regenerating-overlay">
               <div class="regenerating-content">
                 <svg class="regenerating-spinner" viewBox="0 0 50 50">
@@ -819,18 +1017,18 @@
         // Clickable image - opens modal
         innerHtml += `
           <div class="inline-image-content-wrapper clickable-image" data-image-id="${expandedImage.id}">
-            <img src="data:image/png;base64,${expandedImage.imageData}" alt="${expandedImage.sourceText}" class="inline-image-content" />
+            <img src="${normalizeImageDataUrl(expandedImage.imageData)}" alt="${escapeHtml(expandedImage.sourceText)}" class="inline-image-content" />
           </div>`
       }
     } else if (expandedImage.status === 'generating') {
-      const isStuck = now - expandedImage.createdAt > IMAGE_STUCK_THRESHOLD_MS
+      const isStuck = now - expandedImage.createdAt >= stuckThresholdMs
       innerHtml += `<div class="inline-image-placeholder generating">
         <div class="placeholder-spinner"></div>
         <span class="placeholder-status">Generating...</span>
         ${isStuck ? `<button class="inline-image-retry" data-image-id="${expandedImage.id}">Force Retry</button>` : ''}
       </div>`
     } else if (expandedImage.status === 'pending') {
-      const isStuck = now - expandedImage.createdAt > IMAGE_STUCK_THRESHOLD_MS
+      const isStuck = now - expandedImage.createdAt >= stuckThresholdMs
       innerHtml += `<div class="inline-image-placeholder pending">
         <div class="placeholder-icon">⏳</div>
         <span class="placeholder-status">Queued...</span>
@@ -892,19 +1090,95 @@
     expandedImageId ? embeddedImages.find((img) => img.id === expandedImageId) : null,
   )
 
+  /**
+   * How long an image may sit before the retry is offered: the wait the user set for a
+   * generation request, plus a margin. The image request aborts at `llmTimeoutMs` and
+   * records its own failure, so offering the retry at that exact mark races the abort and
+   * leaves two generations writing one record.
+   */
+  const IMAGE_STUCK_GRACE_MS = 30000
+  const stuckThresholdMs = $derived(settings.apiSettings.llmTimeoutMs + IMAGE_STUCK_GRACE_MS)
+
+  const unfinishedImages = $derived(
+    embeddedImages.filter((img) => img.status === 'pending' || img.status === 'generating'),
+  )
+
+  /**
+   * Images waiting long enough that the retry affordance is worth offering.
+   *
+   * An image being retried is excluded: the retry does not move `createdAt`, so the row
+   * would keep the button through its own second attempt and every click would start
+   * another generation over the same record.
+   */
+  const stuckImageIds = $derived(
+    new Set(
+      unfinishedImages
+        .filter(
+          (img) => now - img.createdAt >= stuckThresholdMs && !regeneratingImageIds.has(img.id),
+        )
+        .map((img) => img.id),
+    ),
+  )
+
+  /**
+   * A `<pic>` tag whose record is missing is only worth reporting once the entry has had
+   * time to write them: they are created after the entry itself, so for the first moments
+   * of a fresh narration every tag is legitimately without one.
+   */
+  const MISSING_RECORD_GRACE_MS = 5000
+
+  /**
+   * A tag left without a record because the entry already spent its per-message budget was
+   * skipped, not lost: the rescan refuses it for the same reason, so it is reported as a
+   * limit rather than offered a recovery that can only do nothing.
+   */
+  const overImageBudget = $derived(
+    (() => {
+      const maxImages = settings.systemServicesSettings.imageGeneration.maxImagesPerMessage ?? 3
+      return maxImages !== 0 && embeddedImages.length >= maxImages
+    })(),
+  )
+
+  const picOptions = $derived({
+    stuckIds: stuckImageIds,
+    offerMissingRecovery: now - entry.createdAt >= MISSING_RECORD_GRACE_MS,
+    overBudget: overImageBudget,
+  })
+
+  // `now` decides two things — which unfinished images are old enough to offer a retry,
+  // and whether a tag without a record counts as lost — and each crosses its line once.
+  // Wake for the nearest crossing rather than every second: one timer per entry with
+  // something outstanding, instead of one per entry forever. Reading `now` re-arms this
+  // for the crossing after the one it just served.
+  $effect(() => {
+    const deadlines = [
+      ...unfinishedImages.map((img) => img.createdAt + stuckThresholdMs - now),
+      entry.createdAt + MISSING_RECORD_GRACE_MS - now,
+    ].filter((remaining) => remaining > 0)
+    if (deadlines.length === 0) return
+
+    const timer = setTimeout(
+      () => {
+        now = Date.now()
+      },
+      Math.min(...deadlines),
+    )
+    return () => clearTimeout(timer)
+  })
+
   // Subscribe to ImageReady, ImageQueued, and TTS events
   onMount(() => {
     // Subscribe to ImageQueued events to reload images when new records are created during streaming
     const unsubImageQueued = eventBus.subscribe<ImageQueuedEvent>('ImageQueued', (event) => {
       if (event.entryId === entry.id) {
-        loadEmbeddedImages()
+        refreshEmbeddedImage(event.imageId)
       }
     })
 
     // Subscribe to ImageReady events to reload images when one completes
     const unsubImageReady = eventBus.subscribe<ImageReadyEvent>('ImageReady', (event) => {
       if (event.entryId === entry.id) {
-        loadEmbeddedImages()
+        refreshEmbeddedImage(event.imageId)
       }
     })
 
@@ -946,7 +1220,6 @@
     user_action: User,
     narration: BookOpen,
     system: Info,
-    retry: BookOpen,
   }
 
   const styles = $derived({
@@ -959,9 +1232,6 @@
     system: story.currentBgImage
       ? 'border-l-muted bg-muted/20 backdrop-blur-md italic text-muted-foreground'
       : 'border-l-muted bg-muted/30 italic text-muted-foreground',
-    retry: story.currentBgImage
-      ? 'border-l-amber-500 bg-amber-500/20 backdrop-blur-md'
-      : 'border-l-amber-500 bg-amber-500/10',
   })
 
   const Icon = $derived(icons[entry.type])
@@ -1017,26 +1287,35 @@
 
       // Use translated content if available, otherwise use original content
       const ttsContent = entry.translatedContent ?? entry.content
-      const textToNarrate = sanitizeTextForTTS(ttsContent, {
-        removeTags: ttsSettings.removeHtmlTags,
-        removeAllTagContent: ttsSettings.removeAllHtmlContent,
-        htmlTagsToRemoveContent: ttsSettings.htmlTagsToRemoveContent.replace(/\s+/g, '').split(','),
+
+      // Order matters: strip markup, then split into voices, then drop excluded
+      // characters. Excluding `"` is a legitimate way to silence the quote marks,
+      // and doing it before the split would erase the dialogue boundaries instead.
+      const textToNarrate = sanitizeTextForTTS(
+        ttsContent,
+        resolveTTSSanitizeOptions(ttsSettings, visualProseMode),
+      )
+
+      const segments = prepareTTSSegments(textToNarrate, {
+        narratorVoice: ttsSettings.voice,
+        dialogueVoice: resolveDialogueVoice(ttsSettings),
+        excludedCharacters: ttsSettings.excludedCharacters,
       })
 
-      // Remove excluded characters after HTML cleanup
-      const excludedCharArray = ttsSettings.excludedCharacters.replace(/\s+/g, '').split(',')
-      const hasExcludedChars = excludedCharArray.some(Boolean)
-      const finalNarrationText = hasExcludedChars
-        ? textToNarrate.replace(
-            new RegExp(`[${excludedCharArray.filter(Boolean).map(escapeRegex).join('')}]`, 'g'),
-            '',
-          )
-        : textToNarrate
+      // Say so rather than doing nothing: the usual cause is an excluded-characters
+      // list that happens to cover the whole entry, and a play button that silently
+      // does nothing gives the user nothing to act on.
+      if (segments.length === 0) {
+        alert(
+          'Nothing to read aloud in this entry — check the excluded characters in TTS settings.',
+        )
+        return
+      }
 
       isPlayingTTS = true
       isGeneratingTTS = false
 
-      await aiTTSService.generateAndPlay(finalNarrationText)
+      await aiTTSService.generateAndPlay(segments)
 
       isPlayingTTS = false
     } catch (error) {
@@ -1053,20 +1332,40 @@
 
   async function handleGenerateStoryImages() {
     if (!story.currentStory || isGeneratingStoryImages) return
+    const scope = story.currentScope
+    if (!scope) return
     isGeneratingStoryImages = true
     try {
+      const precedingAction = findPrecedingUserAction(story.entries, entry.id)
+      const chatHistory = story.visibleEntries
+        .filter(
+          (previous) =>
+            previous.position < entry.position &&
+            (previous.type === 'user_action' || previous.type === 'narration') &&
+            !isSentinelAction(previous),
+        )
+        .map(
+          (previous) =>
+            `${previous.type === 'user_action' ? 'USER' : 'ASSISTANT'}:\n${previous.content}`,
+        )
+        .join('\n\n')
       const context = {
         storyId: story.currentStory.id,
         entryId: entry.id,
         narrativeResponse: entry.content,
-        userAction: '',
+        userAction:
+          precedingAction && !isSentinelAction(precedingAction) ? precedingAction.content : '',
+        chatHistory,
         presentCharacters: story.characters,
         referenceMode: story.currentStory.settings?.referenceMode ?? false,
         translatedNarrative: entry.translatedContent ?? undefined,
-        imageGenerationMode: story.currentStory.settings?.imageGenerationMode,
-        allCharacters: story.characters,
+        imageGenerationMode: storyImageMode(story.currentStory.settings),
+        branchId: scope.branchId,
+        getCharacters: () => story.characters,
         imageSettings: settings.systemServicesSettings.imageGeneration,
         getImageProfile: (id: string) => settings.getImageProfile(id),
+        onPortraitGenerated: (character: Character, portrait: string) =>
+          story.saveGeneratedPortrait(scope, character, portrait),
       }
       await aiService.generateImagesForNarrative(context)
     } catch (error) {
@@ -1080,17 +1379,6 @@
   function cancelEdit() {
     isEditing = false
     editContent = ''
-  }
-
-  async function confirmDelete() {
-    try {
-      await story.deleteEntry(entry.id)
-      isDeleting = false
-    } catch (error) {
-      console.error('[StoryEntry] Failed to delete entry:', error)
-      alert(error instanceof Error ? error.message : 'Failed to delete entry')
-      isDeleting = false
-    }
   }
 
   function handleKeydown(event: KeyboardEvent) {
@@ -1109,7 +1397,8 @@
 </script>
 
 <div
-  class="group border-border rounded-lg border border-l-4 px-4 pt-3 pb-4 shadow-sm {styles[
+  bind:contentRect={cardRect}
+  class="group border-border @container rounded-lg border border-l-4 px-4 pt-3 pb-4 shadow-sm {styles[
     entry.type
   ]}"
 >
@@ -1120,11 +1409,11 @@
       <span class="user-action text-primary text-sm font-semibold tracking-wide">You</span>
     {:else if entry.type === 'system'}
       <div class="text-muted-foreground flex items-center gap-1.5">
-        <Icon class="h-4 w-4 shrink-0 translate-y-px" />
+        <Icon class="h-4 w-4 shrink-0" />
         <span class="text-xs font-medium tracking-wider uppercase">System</span>
       </div>
     {:else}
-      <Icon class="text-muted-foreground h-4 w-4 shrink-0 translate-y-px" />
+      <Icon class="text-muted-foreground h-4 w-4 shrink-0" />
     {/if}
 
     <!-- Reasoning toggle (inline icon in header) - only show if reasoning is enabled -->
@@ -1137,8 +1426,12 @@
       />
     {/if}
 
-    <!-- Token count badge (shows 0 if no tokens) -->
-    <span class="bg-muted rounded px-1.5 py-0.5 text-[11px] tabular-nums">
+    <!-- Token count badge (shows 0 if no tokens). Hidden on a narrow card, where the toolbar
+         needs the width. Narration entries keep it under "Response info" in the overflow menu;
+         on any other entry type it is not shown there at all. -->
+    <span
+      class="bg-muted hidden rounded px-1.5 py-0.5 text-[11px] tabular-nums @min-[28rem]:inline"
+    >
       {#if isReasoningEnabled && reasoningTokens > 0}
         <span class="text-muted-foreground">{reasoningTokens}r</span>
         <span class="text-muted-foreground/50 mx-0.5">+</span>
@@ -1147,12 +1440,156 @@
       <span class="text-muted-foreground ml-0.5">tokens</span>
     </span>
 
+    <!-- How long the turn took, opening its timeline. Below ACTIVITY_CHIP_MIN_REM, Response info
+         and then the overflow menu carry the toggle instead. -->
+    {#if activityRecord && activityChipFits}
+      <button
+        type="button"
+        class="bg-muted text-muted-foreground hover:text-foreground rounded px-1.5 py-0.5 text-[11px] tabular-nums transition-colors"
+        aria-pressed={showActivityRecord}
+        title={showActivityRecord ? 'Hide generation activity' : 'Show generation activity'}
+        onclick={() => activity.setReportVisible(entry.id, !showActivityRecord)}
+      >
+        {formatDuration(turnDuration(activityRecord, activityRecord.endedAt ?? activity.now))}
+      </button>
+    {/if}
+
+    <!-- Stays at every width; the chips after it give way instead. -->
+    {#if showEntryMeta}
+      <div class="flex shrink-0 items-center gap-1 text-[12px] leading-4 tabular-nums">
+        <MilestoneIcon class="text-muted-foreground h-4 w-4 shrink-0" />
+        <span class="text-foreground">{entryNumber(entry)}</span>
+      </div>
+    {/if}
+
+    <!-- Drops to its own row below 41rem: it is the widest thing on the row. -->
+    {#if showEntryMeta}
+      <div class="hidden @min-[41rem]:flex">
+        {@render storyTimeChip()}
+      </div>
+    {/if}
+
     <!-- Spacer to push buttons to the right -->
     <div class="flex-1"></div>
 
+    <!-- Lineage marker: the fork point, or any other entry inherited from an ancestor branch.
+         Outside the toolbar guard below, so it survives on system entries. Matches the toolbar's
+         h-7 w-7 slot so it lines up with "Branch from here". Muted rather than accent-coloured:
+         --color-accent-500 is the exact amber of the "Branch from here" button in some themes
+         (fantasy, royal), and both can land on the same entry when a branch's fork entry is
+         still its latest entry. A popover rather than a title, so a tap explains it on a phone. -->
+    {#if isForkPoint || !isOwnedEntry}
+      <!-- Opens on hover after a delay like a native tooltip, and on a tap where there is no hover. -->
+      <Popover.Root>
+        <Popover.Trigger openOnHover openDelay={500}>
+          {#snippet child({ props })}
+            <button
+              {...props}
+              class="text-muted-foreground hover:text-foreground flex h-7 w-7 shrink-0 items-center justify-center"
+              aria-label={isForkPoint ? 'Where this branch starts' : 'Inherited entry'}
+            >
+              {#if isForkPoint}
+                <GitBranch class="h-4 w-4" />
+              {:else}
+                <CornerLeftUp class="h-4 w-4" />
+              {/if}
+            </button>
+          {/snippet}
+        </Popover.Trigger>
+        <!-- Dark on light, as the native tooltips beside it are. -->
+        <!-- No focus moves: focusing the trigger again on close scrolls the story to it. -->
+        <Popover.Content
+          class="w-60 rounded-sm border-neutral-300 bg-white px-2 py-1.5 text-xs text-neutral-900 shadow-md"
+          align="end"
+          onOpenAutoFocus={(e: Event) => e.preventDefault()}
+          onCloseAutoFocus={(e: Event) => e.preventDefault()}
+        >
+          {#if isForkPoint}
+            Branch “{activeBranch?.name}” starts here.
+          {/if}
+          This entry is inherited from the branch “{ownerBranchName}”.
+        </Popover.Content>
+      </Popover.Root>
+    {/if}
+
     <!-- Right side: Action buttons toolbar (always visible on mobile, hover-only on desktop) -->
-    {#if !isEditing && !isDeleting && !isBranching && !isCreatingCheckpoint && entry.type !== 'system'}
-      <div class="flex items-center gap-0.5">
+    {#if !isEditing && entry.type !== 'system'}
+      <!-- -ml-2 cancels the row's gap, so the leftmost icon keeps the same rhythm as its neighbours. -->
+      <div class="-ml-2 flex shrink-0 items-center gap-0.5">
+        {#snippet copyIcon()}
+          {#if isCopied}
+            <Check class="h-4 w-4 text-green-700 dark:text-green-500" />
+          {:else}
+            <Copy class="h-4 w-4" />
+          {/if}
+        {/snippet}
+        {#snippet responseInfoRows()}
+          <dl class="space-y-1.5">
+            {#if isReasoningEnabled && reasoningTokens > 0}
+              <div class="flex justify-between gap-3">
+                <dt class="text-muted-foreground shrink-0">Reasoning tokens</dt>
+                <dd class="text-right">{reasoningTokens}</dd>
+              </div>
+            {/if}
+            <div class="flex justify-between gap-3">
+              <dt class="text-muted-foreground shrink-0">Content tokens</dt>
+              <dd class="text-right">{contentTokens}</dd>
+            </div>
+            <div class="flex justify-between gap-3">
+              <dt class="text-muted-foreground shrink-0">Story time</dt>
+              <dd class="text-right">{generationInfo.storyTime}</dd>
+            </div>
+            {#if generationInfo.model}
+              <div class="flex justify-between gap-3">
+                <dt class="text-muted-foreground shrink-0">Model</dt>
+                <dd class="text-right break-all">{generationInfo.model}</dd>
+              </div>
+            {/if}
+            {#if generationInfo.profileName}
+              <div class="flex justify-between gap-3">
+                <dt class="text-muted-foreground shrink-0">Profile</dt>
+                <dd class="text-right break-all">{generationInfo.profileName}</dd>
+              </div>
+            {/if}
+            {#if generationInfo.reasoningEffort}
+              <div class="flex justify-between gap-3">
+                <dt class="text-muted-foreground shrink-0">Thinking</dt>
+                <dd class="text-right">{generationInfo.reasoningEffort}</dd>
+              </div>
+            {/if}
+            {#if generationInfo.temperature !== undefined}
+              <div class="flex justify-between gap-3">
+                <dt class="text-muted-foreground shrink-0">Temperature</dt>
+                <dd class="text-right">{generationInfo.temperature}</dd>
+              </div>
+            {/if}
+            {#if generationInfo.duration}
+              <div class="flex justify-between gap-3">
+                <dt class="text-muted-foreground shrink-0">Duration</dt>
+                <dd class="text-right">{generationInfo.duration}</dd>
+              </div>
+            {/if}
+            <div class="flex justify-between gap-3">
+              <dt class="text-muted-foreground shrink-0">Generated at</dt>
+              <dd class="text-right">{generationInfo.timestamp}</dd>
+            </div>
+            {#if !generationInfo.model}
+              <p class="text-muted-foreground pt-1">
+                Model details were not recorded for this response.
+              </p>
+            {/if}
+          </dl>
+        {/snippet}
+        {#snippet entryNumberRow()}
+          <!-- Where the entry sits in the story, not how it was generated — so it stays outside
+               the Response info block at both sizes rather than becoming a row in it. -->
+          <div class="flex justify-between gap-3">
+            <span class="text-muted-foreground shrink-0">Entry number</span>
+            <span class="text-foreground text-right font-medium tabular-nums"
+              >{entryNumber(entry)}</span
+            >
+          </div>
+        {/snippet}
         {#if showInfo}
           <Popover.Root>
             <Popover.Trigger>
@@ -1160,7 +1597,7 @@
                 <Button
                   variant="text"
                   size="icon"
-                  class="text-muted-foreground hover:text-foreground h-7 w-7"
+                  class="text-muted-foreground hover:text-foreground hidden h-7 w-7 @min-[23rem]:flex"
                   title="Response info"
                   {...props}
                 >
@@ -1169,54 +1606,25 @@
               {/snippet}
             </Popover.Trigger>
             <Popover.Content class="w-64 p-3 text-xs" align="end">
-              <p class="text-foreground mb-2 text-sm font-medium">Response info</p>
-              <dl class="space-y-1.5">
-                {#if generationInfo.storyTime}
-                  <div class="flex justify-between gap-3">
-                    <dt class="text-muted-foreground shrink-0">Story time</dt>
-                    <dd class="text-right">{generationInfo.storyTime}</dd>
-                  </div>
-                {/if}
-                {#if generationInfo.model}
-                  <div class="flex justify-between gap-3">
-                    <dt class="text-muted-foreground shrink-0">Model</dt>
-                    <dd class="text-right break-all">{generationInfo.model}</dd>
-                  </div>
-                {/if}
-                {#if generationInfo.profileName}
-                  <div class="flex justify-between gap-3">
-                    <dt class="text-muted-foreground shrink-0">Profile</dt>
-                    <dd class="text-right break-all">{generationInfo.profileName}</dd>
-                  </div>
-                {/if}
-                {#if generationInfo.reasoningEffort}
-                  <div class="flex justify-between gap-3">
-                    <dt class="text-muted-foreground shrink-0">Thinking</dt>
-                    <dd class="text-right">{generationInfo.reasoningEffort}</dd>
-                  </div>
-                {/if}
-                {#if generationInfo.temperature !== undefined}
-                  <div class="flex justify-between gap-3">
-                    <dt class="text-muted-foreground shrink-0">Temperature</dt>
-                    <dd class="text-right">{generationInfo.temperature}</dd>
-                  </div>
-                {/if}
-                {#if generationInfo.duration}
-                  <div class="flex justify-between gap-3">
-                    <dt class="text-muted-foreground shrink-0">Duration</dt>
-                    <dd class="text-right">{generationInfo.duration}</dd>
-                  </div>
-                {/if}
-                <div class="flex justify-between gap-3">
-                  <dt class="text-muted-foreground shrink-0">Generated at</dt>
-                  <dd class="text-right">{generationInfo.timestamp}</dd>
+              <!-- Action above the info, as in the overflow menu; only once the chip has gone. -->
+              {#if activityRecord && !activityChipFits}
+                <div class="border-border mb-2 border-b pb-2">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    class="h-7 w-full justify-start gap-2 px-2 text-xs"
+                    onclick={() => activity.setReportVisible(entry.id, !showActivityRecord)}
+                  >
+                    <Clock class="h-3.5 w-3.5" />
+                    {showActivityRecord ? 'Hide' : 'Show'} generation activity
+                  </Button>
                 </div>
-                {#if !generationInfo.model}
-                  <p class="text-muted-foreground pt-1">
-                    Model details were not recorded for this response.
-                  </p>
-                {/if}
-              </dl>
+              {/if}
+              <div class="border-border mb-2 border-b pb-2">
+                {@render entryNumberRow()}
+              </div>
+              <p class="text-foreground mb-2 text-sm font-medium">Response info</p>
+              {@render responseInfoRows()}
             </Popover.Content>
           </Popover.Root>
         {/if}
@@ -1224,19 +1632,58 @@
           <Button
             variant="text"
             size="icon"
-            onclick={() => ui.triggerRetryLastMessage()}
-            class="h-7 w-7 text-amber-500 hover:text-amber-600"
+            onclick={() => ui.requestRegenerate({ entryId: entry.id, retry: true })}
+            class={cn(
+              'size-7',
+              FEATURE_COLORS.regenerate.text,
+              FEATURE_COLORS.regenerate.hoverText,
+            )}
             title="Generate a different response"
           >
             <RotateCcw class="h-4 w-4" />
+          </Button>
+        {:else if canSimpleRegenerate}
+          <Button
+            variant="text"
+            size="icon"
+            onclick={() => ui.requestRegenerate({ entryId: entry.id, retry: false })}
+            class={cn(
+              'size-7',
+              FEATURE_COLORS.regenerate.text,
+              FEATURE_COLORS.regenerate.hoverText,
+            )}
+            title="Generate a different response"
+          >
+            <RotateCcw class="h-4 w-4" />
+          </Button>
+        {:else if canGenerate}
+          <Button
+            variant="text"
+            size="icon"
+            onclick={() => void ui.triggerGenerateFromAction(entry.id)}
+            disabled={settings.hasGenerationConfigIssues}
+            class={cn(
+              'size-7',
+              FEATURE_COLORS.regenerate.text,
+              FEATURE_COLORS.regenerate.hoverText,
+            )}
+            title={settings.hasGenerationConfigIssues
+              ? 'AI configuration incomplete — check Settings'
+              : 'Generate a response'}
+          >
+            <Send class="h-4 w-4" />
           </Button>
         {/if}
         {#if canBranch}
           <Button
             variant="text"
             size="icon"
-            onclick={() => (isBranching = true)}
-            class="h-7 w-7 text-amber-500 hover:text-amber-600"
+            onclick={() => ui.requestBranchFrom(entryCheckpoint?.id ?? null)}
+            class={cn(
+              'hidden size-7 @min-[23rem]:flex',
+              FEATURE_COLORS.branch.text,
+              FEATURE_COLORS.branch.hoverText,
+            )}
             title="Branch from here"
           >
             <GitBranch class="h-4 w-4" />
@@ -1246,12 +1693,41 @@
           <Button
             variant="text"
             size="icon"
-            onclick={() => (isCreatingCheckpoint = true)}
-            class="h-7 w-7 text-blue-500 hover:text-blue-600"
+            onclick={() => ui.requestCheckpointForm(entry.id)}
+            class={cn(
+              'hidden h-7 w-7 @min-[23rem]:flex',
+              // Accent only where a checkpoint is the usual next step: at the latest entry.
+              isLatestEntry
+                ? cn(FEATURE_COLORS.checkpoint.text, FEATURE_COLORS.checkpoint.hoverText)
+                : 'text-muted-foreground hover:text-foreground',
+            )}
             title="Create checkpoint"
           >
             <Bookmark class="h-4 w-4" />
           </Button>
+        {/if}
+        <!-- Both ways of moving this entry in time, under one control. -->
+        {#if entry.type !== 'user_action'}
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger>
+              {#snippet child({ props })}
+                <Button
+                  {...props}
+                  variant="text"
+                  size="icon"
+                  class="hidden h-7 w-7 @min-[23rem]:flex {story.timeAnchorFor(entry.id)
+                    ? 'text-amber-700 hover:text-amber-800 dark:text-amber-500 dark:hover:text-amber-600'
+                    : 'text-muted-foreground hover:text-foreground'}"
+                  title="Timeline adjustments"
+                >
+                  <Metronome class="h-4 w-4" />
+                </Button>
+              {/snippet}
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Content align="end">
+              {@render timelineAdjustments()}
+            </DropdownMenu.Content>
+          </DropdownMenu.Root>
         {/if}
         <Button
           variant="text"
@@ -1259,24 +1735,24 @@
           onclick={handleTTSToggle}
           disabled={isGeneratingTTS}
           class="text-muted-foreground hover:text-foreground h-7 w-7"
-          title={isPlayingTTS ? 'Stop narration' : 'Narrate'}
+          title={ttsLabel}
         >
           {#if isGeneratingTTS}
             <Loader2 class="h-4 w-4 animate-spin" />
           {:else if isPlayingTTS}
-            <X class="h-4 w-4 text-red-500" />
+            <X class="h-4 w-4 text-red-700 dark:text-red-500" />
           {:else}
             <Volume2 class="h-4 w-4" />
           {/if}
         </Button>
-        {#if entry.type === 'narration' && story.currentStory?.settings?.imageGenerationMode === 'agentic'}
+        {#if canGenerateStoryImages}
           <Button
             variant="text"
             size="icon"
             onclick={handleGenerateStoryImages}
-            disabled={ui.isGenerating || isGeneratingStoryImages || embeddedImages.length > 0}
-            class="text-muted-foreground hover:text-foreground h-7 w-7"
-            title={embeddedImages.length > 0 ? 'Images already generated' : 'Generate story images'}
+            disabled={ui.isGenerating || isGeneratingStoryImages || hasEmbeddedImages}
+            class="text-muted-foreground hover:text-foreground hidden h-7 w-7 @min-[23rem]:flex"
+            title={storyImagesLabel}
           >
             {#if isGeneratingStoryImages}
               <Loader2 class="h-4 w-4 animate-spin" />
@@ -1288,26 +1764,203 @@
         <Button
           variant="text"
           size="icon"
-          onclick={startEdit}
-          disabled={ui.isGenerating}
-          class="text-muted-foreground hover:text-foreground h-7 w-7"
-          title={ui.isGenerating ? 'Cannot edit during generation' : 'Edit'}
+          onclick={handleCopyContent}
+          class="text-muted-foreground hover:text-foreground hidden h-7 w-7 @min-[23rem]:flex"
+          title={copyLabel}
+          aria-label={isCopied ? 'Message copied' : copyLabel}
         >
-          <Pencil class="h-4 w-4" />
+          {@render copyIcon()}
         </Button>
-        <Button
-          variant="text"
-          size="icon"
-          onclick={() => (isDeleting = true)}
-          disabled={ui.isGenerating}
-          class="text-muted-foreground h-7 w-7 hover:text-red-500"
-          title={ui.isGenerating ? 'Cannot delete during generation' : 'Delete'}
+        {@render editDeleteButtons()}
+        <DropdownMenu.Root
+          onOpenChange={(isOpen) => {
+            if (!isOpen) adjustmentsOpen = menuLocked = false
+          }}
         >
-          <Trash2 class="h-4 w-4" />
-        </Button>
+          <DropdownMenu.Trigger>
+            {#snippet child({ props })}
+              <Button
+                variant="text"
+                size="icon"
+                class="text-muted-foreground hover:text-foreground h-7 w-7 @min-[23rem]:hidden"
+                title="More actions"
+                aria-label="More actions"
+                {...props}
+              >
+                <MoreVertical class="h-4 w-4" />
+              </Button>
+            {/snippet}
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Content
+            align="end"
+            class="max-h-[70vh] overflow-y-auto {menuLocked
+              ? '[&_[role=menuitem]:not([data-adjustments-menu]_*)]:pointer-events-none'
+              : ''}"
+            onpointerdown={closeAdjustmentsFromOutside}
+          >
+            {#if canBranch}
+              <DropdownMenu.Item onclick={() => ui.requestBranchFrom(entryCheckpoint?.id ?? null)}>
+                <GitBranch class="h-4 w-4" />
+                Branch from here
+              </DropdownMenu.Item>
+            {/if}
+            {#if canCreateCheckpoint}
+              <DropdownMenu.Item onclick={() => ui.requestCheckpointForm(entry.id)}>
+                <Bookmark class="h-4 w-4" />
+                Create checkpoint
+              </DropdownMenu.Item>
+            {/if}
+            <!-- Opens downward: this menu hugs the card's right edge, so a submenu opening
+                   beside it leaves a phone. -->
+            {#if entry.type !== 'user_action'}
+              <DropdownMenu.Sub
+                bind:open={adjustmentsOpen}
+                onOpenChange={(isOpen) => {
+                  if (isOpen || !closingByTap) menuLocked = isOpen
+                }}
+              >
+                <DropdownMenu.SubTrigger>
+                  <Metronome class="h-4 w-4" />
+                  Timeline adjustments
+                </DropdownMenu.SubTrigger>
+                <DropdownMenu.SubContent
+                  data-adjustments-menu
+                  side="bottom"
+                  align="end"
+                  class="border-[color-mix(in_oklab,var(--border),var(--foreground)_30%)] bg-[color-mix(in_oklab,var(--popover),var(--foreground)_6%)]"
+                >
+                  {@render timelineAdjustments()}
+                </DropdownMenu.SubContent>
+              </DropdownMenu.Sub>
+            {/if}
+            <!-- Static label and icon: selecting an item closes the menu, so the "Copied!"
+                 state would never be on screen. The toast is the feedback here. -->
+            <DropdownMenu.Item onclick={handleCopyContent}>
+              <Copy class="h-4 w-4" />
+              Copy message text
+            </DropdownMenu.Item>
+            {#if canGenerateStoryImages}
+              <DropdownMenu.Item
+                onclick={handleGenerateStoryImages}
+                disabled={ui.isGenerating || isGeneratingStoryImages || hasEmbeddedImages}
+              >
+                {#if isGeneratingStoryImages}
+                  <Loader2 class="h-4 w-4 animate-spin" />
+                {:else}
+                  <ImageIcon class="h-4 w-4" />
+                {/if}
+                {storyImagesLabel}
+              </DropdownMenu.Item>
+            {/if}
+            {#if activityRecord}
+              <DropdownMenu.Item
+                onclick={() => activity.setReportVisible(entry.id, !showActivityRecord)}
+              >
+                <Clock class="h-4 w-4" />
+                {showActivityRecord ? 'Hide' : 'Show'} generation activity
+              </DropdownMenu.Item>
+            {/if}
+            <!-- Rendered inline rather than behind an item: selecting an item closes the
+                 menu, which would unmount any popover anchored to it. -->
+            {#if showInfo}
+              <DropdownMenu.Separator />
+              <div class="w-56 px-2 pb-1.5 text-xs">
+                {@render entryNumberRow()}
+              </div>
+              <DropdownMenu.Group>
+                <DropdownMenu.GroupHeading class="px-2 py-1.5 text-sm font-medium">
+                  Response info
+                </DropdownMenu.GroupHeading>
+                <div class="w-56 px-2 pb-1.5 text-xs">
+                  {@render responseInfoRows()}
+                </div>
+              </DropdownMenu.Group>
+            {/if}
+          </DropdownMenu.Content>
+        </DropdownMenu.Root>
+      </div>
+    {:else if !isEditing && entry.type === 'system' && !isErrorEntry}
+      <!-- Any other system entry: regenerate (as the last entry, answering the action before it),
+           edit and delete. -->
+      <div class="-ml-2 flex shrink-0 items-center gap-0.5">
+        {#if isLastEntry && !isCardCommit && canRetryErrorEntry && findPrecedingUserAction(story.entries, entry.id)}
+          <Button
+            variant="text"
+            size="icon"
+            onclick={handleRetryFromEntry}
+            disabled={entriesLocked}
+            class={cn(
+              'size-7',
+              FEATURE_COLORS.regenerate.text,
+              FEATURE_COLORS.regenerate.hoverText,
+            )}
+            title="Generate a response in its place"
+          >
+            <RotateCcw class="h-4 w-4" />
+          </Button>
+        {/if}
+        {@render editDeleteButtons()}
       </div>
     {/if}
   </div>
+
+  {#snippet editDeleteButtons()}
+    {#if isOwnedEntry}
+      <Button
+        variant="text"
+        size="icon"
+        onclick={startEdit}
+        disabled={entriesLocked}
+        class="text-muted-foreground hover:text-foreground h-7 w-7"
+        title={entriesLocked ? 'Cannot edit during generation or retry' : 'Edit'}
+      >
+        <Pencil class="h-4 w-4" />
+      </Button>
+      <Button
+        variant="text"
+        size="icon"
+        onclick={() => ui.requestEntryDelete(entry.id)}
+        disabled={entriesLocked}
+        class={cn('text-muted-foreground size-7', FEATURE_COLORS.delete.revealText)}
+        title={entriesLocked ? 'Cannot delete during generation or retry' : 'Delete'}
+      >
+        <Trash2 class="h-4 w-4" />
+      </Button>
+    {/if}
+  {/snippet}
+
+  {#snippet storyTimeChip()}
+    <div class="flex items-center gap-1 text-right text-[12px] leading-4 tabular-nums">
+      <Clock class="text-muted-foreground h-4 w-4 shrink-0" />
+      <span class="text-foreground">{generationInfo.storyTime}</span>
+    </div>
+  {/snippet}
+
+  <!-- A fault rendering the report must not take the narration with it. -->
+  {#if showReport || showEntryMeta}
+    <div class="mb-2 flex items-center gap-2 {showReport ? '' : '@min-[41rem]:hidden'}">
+      {#if showReport && activityRecord}
+        <div class="min-w-0 flex-1">
+          <svelte:boundary onerror={reportRenderError}>
+            <ActivitySummary turn={activityRecord} />
+          </svelte:boundary>
+        </div>
+      {/if}
+      {#if showEntryMeta}
+        <div class="ml-auto shrink-0 @min-[41rem]:hidden">
+          {@render storyTimeChip()}
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  {#if showReport && activityRecord && activity.isTreeExpanded(activityRecord)}
+    <div class="mb-2">
+      <svelte:boundary onerror={reportRenderError}>
+        <ActivityTimeline turn={activityRecord} now={activity.now} />
+      </svelte:boundary>
+    </div>
+  {/if}
 
   <!-- Content area -->
   <div class="min-w-0">
@@ -1316,7 +1969,7 @@
         <Textarea
           bind:value={editContent}
           onkeydown={handleKeydown}
-          class="min-h-25 w-full resize-y text-base"
+          class="min-h-25 w-full text-base"
           rows={4}
         />
         <div class="flex gap-2">
@@ -1332,95 +1985,12 @@
         <p class="text-muted-foreground hidden text-xs sm:block">
           Ctrl+Enter to save, Esc to cancel
         </p>
-        {#if canSaveAndRegenerate}
+        {#if canSaveAndRegenerate && !isLastEntry}
           <p class="hidden items-center gap-1 text-xs text-amber-500/80 sm:flex">
             Regenerate narration after significant changes
             <RotateCcw class="h-3 w-3" />
           </p>
         {/if}
-      </div>
-    {:else if isDeleting}
-      <div class="space-y-2">
-        <p class="text-muted-foreground text-sm">Delete this entry?</p>
-        <div class="flex gap-2">
-          <Button variant="destructive" size="sm" onclick={confirmDelete} class="h-9 px-3">
-            <Trash2 class="mr-1.5 h-4 w-4" />
-            Delete
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            onclick={() => (isDeleting = false)}
-            class="h-9 px-3"
-          >
-            <X class="mr-1.5 h-4 w-4" />
-            Cancel
-          </Button>
-        </div>
-      </div>
-    {:else if isBranching}
-      <div class="space-y-2">
-        <p class="text-muted-foreground text-sm">Create a branch from this point:</p>
-        <Input
-          type="text"
-          class="h-9 text-sm"
-          placeholder="Branch name..."
-          bind:value={branchName}
-          onkeydown={(e) => {
-            if (e.key === 'Enter') handleCreateBranch()
-            if (e.key === 'Escape') cancelBranch()
-          }}
-        />
-        <div class="flex gap-2">
-          <Button
-            size="sm"
-            onclick={handleCreateBranch}
-            disabled={!branchName.trim()}
-            class="h-9 bg-amber-500 px-3 text-white hover:bg-amber-600"
-          >
-            <GitBranch class="mr-1.5 h-4 w-4" />
-            Create Branch
-          </Button>
-          <Button variant="secondary" size="sm" onclick={cancelBranch} class="h-9 px-3">
-            <X class="mr-1.5 h-4 w-4" />
-            Cancel
-          </Button>
-        </div>
-        <p class="text-muted-foreground text-xs">
-          This will create a new timeline from this checkpoint.
-        </p>
-      </div>
-    {:else if isCreatingCheckpoint}
-      <div class="space-y-2">
-        <p class="text-muted-foreground text-sm">Create a checkpoint at this point:</p>
-        <Input
-          type="text"
-          class="h-9 text-sm"
-          placeholder="Checkpoint name..."
-          bind:value={checkpointName}
-          onkeydown={(e) => {
-            if (e.key === 'Enter') handleCreateCheckpoint()
-            if (e.key === 'Escape') cancelCheckpoint()
-          }}
-        />
-        <div class="flex gap-2">
-          <Button
-            size="sm"
-            onclick={handleCreateCheckpoint}
-            disabled={!checkpointName.trim()}
-            class="h-9 bg-blue-500 px-3 text-white hover:bg-blue-600"
-          >
-            <Bookmark class="mr-1.5 h-4 w-4" />
-            Create Checkpoint
-          </Button>
-          <Button variant="secondary" size="sm" onclick={cancelCheckpoint} class="h-9 px-3">
-            <X class="mr-1.5 h-4 w-4" />
-            Cancel
-          </Button>
-        </div>
-        <p class="text-muted-foreground text-xs">
-          Checkpoints save the current story state and allow branching from this point.
-        </p>
       </div>
     {:else}
       <!-- Reasoning content panel (between header and story text) -->
@@ -1437,6 +2007,7 @@
         bind:this={storyTextContainer}
         class="story-text prose-content relative"
         class:visual-prose-container={visualProseMode && entry.type === 'narration'}
+        class:dialogue-highlight={!visualProseMode}
         class:linking-mode={!!selectedOrphanId || !!draggingImageId}
         onclick={handleContentClick}
         ondragover={handleDragOver}
@@ -1472,14 +2043,22 @@
               embeddedImages,
               entry.id,
               regeneratingImageIds,
+              picOptions,
             )}
           {:else}
             <!-- Standard mode (handles both agentic and inline images) -->
-            {@html processStoryContent(displayContent, embeddedImages, regeneratingImageIds)}
+            {@html processStoryContent(
+              displayContent,
+              embeddedImages,
+              regeneratingImageIds,
+              picOptions,
+            )}
           {/if}
         {:else if entry.type === 'user_action'}
-          <!-- User action: show original input (before translation) -->
-          {@html parseMarkdown(entry.originalInput ?? entry.content)}
+          <!-- User action: show original input (before translation).
+               Rendered with the story renderer so the player's own dialogue is
+               highlighted too, which is what makes a scene scannable at a glance. -->
+          {@html parseStoryMarkdown(entry.originalInput ?? entry.content)}
         {:else}
           {@html parseMarkdown(entry.content)}
         {/if}
@@ -1489,7 +2068,7 @@
             class="bg-primary/5 pointer-events-none absolute inset-0 z-10 flex items-center justify-center"
           >
             <div
-              class="bg-primary/90 animate-bounce rounded-full px-3 py-1.5 text-xs font-medium text-white"
+              class="bg-primary/90 text-primary-foreground animate-bounce rounded-full px-3 py-1.5 text-xs font-medium"
             >
               Tap a paragraph to link image
             </div>
@@ -1545,7 +2124,7 @@
                     : 'border-border/50 hover:border-primary/50'}"
                 >
                   <img
-                    src="data:image/png;base64,{img.imageData}"
+                    src={normalizeImageDataUrl(img.imageData) ?? ''}
                     alt="Unplaced illustration"
                     class="h-full w-full object-cover transition-transform duration-500 group-hover:scale-110"
                   />
@@ -1558,7 +2137,7 @@
                   <div
                     class="bg-primary absolute -top-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full shadow-sm"
                   >
-                    <Check class="h-2.5 w-2.5 text-white" />
+                    <Check class="text-primary-foreground h-2.5 w-2.5" />
                   </div>
                 {/if}
               </div>
@@ -1569,22 +2148,24 @@
 
       {#if isErrorEntry}
         <div class="mt-2 flex gap-3">
-          <Button
-            variant="outline"
-            size="sm"
-            onclick={handleRetryFromEntry}
-            disabled={ui.isGenerating}
-            class="h-8 border-red-500/30 px-3 text-red-500 hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-400"
-          >
-            <RefreshCw class="h-3.5 w-3.5" />
-            Retry
-          </Button>
+          {#if canRetryErrorEntry}
+            <Button
+              variant="outline"
+              size="sm"
+              onclick={handleRetryFromEntry}
+              disabled={entriesLocked}
+              class="h-8 border-red-500/30 px-3 text-red-700 hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-800 dark:text-red-500 dark:hover:text-red-400"
+            >
+              <RefreshCw class="h-3.5 w-3.5" />
+              Retry
+            </Button>
+          {/if}
           <Button
             variant="outline"
             size="sm"
             onclick={handleDismissError}
-            disabled={ui.isGenerating}
-            class="text-muted-foreground border-border h-8 px-3 hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-400"
+            disabled={entriesLocked}
+            class="text-muted-foreground border-border h-8 px-3 hover:border-red-400/50 hover:bg-red-500/10 hover:text-red-700 dark:hover:text-red-400"
           >
             <Trash2 class="h-3.5 w-3.5" />
             Dismiss
@@ -1595,6 +2176,18 @@
   </div>
 </div>
 
+<!-- One list, rendered in the toolbar menu and in the overflow menu: the two must not drift. -->
+{#snippet timelineAdjustments()}
+  <DropdownMenu.Item onclick={() => ui.openEntryTimeModal(entry.id)}>
+    <Clock class="h-4 w-4" />
+    Edit in place
+  </DropdownMenu.Item>
+  <DropdownMenu.Item onclick={() => ui.openAnchorModal(entry.id)}>
+    <Anchor class="h-4 w-4" />
+    {story.timeAnchorFor(entry.id) ? 'Edit the anchor' : 'Create an anchor'}
+  </DropdownMenu.Item>
+{/snippet}
+
 <!-- View/Edit Image Modal -->
 <ResponsiveModal.Root bind:open={isViewingImage}>
   <ResponsiveModal.Content class="gap-0 overflow-hidden p-0 sm:max-w-3xl">
@@ -1602,7 +2195,7 @@
     <div class="bg-surface-950 relative flex items-center justify-center p-4">
       {#if viewingImage}
         <img
-          src="data:image/png;base64,{viewingImage.imageData}"
+          src={normalizeImageDataUrl(viewingImage.imageData) ?? ''}
           alt={viewingImage.prompt}
           class="max-h-[40vh] max-w-full rounded object-contain sm:max-h-[50vh]"
         />
@@ -2224,8 +2817,8 @@
   .story-text.linking-mode :global(p:hover),
   .story-text.linking-mode :global(li:hover),
   .story-text.linking-mode :global(blockquote:hover) {
-    background-color: var(--primary-500/10);
-    box-shadow: 0 0 0 1px var(--primary-500/30);
+    background-color: var(--primary-500) / 10;
+    box-shadow: 0 0 0 1px var(--primary-500) / 30;
   }
 
   :global(.drop-target) {

@@ -1,7 +1,7 @@
 <script lang="ts">
-  import type { Chapter, StoryEntry, TimeTracker } from '$lib/types'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { story } from '$lib/stores/story.svelte'
+  import type { Chapter, StoryEntry, TimeTracker } from '#lib/types/index.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
   import ChapterEntryList from './ChapterEntryList.svelte'
   import {
     ChevronDown,
@@ -15,13 +15,14 @@
     Clock,
     Save,
     X,
-  } from 'lucide-svelte'
-  import { ask } from '@tauri-apps/plugin-dialog'
-  import { Button } from '$lib/components/ui/button'
-  import { Card, CardContent } from '$lib/components/ui/card'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Badge } from '$lib/components/ui/badge'
-  import { cn } from '$lib/utils/cn'
+    MilestoneIcon,
+  } from '@lucide/svelte'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Card, CardContent } from '#lib/components/ui/card/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
+  import { entryNumberRange } from '#lib/utils/storyNavigation.ts'
 
   interface Props {
     chapter: Chapter
@@ -30,6 +31,9 @@
   }
 
   let { chapter, entries, onResummarize }: Props = $props()
+
+  // Endpoints, not a span: on a story with gaps this disagrees with the count, and both are true.
+  const entryRange = $derived(entryNumberRange(entries))
 
   const isExpanded = $derived(ui.memoryExpandedChapterId === chapter.id)
   const isEditing = $derived(ui.memoryEditingChapterId === chapter.id)
@@ -40,8 +44,10 @@
   function formatTime(time: TimeTracker | null): string {
     if (!time) return ''
     const parts: string[] = []
-    if (time.years > 0) parts.push(`Y${time.years}`)
-    if (time.days > 0) parts.push(`D${time.days}`)
+    // Counted from one, matching `formatStoryTime`; a zero is the first year or day and is
+    // left out, so a same-day span reads as just the clock.
+    if (time.years > 0) parts.push(`Y${time.years + 1}`)
+    if (time.days > 0) parts.push(`D${time.days + 1}`)
     const hour = time.hours.toString().padStart(2, '0')
     const minute = time.minutes.toString().padStart(2, '0')
     parts.push(`${hour}:${minute}`)
@@ -88,17 +94,11 @@
     }
   }
 
-  async function handleDelete() {
-    const confirmed = await ask(
-      `Are you sure you want to delete Chapter ${chapter.number}${chapter.title ? `: ${chapter.title}` : ''}? The story entries will remain, but the summary will be lost.`,
-      {
-        title: 'Delete Chapter',
-        kind: 'warning',
-      },
-    )
-    if (confirmed) {
-      await story.deleteChapter(chapter.id)
-    }
+  const isLast = $derived(story.isLastChapter(chapter.id))
+  const owned = $derived(story.ownsChapter(chapter.id))
+
+  function handleDelete() {
+    ui.requestChapterDelete(chapter.id)
   }
 </script>
 
@@ -150,7 +150,12 @@
           size="icon"
           class="text-muted-foreground h-7 w-7 hover:text-red-500"
           onclick={handleDelete}
-          title="Delete chapter"
+          disabled={!isLast || !owned}
+          title={!owned
+            ? 'Cut on another branch; it can be deleted there'
+            : isLast
+              ? 'Delete chapter'
+              : 'Only the last chapter can be deleted'}
         >
           <Trash2 class="h-3.5 w-3.5" />
         </Button>
@@ -177,7 +182,7 @@
     <!-- Summary -->
     <div class="px-3 py-3">
       {#if isEditing}
-        <Textarea bind:value={editedSummary} class="min-h-[80px] resize-y text-sm" rows={4} />
+        <Textarea bind:value={editedSummary} class="min-h-[80px] text-sm" rows={4} />
       {:else}
         <div class="bg-muted/30 text-muted-foreground rounded p-2 text-sm leading-relaxed">
           {chapter.summary}
@@ -226,7 +231,15 @@
         {:else}
           <ChevronRight class="h-3.5 w-3.5" />
         {/if}
-        <span>{entries.length} entries</span>
+        <span>
+          {entries.length}
+          {entries.length === 1 ? 'entry' : 'entries'}{#if entryRange}<span
+              class="text-muted-foreground/70 ml-1 inline-flex items-center gap-0.5"
+              >(<MilestoneIcon class="h-3.5 w-3.5" />{entryRange.first === entryRange.last
+                ? `${entryRange.first}`
+                : `${entryRange.first} → ${entryRange.last}`})</span
+            >{/if}
+        </span>
       </Button>
     </div>
 

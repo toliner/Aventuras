@@ -1,4 +1,40 @@
 /**
+ * Abort-aware sleep. Resolves after `ms`, or rejects with the signal's reason if the caller
+ * cancels first, so a long delay never blocks cancellation.
+ */
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal!.reason)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** Settles with `promise`, or rejects with the signal's reason as soon as it aborts. */
+export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
+}
+
+/**
  * Minimal concurrency limiter. Returns a function that wraps tasks and
  * runs at most `n` concurrently.
  */
@@ -63,17 +99,30 @@ export async function* mergeGenerators<
     getNext(key)
   }
 
-  while (activeGenerators.size > 0) {
-    const { key, res } = await Promise.race(Array.from(pendingPromises.values()))
+  try {
+    while (activeGenerators.size > 0) {
+      const { key, res } = await Promise.race(Array.from(pendingPromises.values()))
 
-    if (res.done) {
-      results[key] = res.value
-      activeGenerators.delete(key)
-      pendingPromises.delete(key)
-    } else {
-      yield res.value
-      getNext(key)
+      if (res.done) {
+        results[key] = res.value
+        activeGenerators.delete(key)
+        pendingPromises.delete(key)
+      } else {
+        yield res.value
+        getNext(key)
+      }
     }
+  } finally {
+    // One generator throwing, or the consumer walking away, leaves the rest mid-iteration.
+    // They are owned here, so closing them is started here rather than left to collection.
+    //
+    // Started, not awaited: an async generator serialises its own requests, so `return()`
+    // queues behind whatever `next()` is already in flight -- a model call, here -- and that
+    // read cannot be cancelled from outside. Awaiting would hold the caller, and the failure
+    // it is propagating, for as long as an unrelated sibling takes to answer.
+    void Promise.allSettled(
+      Array.from(activeGenerators.values()).map((gen) => gen.return(undefined)),
+    )
   }
 
   return results

@@ -5,9 +5,9 @@
  * and display strings (for UI editing).
  */
 
-import type { VisualDescriptors } from '$lib/types'
+import type { VisualDescriptors } from '#lib/types/index.ts'
 
-const CATEGORY_ORDER: (keyof VisualDescriptors)[] = [
+export const DESCRIPTOR_CATEGORIES: readonly (keyof VisualDescriptors)[] = [
   'face',
   'hair',
   'eyes',
@@ -34,7 +34,7 @@ export function descriptorsToString(descriptors: VisualDescriptors | null | unde
   if (!descriptors) return ''
 
   const parts: string[] = []
-  for (const key of CATEGORY_ORDER) {
+  for (const key of DESCRIPTOR_CATEGORIES) {
     if (descriptors[key]) {
       parts.push(`${CATEGORY_LABELS[key]}: ${descriptors[key]}`)
     }
@@ -69,21 +69,4 @@ export function stringToDescriptors(input: string): VisualDescriptors {
 export function hasDescriptors(descriptors: VisualDescriptors | null | undefined): boolean {
   if (!descriptors) return false
   return Object.values(descriptors).some((v) => v && v.trim())
-}
-
-/**
- * Format descriptors for display in prompts/context.
- */
-export function formatDescriptorsForPrompt(
-  descriptors: VisualDescriptors | null | undefined,
-): string {
-  if (!descriptors) return ''
-
-  const parts: string[] = []
-  for (const key of CATEGORY_ORDER) {
-    if (descriptors[key]) {
-      parts.push(`${CATEGORY_LABELS[key]}: ${descriptors[key]}`)
-    }
-  }
-  return parts.join(', ')
 }

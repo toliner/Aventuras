@@ -1,10 +1,10 @@
 <script lang="ts" generics="T">
-  import { Check, ChevronsUpDown, Plus } from 'lucide-svelte'
+  import { Check, ChevronsUpDown, Plus } from '@lucide/svelte'
   import VirtualList from '@tutorlatin/svelte-tiny-virtual-list'
-  import * as Command from '$lib/components/ui/command'
-  import * as Popover from '$lib/components/ui/popover'
-  import { Button } from '$lib/components/ui/button'
-  import { cn } from '$lib/utils/cn'
+  import * as Command from '#lib/components/ui/command/index.ts'
+  import * as Popover from '#lib/components/ui/popover/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
   import type { Snippet } from 'svelte'
 
   interface Props {
@@ -51,10 +51,13 @@
   let open = $state(false)
   let inputValue = $state('')
 
+  // Ignores punctuation and spaces, so `gpt4o` or `claude opus` finds `gpt-4o` / `claude-opus-4`.
+  const normalize = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+
   let filteredItems = $derived.by(() => {
-    if (!inputValue.trim()) return items
-    const search = inputValue.toLowerCase()
-    return items.filter((item) => itemLabel(item).toLowerCase().includes(search))
+    const search = normalize(inputValue)
+    if (!search) return items
+    return items.filter((item) => normalize(itemLabel(item)).includes(search))
   })
 
   let inputMatchesExisting = $derived(
@@ -181,7 +184,9 @@
       <Command.Input bind:value={inputValue} placeholder={searchPlaceholder} />
       <Command.List class={virtualized ? 'overflow-hidden' : ''}>
         {#if totalItemCount === 0}
-          <Command.Empty>No items found.</Command.Empty>
+          <Command.Empty>
+            {allowCustom ? 'Type custom value to select...' : 'No items found.'}
+          </Command.Empty>
         {:else}
           <Command.Group class={virtualized ? 'p-0' : ''}>
             {#if virtualized}

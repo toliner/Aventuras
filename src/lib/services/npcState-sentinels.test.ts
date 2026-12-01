@@ -1,27 +1,27 @@
-import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import type { Chapter, StoryEntry } from '$lib/types'
-import { SENTINEL_CONTENT, isSentinelAction } from '$lib/utils/sentinelActions'
+import type { Chapter, StoryEntry } from '#lib/types/index.ts'
+import { generatePlainText, generateStructured } from '#lib/services/ai/sdk/generate.ts'
+import { SENTINEL_CONTENT } from '#lib/utils/sentinelActions.ts'
 
-const contextBoundary = vi.hoisted(() => ({
-  prompts: [] as string[],
-}))
-
-const generationBoundary = vi.hoisted(() => ({
-  plainTextPrompts: [] as string[],
-}))
-
-vi.mock('$lib/stores/settings.svelte', () => ({
+vi.mock('#lib/stores/settings.svelte.ts', () => ({
   settings: { getServicePresetId: () => 'test-preset' },
 }))
-vi.mock('$lib/stores/debug.svelte', () => ({ debug: {} }))
-vi.mock('$lib/services/database', () => ({ database: {} }))
-vi.mock('$lib/log', () => ({ createLogger: () => vi.fn() }))
-vi.mock('$lib/utils/inlineImageParser', () => ({ stripPicTags: (content: string) => content }))
-vi.mock('$lib/services/templates/engine', () => ({ templateEngine: { render: vi.fn() } }))
-vi.mock('$lib/services/context', () => ({
+vi.mock('#lib/stores/debug.svelte.ts', () => ({ debug: {} }))
+vi.mock('#lib/services/database.ts', () => ({ database: {} }))
+vi.mock('#lib/services/ai/index.ts', async () => ({
+  planCharacterResponse: (await import('./ai/generation/classifierCharacters'))
+    .planCharacterResponse,
+}))
+vi.mock('#lib/log.ts', () => ({ createLogger: () => vi.fn() }))
+vi.mock('#lib/utils/inlineImageParser.ts', () => ({ stripPicTags: (content: string) => content }))
+vi.mock('#lib/services/templates/engine.ts', () => ({ templateEngine: { render: vi.fn() } }))
+vi.mock('#lib/services/context/index.ts', () => ({
   ContextBuilder: class {
     private readonly variables: Record<string, unknown> = {}
+
+    static async forPack(): Promise<InstanceType<typeof this>> {
+      return new this()
+    }
 
     add(data: Record<string, unknown>): this {
       Object.assign(this.variables, data)
@@ -29,18 +29,13 @@ vi.mock('$lib/services/context', () => ({
     }
 
     async render(): Promise<{ system: string; user: string }> {
-      const user = JSON.stringify(this.variables)
-      contextBoundary.prompts.push(user)
-      return { system: 'test-system', user }
+      return { system: 'test-system', user: JSON.stringify(this.variables) }
     }
   },
 }))
-vi.mock('$lib/services/ai/sdk/generate', () => ({
+vi.mock('#lib/services/ai/sdk/generate.ts', () => ({
   generateNarrative: vi.fn(),
-  generatePlainText: vi.fn(async (request: { prompt: string }) => {
-    generationBoundary.plainTextPrompts.push(request.prompt)
-    return 'timeline answer'
-  }),
+  generatePlainText: vi.fn(async () => 'timeline answer'),
   generateStructured: vi.fn(),
   streamNarrative: vi.fn(),
 }))
@@ -48,23 +43,8 @@ vi.mock('$lib/services/ai/sdk/generate', () => ({
 import { NarrativeService } from './ai/generation/NarrativeService'
 import { MemoryService } from './ai/generation/MemoryService'
 import { TimelineFillService } from './ai/retrieval/TimelineFillService'
-
-type UserPromptBuilder = {
-  buildUserPrompt: (
-    entries: StoryEntry[],
-    mode: 'adventure' | 'creative-writing',
-    inlineImageMode?: boolean,
-  ) => string
-}
-
-type GeneratedService = {
-  generate: (
-    schema: unknown,
-    system: string,
-    prompt: string,
-    templateId: string,
-  ) => Promise<unknown>
-}
+import { GenerationPipeline, type PipelineConfig } from './generation/GenerationPipeline'
+import type { GenerationContext } from './generation/types'
 
 const NARRATIVE_RESULT = 'The rain starts falling over the harbor.'
 
@@ -102,39 +82,6 @@ function expectNoSentinelContent(output: string): void {
   expect(output).toContain(NARRATIVE_RESULT)
 }
 
-function promptFromGeneratedService(service: GeneratedService, result: unknown): () => string {
-  let prompt = ''
-  service.generate = async (_schema, _system, generatedPrompt, _templateId) => {
-    prompt = generatedPrompt
-    return result
-  }
-  return () => prompt
-}
-
-function imageGenerationChatHistory(entries: StoryEntry[]): string {
-  const actionInputSource = readFileSync(
-    new URL('../components/story/ActionInput.svelte', import.meta.url),
-    'utf8',
-  )
-  const declaration = 'const imageGenChatHistory = story.visibleEntries'
-  const start = actionInputSource.indexOf(declaration)
-  const end = actionInputSource.indexOf('\n\n            lastImageGenContext =', start)
-  if (start < 0 || end < 0) {
-    throw new Error('Image generation chat-history serialization block was not found')
-  }
-
-  const chain = actionInputSource.slice(start + declaration.length, end)
-  const output = Function(
-    'story',
-    'isSentinelAction',
-    `"use strict"; return story.visibleEntries${chain}`,
-  )({ visibleEntries: entries }, isSentinelAction)
-  if (typeof output !== 'string') {
-    throw new TypeError('Image generation chat-history serialization did not return a string')
-  }
-  return output
-}
-
 function makeChapter(): Chapter {
   return {
     id: 'chapter-1',
@@ -159,8 +106,8 @@ function makeChapter(): Chapter {
 
 describe('sentinel entry LLM serialization', () => {
   it('uses the world-resolution footer when the last action is a continue sentinel', () => {
-    const builder = new NarrativeService() as unknown as UserPromptBuilder
-    const prompt = builder.buildUserPrompt(
+    const builder = new NarrativeService()
+    const prompt = builder['buildUserPrompt'](
       [makeEntry('user_action', SENTINEL_CONTENT.continue, 'continue')],
       'adventure',
     )
@@ -169,8 +116,8 @@ describe('sentinel entry LLM serialization', () => {
   })
 
   it('keeps the normal-action footer byte-identical and preserves natural history content', () => {
-    const builder = new NarrativeService() as unknown as UserPromptBuilder
-    const prompt = builder.buildUserPrompt(
+    const builder = new NarrativeService()
+    const prompt = builder['buildUserPrompt'](
       [
         makeEntry('user_action', SENTINEL_CONTENT.wait, 'wait'),
         makeEntry('narration', NARRATIVE_RESULT),
@@ -186,25 +133,27 @@ describe('sentinel entry LLM serialization', () => {
 
   it('excludes sentinel entries from chapter-summarization and chapter-analysis prompts', async () => {
     const entries = makeSentinelEntries()
-    const memory = new MemoryService('memory') as unknown as GeneratedService & MemoryService
-    const summaryPrompt = promptFromGeneratedService(memory, {
+    const memory = new MemoryService('memory')
+    const structured = vi.mocked(generateStructured)
+    structured.mockClear()
+    structured.mockResolvedValueOnce({
       summary: 'summary',
       title: 'title',
       keywords: [],
     })
 
-    await memory.summarizeChapter(entries)
-    expectNoSentinelContent(summaryPrompt())
+    await memory.summarizeChapter('story-1', entries)
+    expectNoSentinelContent(structured.mock.calls[0][0].prompt)
 
-    const analysisPrompt = promptFromGeneratedService(memory, {
+    structured.mockResolvedValueOnce({
       shouldCreateChapter: false,
       optimalEndIndex: 0,
       reason: 'not yet',
       suggestedTitle: null,
       keywords: [],
     })
-    await memory.analyzeForChapter(entries, 0, 0)
-    expectNoSentinelContent(analysisPrompt())
+    await memory.analyzeForChapter('story-1', entries, 0, 0)
+    expectNoSentinelContent(structured.mock.calls[1][0].prompt)
   })
 
   it('excludes sentinel entries from retrieved chapter context while retaining narration', () => {
@@ -221,22 +170,103 @@ describe('sentinel entry LLM serialization', () => {
   it('excludes sentinel entries from timeline query and answer prompts', async () => {
     const entries = makeSentinelEntries()
     const chapter = makeChapter()
-    const timeline = new TimelineFillService('timelineFill') as unknown as GeneratedService &
-      TimelineFillService
-    const queryPrompt = promptFromGeneratedService(timeline, { queries: [] })
+    const timeline = new TimelineFillService('timelineFill')
+    const structured = vi.mocked(generateStructured)
+    structured.mockClear()
+    structured.mockResolvedValueOnce({ queries: [] })
 
-    await timeline.generateQueries(entries, [chapter])
-    expectNoSentinelContent(queryPrompt())
+    await timeline.generateQueries('story-1', entries, [chapter])
+    expectNoSentinelContent(structured.mock.calls[0][0].prompt)
 
-    generationBoundary.plainTextPrompts.length = 0
-    await timeline.answerQuestion('What changed?', [chapter], undefined, () => entries)
-    expect(generationBoundary.plainTextPrompts).toHaveLength(1)
-    expectNoSentinelContent(generationBoundary.plainTextPrompts[0])
+    const plainText = vi.mocked(generatePlainText)
+    plainText.mockClear()
+    await timeline.answerQuestion('story-1', 'What changed?', [chapter], undefined, () => entries)
+    expect(plainText).toHaveBeenCalledTimes(1)
+    expectNoSentinelContent(plainText.mock.calls[0][0].prompt)
   })
 
   it('excludes sentinel entries from image-generation chat history while retaining narration', () => {
-    const output = imageGenerationChatHistory(makeSentinelEntries())
+    const previousAction = makeEntry('user_action', 'Open the lighthouse door.', 'do')
+    const wait = {
+      ...makeEntry('user_action', SENTINEL_CONTENT.wait, 'wait'),
+      id: 'current-action',
+    }
+    const entries = [previousAction, ...makeSentinelEntries(), wait]
+    const context: GenerationContext = {
+      story: {
+        id: 'story-1',
+        title: 'Harbor',
+        description: null,
+        genre: null,
+        templateId: null,
+        mode: 'adventure',
+        createdAt: 0,
+        updatedAt: 0,
+        settings: null,
+        memoryConfig: null,
+        retryState: null,
+        styleReviewState: null,
+        timeTracker: null,
+        currentBranchId: null,
+        currentBgImage: null,
+      },
+      visibleEntries: entries,
+      allEntries: entries,
+      worldState: {
+        characters: [],
+        locations: [],
+        items: [],
+        storyBeats: [],
+        chapters: [],
+        lorebookEntries: [],
+        memoryConfig: {
+          tokenThreshold: 16_000,
+          chapterBuffer: 10,
+          autoSummarize: false,
+          enableRetrieval: false,
+          maxChaptersPerRetrieval: 1,
+        },
+      },
+      userAction: { entryId: wait.id, content: wait.content, rawInput: wait.content },
+    }
+    const config: PipelineConfig = {
+      rawInput: wait.content,
+      actionType: 'wait',
+      wasRawActionChoice: false,
+      memoryRetrievalEnabled: false,
+      storyMode: 'adventure',
+      pov: 'second',
+      tense: 'present',
+      styleReview: null,
+      translationSettings: {
+        enabled: false,
+        sourceLanguage: 'en',
+        targetLanguage: 'en',
+        translateNarration: false,
+        translateUserInput: false,
+        translateWorldState: false,
+      },
+      imageSettings: { imageGenerationMode: 'agentic' },
+      promptContext: {
+        mode: 'adventure',
+        pov: 'second',
+        tense: 'present',
+        protagonistName: 'Ari',
+      },
+      disableSuggestions: true,
+      activeThreads: [],
+    }
+    const input = GenerationPipeline.prototype['buildImageInput'](
+      context,
+      config,
+      'Waves break against the pier.',
+      null,
+      { translated: false, translatedContent: null, targetLanguage: null },
+    )
 
-    expectNoSentinelContent(output)
+    const chatHistory = input.chatHistory ?? ''
+    expectNoSentinelContent(chatHistory)
+    expect(chatHistory).toContain('USER:\nOpen the lighthouse door.')
+    expect(input.userAction).toBe('')
   })
 })

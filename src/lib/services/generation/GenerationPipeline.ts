@@ -3,15 +3,20 @@
  * Order: pre → retrieval → narrative → [(classification ‖ translation → image) ‖ background ‖ post]
  */
 
-import { createLogger } from '$lib/log'
+import { createLogger } from '#lib/log.ts'
 
 const log = createLogger('GenerationPipeline')
 
 import type { GenerationEvent, GenerationContext, ErrorEvent, RetrievalResult } from './types'
-import type { ActionInputType, TranslationSettings, Character, StoryBeat } from '$lib/types'
-import type { StoryMode, POV, Tense } from '$lib/types'
-import type { StyleReviewResult } from '$lib/services/ai/generation/StyleReviewerService'
-import type { ActivationTracker } from '$lib/services/ai/retrieval/EntryRetrievalService'
+import type {
+  ActionInputType,
+  TranslationSettings,
+  Character,
+  StoryBeat,
+} from '#lib/types/index.ts'
+import type { StoryMode, POV, Tense } from '#lib/types/index.ts'
+import type { StyleReviewResult } from '#lib/services/ai/generation/StyleReviewerService.ts'
+import type { ActivationTracker } from '#lib/services/ai/retrieval/EntryRetrievalService.ts'
 import {
   PreGenerationPhase,
   RetrievalPhase,
@@ -41,7 +46,10 @@ import {
   type BackgroundImageResult,
   type BackgroundImageSettings,
 } from './phases/BackgroundImagePhase'
-import { mergeGenerators } from '$lib/utils/async'
+import { mergeGenerators } from '#lib/utils/async.ts'
+import { isSentinelAction } from '#lib/utils/sentinelActions.ts'
+import { NO_ACTIVITY, trackPhase, type ActivityReporter } from '#lib/services/activity/index.ts'
+import { planCharacterResponse } from '#lib/services/ai/index.ts'
 
 export interface PipelineDependencies
   extends
@@ -57,7 +65,7 @@ export interface PipelineConfig {
   rawInput: string
   actionType: ActionInputType
   wasRawActionChoice: boolean
-  timelineFillEnabled: boolean
+  memoryRetrievalEnabled: boolean
   storyMode: StoryMode
   pov: POV
   tense: Tense
@@ -83,6 +91,19 @@ export interface PipelineResult {
   fatalError: Error | null
 }
 
+/** How a phase that is switched on but cannot run for want of a profile is noted. */
+const notConfigured = (profile: string) => (result: { skippedReason?: string }) =>
+  result.skippedReason === 'not_configured' ? `no ${profile} profile` : null
+
+/**
+ * A phase switched off in settings, by its own account, is not reported at all. Inline images are
+ * made as the narration streams, so the image phases count Inline Mode as off.
+ */
+const switchedOff = (result: unknown) => {
+  const reason = (result as { skippedReason?: string } | null)?.skippedReason
+  return reason === 'disabled' || reason === 'inline_mode'
+}
+
 export class GenerationPipeline {
   private prePhase = new PreGenerationPhase()
   private retrievalPhase = new RetrievalPhase()
@@ -92,6 +113,25 @@ export class GenerationPipeline {
   private translationPhase: TranslationPhase
   private imagePhase: ImagePhase
   private postPhase: PostGenerationPhase
+
+  /** Absent wherever reporting is not wired; see NO_ACTIVITY. */
+  private get activity(): ActivityReporter {
+    return this.deps.activity ?? NO_ACTIVITY
+  }
+
+  /**
+   * Open the phase's step, then let the phase report inside it. The container is never marked
+   * as an LLM step: most of these can skip without calling a model at all, so the marker
+   * belongs on what the phase actually did.
+   */
+  private tracked<R>(
+    label: string,
+    build: (parentId: string) => AsyncGenerator<GenerationEvent, R>,
+    offBy?: (result: R) => string | null,
+  ): AsyncGenerator<GenerationEvent, R> {
+    const id = this.activity.startStep(label)
+    return trackPhase(this.activity, id, build(id), { offBy, hiddenBy: switchedOff })
+  }
 
   constructor(private deps: PipelineDependencies) {
     this.narrativePhase = new NarrativePhase(deps)
@@ -124,12 +164,17 @@ export class GenerationPipeline {
         rawInput: cfg.rawInput,
         actionType: cfg.actionType,
         wasRawActionChoice: cfg.wasRawActionChoice,
+        activity: this.activity,
       })
       if (ctx.abortSignal?.aborted) return { ...r, aborted: true }
 
       let retrieval: RetrievalResult
       if (cfg.cachedRetrievalResult) {
         log('Using cached retrieval result (regenerate)')
+        this.activity.recordStep('Retrieval', {
+          status: 'skipped',
+          detail: 'reused from last turn',
+        })
         yield { type: 'phase_start', phase: 'retrieval' } as GenerationEvent
         retrieval = cfg.cachedRetrievalResult
         yield { type: 'phase_complete', phase: 'retrieval', result: retrieval } as GenerationEvent
@@ -137,11 +182,8 @@ export class GenerationPipeline {
         retrieval = yield* this.retrievalPhase.execute({
           context: ctx,
           dependencies: this.deps,
-          timelineFillEnabled: cfg.timelineFillEnabled,
+          memoryRetrievalEnabled: cfg.memoryRetrievalEnabled,
           activationTracker: cfg.activationTracker,
-          storyMode: cfg.storyMode,
-          pov: cfg.pov,
-          tense: cfg.tense,
         })
       }
       if (ctx.abortSignal?.aborted) return { ...r, aborted: true }
@@ -156,6 +198,10 @@ export class GenerationPipeline {
       })
       if (!r.narrative || ctx.abortSignal?.aborted) return { ...r, aborted: true }
 
+      // Read once: the phases below take it inside closures, where the narrowing above
+      // no longer reaches.
+      const narrativeContent = r.narrative.content
+
       // All post-narrative phases run in parallel. Image needs classification
       // + translation results, so it chains after them via imagePipeline.
       // Background and postGeneration are fully independent.
@@ -164,29 +210,42 @@ export class GenerationPipeline {
         imagePipeline: this.runImagePipeline(
           ctx,
           cfg,
-          r.narrative!.content,
+          narrativeContent,
           r.preGeneration?.visualProseMode ?? false,
         ),
         // Independent phases
-        background: this.backgroundPhase.execute({
-          storyId: ctx.story.id,
-          storyEntries: ctx.visibleEntries,
-          imageSettings: cfg.imageSettings,
-          abortSignal: ctx.abortSignal,
-        }),
-        postGeneration: this.postPhase.execute({
-          isCreativeMode: cfg.storyMode === 'creative-writing',
-          disableSuggestions: cfg.disableSuggestions,
-          entries: ctx.visibleEntries,
-          activeThreads: cfg.activeThreads,
-          lorebookEntries: ctx.worldState.lorebookEntries,
-          promptContext: cfg.promptContext,
-          worldState: ctx.worldState,
-          narrativeResponse: r.narrative.content,
-          pov: cfg.pov,
-          translationSettings: cfg.translationSettings,
-          abortSignal: ctx.abortSignal,
-        }),
+        background: this.tracked(
+          'Background image',
+          (parentId) =>
+            this.backgroundPhase.execute({
+              activityParentId: parentId,
+              storyId: ctx.story.id,
+              storyEntries: ctx.visibleEntries,
+              imageSettings: cfg.imageSettings,
+              abortSignal: ctx.abortSignal,
+            }),
+          notConfigured('background image'),
+        ),
+        postGeneration: this.tracked(
+          cfg.storyMode === 'creative-writing' ? 'Suggestions' : 'Action choices',
+          (parentId) =>
+            this.postPhase.execute({
+              activity: this.activity,
+              activityParentId: parentId,
+              isCreativeMode: cfg.storyMode === 'creative-writing',
+              disableSuggestions: cfg.disableSuggestions,
+              storyId: ctx.story.id,
+              entries: ctx.visibleEntries,
+              activeThreads: cfg.activeThreads,
+              lorebookEntries: ctx.worldState.lorebookEntries,
+              promptContext: cfg.promptContext,
+              worldState: ctx.worldState,
+              narrativeResponse: narrativeContent,
+              pov: cfg.pov,
+              translationSettings: cfg.translationSettings,
+              abortSignal: ctx.abortSignal,
+            }),
+        ),
       })
 
       r.classification = allPhases.imagePipeline.classification
@@ -223,22 +282,31 @@ export class GenerationPipeline {
     }
   > {
     const imageDeps = yield* mergeGenerators({
-      classification: this.classificationPhase.execute({
-        narrativeContent,
-        narrativeEntryId: ctx.userAction.entryId,
-        userActionContent: ctx.userAction.content,
-        worldState: ctx.worldState,
-        story: ctx.story,
-        visibleEntries: ctx.visibleEntries,
-        abortSignal: ctx.abortSignal,
-      }),
-      translation: this.translationPhase.execute({
-        narrativeContent,
-        narrativeEntryId: ctx.userAction.entryId,
-        isVisualProse,
-        translationSettings: cfg.translationSettings,
-        abortSignal: ctx.abortSignal,
-      }),
+      classification: this.tracked('Classification', (parentId) =>
+        this.classificationPhase.execute({
+          activity: this.activity,
+          activityParentId: parentId,
+          narrativeContent,
+          narrativeEntryId: ctx.userAction.entryId,
+          userActionContent: ctx.userAction.content,
+          worldState: ctx.worldState,
+          story: ctx.story,
+          visibleEntries: ctx.visibleEntries,
+          abortSignal: ctx.abortSignal,
+        }),
+      ),
+      translation: this.tracked('Translation', (parentId) =>
+        this.translationPhase.execute({
+          activity: this.activity,
+          activityParentId: parentId,
+          storyId: ctx.story.id,
+          narrativeContent,
+          narrativeEntryId: ctx.userAction.entryId,
+          isVisualProse,
+          translationSettings: cfg.translationSettings,
+          abortSignal: ctx.abortSignal,
+        }),
+      ),
     })
 
     if (ctx.abortSignal?.aborted) {
@@ -256,7 +324,16 @@ export class GenerationPipeline {
       imageDeps.classification,
       imageDeps.translation,
     )
-    const image = yield* this.imagePhase.execute(imageInput)
+    const image = yield* this.tracked(
+      'Images',
+      (parentId) =>
+        this.imagePhase.execute({
+          ...imageInput,
+          activity: this.activity,
+          activityParentId: parentId,
+        }),
+      notConfigured('image'),
+    )
 
     return {
       classification: imageDeps.classification,
@@ -272,15 +349,26 @@ export class GenerationPipeline {
     classification: ClassificationPhaseResult | null,
     translation: TranslationResult2,
   ) {
-    const names = classification?.classificationResult?.scene?.presentCharacterNames ?? []
-    const presentCharacters: Character[] = ctx.worldState.characters.filter((c) =>
-      names.includes(c.name),
+    const presentCharacters = presentInScene(
+      ctx.worldState.characters,
+      classification?.classificationResult,
     )
+    const action = ctx.allEntries.findLast((entry) => entry.id === ctx.userAction.entryId)
+    const chatHistory = ctx.visibleEntries
+      .filter(
+        (entry) =>
+          entry.id !== ctx.narrationEntryId &&
+          (entry.type === 'user_action' || entry.type === 'narration') &&
+          !isSentinelAction(entry),
+      )
+      .map((entry) => `${entry.type === 'user_action' ? 'USER' : 'ASSISTANT'}:\n${entry.content}`)
+      .join('\n\n')
     return {
       storyId: ctx.story.id,
       entryId: ctx.narrationEntryId || ctx.userAction.entryId,
       narrativeContent,
-      userAction: ctx.userAction.content,
+      userAction: action && isSentinelAction(action) ? '' : ctx.userAction.content,
+      chatHistory,
       presentCharacters,
       currentLocation: ctx.worldState.currentLocation?.name,
       translatedNarrative: translation?.translatedContent ?? undefined,
@@ -289,4 +377,32 @@ export class GenerationPipeline {
       abortSignal: ctx.abortSignal,
     }
   }
+}
+
+/**
+ * The characters the classification placed in the scene, as it leaves them, out of the cast from
+ * before it was applied. Resolved by the same plan the store applies, so a character renamed
+ * this turn is found under either name and comes back under its new one.
+ *
+ * The protagonist is added rather than looked for. They are in every scene by definition, so
+ * whether the classifier remembered to name them says nothing — and leaving them out costs the
+ * image prompt its `isProtagonist` reference.
+ */
+export function presentInScene(
+  characters: readonly Character[],
+  result: ClassificationPhaseResult['classificationResult'] | undefined,
+): Character[] {
+  const plan = planCharacterResponse(
+    characters,
+    {
+      updates: result?.entryUpdates?.characterUpdates ?? [],
+      newCharacters: result?.entryUpdates?.newCharacters ?? [],
+      presentNames: result?.scene?.presentCharacterNames ?? [],
+    },
+    result?._shownCharacters,
+  )
+  const changes = new Map(plan.updates.map((u) => [u.character.id, u.changes]))
+  return characters
+    .filter((c) => c.relationship === 'self' || plan.presentIds.includes(c.id))
+    .map((c) => ({ ...c, ...changes.get(c.id) }))
 }

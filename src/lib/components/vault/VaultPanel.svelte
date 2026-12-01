@@ -1,16 +1,16 @@
 <script lang="ts">
-  import { characterVault } from '$lib/stores/characterVault.svelte'
-  import { lorebookVault } from '$lib/stores/lorebookVault.svelte'
-  import { scenarioVault } from '$lib/stores/scenarioVault.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import type { VaultCharacter, VaultLorebook, VaultScenario } from '$lib/types'
+  import { characterVault } from '#lib/stores/characterVault.svelte.ts'
+  import { lorebookVault } from '#lib/stores/lorebookVault.svelte.ts'
+  import { scenarioVault } from '#lib/stores/scenarioVault.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { errMessage } from '#lib/utils/error.ts'
+  import type { VaultCharacter, VaultLorebook, VaultScenario } from '#lib/types/index.ts'
   import {
     Plus,
     Search as SearchIcon,
     Star,
     Users,
     ChevronLeft,
-    Upload,
     Archive,
     Book,
     Globe,
@@ -19,51 +19,53 @@
     Bot,
     FileCode,
     Download,
-  } from 'lucide-svelte'
+    FolderDown,
+  } from '@lucide/svelte'
   import UniversalVaultCard from './UniversalVaultCard.svelte'
   import InteractiveVaultAssistant from './InteractiveVaultAssistant.svelte'
   import VaultCharacterForm from './VaultCharacterForm.svelte'
   import VaultLorebookEditor from './VaultLorebookEditor.svelte'
   import VaultScenarioEditor from './VaultScenarioEditor.svelte'
-  import type { FocusedEntity } from '$lib/services/ai/vault/InteractiveVaultService'
-  import DiscoveryModal from '$lib/components/discovery/DiscoveryModal.svelte'
+  import type { FocusedEntity } from '#lib/services/ai/vault/InteractiveVaultService.ts'
+  import DiscoveryModal from '#lib/components/discovery/DiscoveryModal.svelte'
   import TagFilter from './TagFilter.svelte'
-  import TagManager from '$lib/components/tags/TagManager.svelte'
-  import { tagStore } from '$lib/stores/tags.svelte'
-  import { database } from '$lib/services/database'
+  import TagManager from '#lib/components/tags/TagManager.svelte'
+  import { tagStore } from '#lib/stores/tags.svelte.ts'
+  import { database } from '#lib/services/database.ts'
   import {
     anyVaultModalOpen,
     fingerprintChanged,
     VAULT_FINGERPRINT_SQL,
     type VaultFingerprint,
-  } from '$lib/utils/vaultSyncPoller'
+  } from '#lib/utils/vaultSyncPoller.ts'
   import { fade } from 'svelte/transition'
   import { onDestroy, onMount, tick } from 'svelte'
   import PromptPackList from './prompts/PromptPackList.svelte'
   import PromptPackEditor from './prompts/PromptPackEditor.svelte'
   import ImportPreviewDialog from './prompts/ImportPreviewDialog.svelte'
   import VaultExportModal from './VaultExportModal.svelte'
+  import { supportsDirectoryTransfer } from '#lib/services/packs/directory/support.ts'
   import {
     importExportService,
     type ImportValidationResult,
     type ConflictStrategy,
-  } from '$lib/services/packs/import-export'
-  import type { PresetPack } from '$lib/services/packs/types'
+  } from '#lib/services/packs/import-export.ts'
+  import type { PresetPack } from '#lib/services/packs/types.ts'
 
   // Shared Components
-  import EmptyState from '$lib/components/ui/empty-state/empty-state.svelte'
+  import EmptyState from '#lib/components/ui/empty-state/empty-state.svelte'
 
   // Shadcn Components
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Tabs, TabsContent, TabsList, TabsTrigger } from '$lib/components/ui/tabs'
-  import { Badge } from '$lib/components/ui/badge'
-  import { Skeleton } from '$lib/components/ui/skeleton'
-  import { ScrollArea } from '$lib/components/ui/scroll-area'
-  import { cn } from '$lib/utils/cn'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Tabs, TabsContent, TabsList, TabsTrigger } from '#lib/components/ui/tabs/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import { Skeleton } from '#lib/components/ui/skeleton/index.ts'
+  import { ScrollArea } from '#lib/components/ui/scroll-area/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
 
   // Types
-  import type { VaultTab } from '$lib/stores/ui.svelte'
+  import type { VaultTab } from '#lib/stores/ui.svelte.ts'
   type VaultType = 'character' | 'lorebook' | 'scenario'
 
   type AnyVaultItem = VaultCharacter | VaultLorebook | VaultScenario
@@ -90,6 +92,8 @@
   let importDialogOpen = $state(false)
   let importValidation = $state<ImportValidationResult | null>(null)
   let importConflictPack = $state<PresetPack | null>(null)
+  let importSource = $state<'file' | 'folder'>('file')
+  const canUseDirectories = supportsDirectoryTransfer()
   // Prompts tab view state
   type PromptsViewState = { mode: 'browsing' } | { mode: 'editing'; packId: string }
   let promptsViewState = $state<PromptsViewState>({ mode: 'browsing' })
@@ -443,10 +447,30 @@
   }
 
   // Import pack handlers
+  async function handleImportPackDirectory() {
+    try {
+      const candidate = await importExportService.pickAndValidateDirectory()
+      if (!candidate) return
+
+      importSource = 'folder'
+      importValidation = candidate.validation
+      importConflictPack =
+        candidate.validation.valid && candidate.validation.pack
+          ? await importExportService.checkNameConflict(candidate.validation.pack.name)
+          : null
+      importDialogOpen = true
+    } catch (e) {
+      // The folder picker itself can reject; only the read past it is handled in the service.
+      console.error('Folder import failed:', e)
+      ui.showToast(`Import failed: ${errMessage(e)}`, 'error')
+    }
+  }
+
   async function handleImportPack() {
     const content = await importExportService.pickAndReadImportFile()
     if (!content) return
     const result = importExportService.validateImport(content)
+    importSource = 'file'
     importValidation = result
     if (result.valid && result.pack) {
       importConflictPack = await importExportService.checkNameConflict(result.pack.name)
@@ -459,11 +483,7 @@
   async function handleImportConfirm(strategy: ConflictStrategy) {
     if (!importValidation?.pack) return
     try {
-      const newPackId = await importExportService.applyImport(
-        importValidation.pack,
-        strategy,
-        importConflictPack ?? undefined,
-      )
+      const newPackId = await importExportService.applyImport(importValidation.pack, strategy)
       if (newPackId) {
         ui.showToast('Pack imported successfully', 'info')
       }
@@ -526,12 +546,23 @@
         {#if activeTab === 'prompts' && promptsViewState.mode === 'browsing'}
           <Button
             icon={Download}
-            label="Import"
+            label="Import Pack"
             variant="outline"
             size="sm"
             class="h-9"
             onclick={handleImportPack}
           />
+
+          {#if canUseDirectories}
+            <Button
+              icon={FolderDown}
+              label="Import Folder"
+              variant="outline"
+              size="sm"
+              class="h-9"
+              onclick={handleImportPackDirectory}
+            />
+          {/if}
 
           <Button
             icon={Plus}
@@ -563,7 +594,7 @@
 
               <div class="relative">
                 <Button
-                  icon={Upload}
+                  icon={Download}
                   label={section.importLabel}
                   variant="outline"
                   size="sm"
@@ -843,6 +874,7 @@
   open={importDialogOpen}
   validationResult={importValidation}
   conflictPack={importConflictPack}
+  source={importSource}
   onConfirm={handleImportConfirm}
   onCancel={() => {
     importDialogOpen = false

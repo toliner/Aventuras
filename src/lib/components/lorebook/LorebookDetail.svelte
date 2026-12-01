@@ -1,7 +1,7 @@
 <script lang="ts">
-  import type { Entry, EntryType } from '$lib/types'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { story } from '$lib/stores/story.svelte'
+  import type { Entry, EntryType } from '#lib/types/index.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
   import {
     Users,
     MapPin,
@@ -13,7 +13,7 @@
     Pencil,
     Trash2,
     ArrowLeft,
-  } from 'lucide-svelte'
+  } from '@lucide/svelte'
   import LorebookEntryForm from './LorebookEntryForm.svelte'
 
   interface Props {
@@ -191,7 +191,7 @@
           <div>
             <h3 class="text-surface-400 mb-2 text-sm font-medium">Aliases</h3>
             <div class="flex flex-wrap gap-2">
-              {#each entry.aliases as alias (alias)}
+              {#each entry.aliases as alias, i (i)}
                 <span class="bg-surface-700 text-surface-300 rounded-full px-2 py-1 text-sm">
                   {alias}
                 </span>
@@ -205,7 +205,7 @@
           <div>
             <h3 class="text-surface-400 mb-2 text-sm font-medium">Keywords</h3>
             <div class="flex flex-wrap gap-2">
-              {#each entry.injection.keywords as keyword (keyword)}
+              {#each entry.injection.keywords as keyword, i (i)}
                 <span class="bg-accent-500/20 text-accent-300 rounded-full px-2 py-1 text-sm">
                   {keyword}
                 </span>
@@ -255,9 +255,6 @@
             <div>Created: {new Date(entry.createdAt).toLocaleDateString()}</div>
             <div>Updated: {new Date(entry.updatedAt).toLocaleDateString()}</div>
             <div>Source: <span class="capitalize">{entry.createdBy}</span></div>
-            {#if entry.mentionCount > 0}
-              <div>Mentions: {entry.mentionCount}</div>
-            {/if}
           </div>
         </div>
       </div>

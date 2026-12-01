@@ -3,11 +3,11 @@
     RuntimeVariable,
     RuntimeVariableType,
     RuntimeEntityType,
-  } from '$lib/services/packs/types'
-  import { database } from '$lib/services/database'
+  } from '#lib/services/packs/types.ts'
+  import { database } from '#lib/services/database.ts'
   import RuntimeVariableCard from './RuntimeVariableCard.svelte'
-  import { Button } from '$lib/components/ui/button'
-  import { Plus, Activity, AlertTriangle } from 'lucide-svelte'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Plus, Activity, AlertTriangle } from '@lucide/svelte'
 
   interface Props {
     packId: string
@@ -49,23 +49,6 @@
     }
     return groups
   })
-
-  // Compute entity type counts for soft warning
-  let entityTypeCounts = $derived.by(() => {
-    const counts: Record<RuntimeEntityType, number> = {
-      character: 0,
-      location: 0,
-      item: 0,
-      story_beat: 0,
-    }
-    for (const v of runtimeVariables) {
-      counts[v.entityType]++
-    }
-    return counts
-  })
-
-  // Active entity types (those with at least one variable)
-  let activeEntityTypes = $derived(ENTITY_TYPE_ORDER.filter((et) => grouped[et].length > 0))
 
   function nextVariableName(): string {
     let max = 0
@@ -121,10 +104,7 @@
 
   async function handleDeleteVariable(variable: RuntimeVariable) {
     try {
-      await database.withTransaction(async () => {
-        await database.deleteRuntimeVariable(variable.id)
-        await database.clearRuntimeVarFromEntities(packId, variable.id)
-      })
+      await database.deleteRuntimeVariableEverywhere(packId, variable.id)
       onVariablesChanged()
     } catch (error) {
       console.error('[RuntimeVariableManager] Failed to delete variable:', error)
@@ -137,10 +117,7 @@
     newVariableName: string,
   ) {
     try {
-      await database.withTransaction(async () => {
-        await database.updateRuntimeVariable(variableId, { variableName: newVariableName })
-        await database.renameRuntimeVarInEntities(packId, variableId, newVariableName)
-      })
+      await database.renameRuntimeVariableEverywhere(packId, variableId, newVariableName)
       onVariablesChanged()
     } catch (error) {
       console.error('[RuntimeVariableManager] Failed to rename variable:', error)
@@ -149,16 +126,7 @@
 
   async function handleTypeChange(variable: RuntimeVariable, newType: RuntimeVariableType) {
     try {
-      await database.withTransaction(async () => {
-        await database.clearRuntimeVarFromEntities(packId, variable.id)
-        await database.updateRuntimeVariable(variable.id, {
-          variableType: newType,
-          defaultValue: undefined,
-          minValue: undefined,
-          maxValue: undefined,
-          enumOptions: undefined,
-        })
-      })
+      await database.changeRuntimeVariableTypeEverywhere(packId, variable.id, newType)
       onVariablesChanged()
     } catch (error) {
       console.error('[RuntimeVariableManager] Failed to change variable type:', error)
@@ -189,13 +157,18 @@
     group[index].sortOrder = group[newIndex].sortOrder
     group[newIndex].sortOrder = tempOrder
 
-    await database.withTransaction(async () => {
-      await database.updateRuntimeVariable(group[index].id, { sortOrder: group[index].sortOrder })
-      await database.updateRuntimeVariable(group[newIndex].id, {
-        sortOrder: group[newIndex].sortOrder,
-      })
-    })
-    onVariablesChanged()
+    try {
+      await database.swapRuntimeVariableOrder(
+        { id: group[index].id, sortOrder: group[index].sortOrder },
+        { id: group[newIndex].id, sortOrder: group[newIndex].sortOrder },
+      )
+      onVariablesChanged()
+    } catch (error) {
+      console.error('[RuntimeVariableManager] Failed to reorder variables:', error)
+      // The rows kept their old order, so the list has to as well.
+      group[newIndex].sortOrder = group[index].sortOrder
+      group[index].sortOrder = tempOrder
+    }
   }
 
   // Load entity counts for all variables
@@ -234,50 +207,52 @@
       </div>
     {:else}
       <div class="space-y-5">
-        {#each activeEntityTypes as entityType (entityType)}
-          <!-- Entity type section -->
-          <div>
-            <div class="mb-2 flex items-center gap-2">
-              <h4 class="text-muted-foreground text-xs font-semibold tracking-wide uppercase">
-                {ENTITY_TYPE_LABELS[entityType]}
-              </h4>
-              <span class="text-muted-foreground text-xs">
-                ({grouped[entityType].length})
-              </span>
-            </div>
-
-            <!-- Soft warning for 10+ variables -->
-            {#if entityTypeCounts[entityType] >= 10}
-              <div
-                class="text-muted-foreground mb-2 flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs"
-              >
-                <AlertTriangle class="h-3 w-3 shrink-0" />
-                <span>
-                  10+ variables for {ENTITY_TYPE_LABELS[entityType].toLowerCase()} may increase extraction
-                  cost and reduce accuracy.
+        {#each ENTITY_TYPE_ORDER as entityType, typeIndex (typeIndex)}
+          {#if grouped[entityType].length > 0}
+            <!-- Entity type section -->
+            <div>
+              <div class="mb-2 flex items-center gap-2">
+                <h4 class="text-muted-foreground text-xs font-semibold tracking-wide uppercase">
+                  {ENTITY_TYPE_LABELS[entityType]}
+                </h4>
+                <span class="text-muted-foreground text-xs">
+                  ({grouped[entityType].length})
                 </span>
               </div>
-            {/if}
 
-            <div class="space-y-2">
-              {#each grouped[entityType] as variable, i (variable.id)}
-                <RuntimeVariableCard
-                  {variable}
-                  onUpdate={handleUpdateVariable}
-                  onDelete={() => handleDeleteVariable(variable)}
-                  onRename={(oldName, newName) =>
-                    handleRenameVariable(variable.id, oldName, newName)}
-                  onTypeChange={handleTypeChange}
-                  initialExpanded={variable.id === newlyCreatedId}
-                  entityTypeWarningCount={entityCounts[variable.id] ?? 0}
-                  onMoveUp={i > 0 ? () => moveVariable(entityType, i, 'up') : undefined}
-                  onMoveDown={i < grouped[entityType].length - 1
-                    ? () => moveVariable(entityType, i, 'down')
-                    : undefined}
-                />
-              {/each}
+              <!-- Soft warning for 10+ variables -->
+              {#if grouped[entityType].length >= 10}
+                <div
+                  class="text-muted-foreground mb-2 flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs"
+                >
+                  <AlertTriangle class="h-3 w-3 shrink-0" />
+                  <span>
+                    10+ variables for {ENTITY_TYPE_LABELS[entityType].toLowerCase()} may increase extraction
+                    cost and reduce accuracy.
+                  </span>
+                </div>
+              {/if}
+
+              <div class="space-y-2">
+                {#each grouped[entityType] as variable, i (variable.id)}
+                  <RuntimeVariableCard
+                    {variable}
+                    onUpdate={handleUpdateVariable}
+                    onDelete={() => handleDeleteVariable(variable)}
+                    onRename={(oldName, newName) =>
+                      handleRenameVariable(variable.id, oldName, newName)}
+                    onTypeChange={handleTypeChange}
+                    initialExpanded={variable.id === newlyCreatedId}
+                    entityTypeWarningCount={entityCounts[variable.id] ?? 0}
+                    onMoveUp={i > 0 ? () => moveVariable(entityType, i, 'up') : undefined}
+                    onMoveDown={i < grouped[entityType].length - 1
+                      ? () => moveVariable(entityType, i, 'down')
+                      : undefined}
+                  />
+                {/each}
+              </div>
             </div>
-          </div>
+          {/if}
         {/each}
       </div>
     {/if}

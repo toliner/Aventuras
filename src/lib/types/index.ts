@@ -1,3 +1,5 @@
+import type { RetrievalSnapshot } from '#lib/services/ai/retrieval/retrievalSnapshot.ts'
+import type { ImageOutputFormat } from '#lib/utils/imageOutput.ts'
 // Core entity types for Aventura
 export * from './card-game'
 import type { CardCampaignState, CardRuling, CardRulingStyle } from './card-game'
@@ -40,6 +42,21 @@ export interface NpcInnerState {
   updatedAt?: number
 }
 
+/**
+ * An in-story time the reader asserts an entry ended at.
+ *
+ * Every other timestamp is derived from the classifier's time progression; this is the only
+ * record of what the reader knows. See docs/architecture/story-time.md.
+ */
+export interface TimeAnchor {
+  id: string
+  storyId: string
+  entryId: string
+  assertedTime: TimeTracker
+  note: string | null
+  createdAt: number
+}
+
 export interface Story {
   id: string
   title: string
@@ -60,15 +77,7 @@ export interface Story {
 
 // Persistent retry state - lightweight version saved to database
 export type ActionInputType =
-  | 'do'
-  | 'say'
-  | 'think'
-  | 'story'
-  | 'free'
-  | 'wait'
-  | 'observe'
-  | 'time'
-  | 'continue'
+  'do' | 'say' | 'think' | 'story' | 'free' | 'wait' | 'observe' | 'time' | 'continue'
 
 export interface PersistentRetryState {
   timestamp: number
@@ -92,15 +101,35 @@ export interface PersistentRetryState {
   // Lorebook activation data for stickiness preservation (optional for backwards compatibility)
   activationData?: Record<string, number>
   storyPosition?: number
+  // The branch the generation was bound to. Absent in state written before it was recorded;
+  // such state cannot be attributed to a branch and is discarded rather than guessed at.
+  branchId?: string | null
+  // Taken while State Tracking was on: a retry rewinds through the records.
+  throughRecords?: boolean
 }
 
 export interface PersistentCharacterSnapshot {
   id: string
+  /** Left as they are by a restore when the snapshot does not hold them. */
+  name?: string
+  description?: string | null
+  npcState?: NpcInnerState | null
   traits: string[]
   status: 'active' | 'inactive' | 'deceased'
   relationship: string | null
   visualDescriptors: VisualDescriptors
   portrait: string | null // Data URL (data:image/...) or legacy base64
+  /** The translations of the text above, so a restore can put them back with it. */
+  translations?: Partial<
+    Pick<
+      Character,
+      | 'translatedName'
+      | 'translatedDescription'
+      | 'translatedRelationship'
+      | 'translatedTraits'
+      | 'translatedVisualDescriptors'
+    >
+  >
 }
 
 // Persistent style review state - saved per-story for style analysis tracking
@@ -136,6 +165,21 @@ export interface MemoryConfig {
   summaryDetail?: SummaryDetail // Detail level for chapter summaries (default: 'auto')
 }
 
+/**
+ * Target narration length for a turn. Reaches the templates as `targetResponseLength`; the
+ * pack's narrator templates decide what each length asks for.
+ */
+export type TargetLength = 'short' | 'medium' | 'long' | 'dynamic'
+
+/**
+ * How much of the narrator's role and the agency rules the turn message repeats ahead of the
+ * story content. The pack's narrator templates decide what each level says.
+ */
+export type NarratorReinforcement = 'full' | 'minimal' | 'none'
+
+/** How a story generates images: not at all, on the model's initiative, or embedded in the prose. */
+export type ImageGenerationMode = 'none' | 'agentic' | 'inline'
+
 export interface StorySettings {
   model?: string
   temperature?: number
@@ -145,30 +189,41 @@ export interface StorySettings {
   tone?: string
   themes?: string[]
   visualProseMode?: boolean // Enable HTML/CSS visual output mode
-  imageGenerationMode?: 'none' | 'agentic' | 'inline' // Image generation strategy
+  imageGenerationMode?: ImageGenerationMode
   backgroundImagesEnabled?: boolean
   referenceMode?: boolean
+  targetLength?: TargetLength
+  narratorReinforcement?: NarratorReinforcement
   customSystemPrompt?: string // Per-story Liquid template override; bypasses pack template when set
   cardRulingStyle?: CardRulingStyle
+  genreColor?: string // Library badge colour: a key of GENRE_COLORS; absent = colour by genre name
+}
+
+/** The fields a story's library card edits. */
+export interface StoryDetails {
+  title: string
+  genre: string | null
+  description: string | null
+  genreColor: string | null
+  pov: POV
+  tense: Tense
 }
 
 export interface StoryEntry {
   id: string
   storyId: string
-  type: 'user_action' | 'narration' | 'system' | 'retry'
+  type: 'user_action' | 'narration' | 'system'
   content: string
   parentId: string | null
   position: number
   createdAt: number
   metadata: EntryMetadata | null
   branchId: string | null // Branch this entry belongs to (null = main branch for legacy)
-  reasoning?: string // In-memory only reasoning (chain of thought)
+  reasoning?: string // Chain of thought, persisted (see migration 019_entry_reasoning)
   // Translation fields
   translatedContent?: string | null // Translated text for display
   translationLanguage?: string | null // Language code of translation
   originalInput?: string | null // Original user input before translation (for user_action type)
-  // Phase 1: World state delta tracking
-  worldStateDelta?: WorldStateDelta | null // World state changes caused by this entry's classification
   // Persisted action suggestions/choices for time-travel restore
   suggestedActions?: string | null // JSON blob: ActionChoice[] or Suggestion[] depending on story mode
   cardGameState?: CardCampaignState | null
@@ -190,8 +245,10 @@ export interface EntryMetadata {
   // Translation fields (for backwards compatibility, also stored in columns)
   originalInput?: string // For translateInput: original user text before translation to English
   // Turn structure: semantic action classification for user_action entries
-  actionType?: 'do' | 'say' | 'think' | 'story' | 'free' | 'wait' | 'observe' | 'time' | 'continue'
+  actionType?: ActionInputType
   cardRulingDraft?: CardRuling
+  /** What retrieval put in the prompt for this turn. Diagnostic only — nothing reads it back. */
+  retrievalSnapshot?: RetrievalSnapshot
 }
 
 export interface Character {
@@ -342,6 +399,8 @@ export interface VaultScenario {
   // Opening scene data
   firstMessage: string | null
   alternateGreetings: string[]
+  /** The in-story time a story created from this scenario starts at. Absent or null: no view. */
+  startingTime?: TimeTracker | null
 
   // Organization
   tags: string[]
@@ -416,6 +475,8 @@ export interface StoryBeat {
 export interface TemplateInitialState {
   protagonist?: Partial<Character>
   startingLocation?: Partial<Location>
+  /** The in-story time a story created from it starts at. */
+  startingTime?: TimeTracker
 }
 
 // Chapter for memory system
@@ -449,8 +510,9 @@ export interface Chapter {
   createdAt: number
 }
 
-// Checkpoint for save/restore functionality
-export interface Checkpoint {
+// Everything a checkpoint carries in both shapes below: identity, snapshot boundaries, and the
+// world state a branch created from it is seeded with.
+interface CheckpointBase {
   id: string
   storyId: string
   name: string
@@ -461,7 +523,6 @@ export interface Checkpoint {
   entryCount: number
 
   // Deep copy of state
-  entriesSnapshot: StoryEntry[]
   charactersSnapshot: Character[]
   locationsSnapshot: Location[]
   itemsSnapshot: Item[]
@@ -473,6 +534,24 @@ export interface Checkpoint {
   lorebookEntriesSnapshot?: Entry[]
 
   createdAt: number
+}
+
+// The whole persisted row: what is written, exported, synced and imported.
+export interface CheckpointRecord extends CheckpointBase {
+  entriesSnapshot: StoryEntry[]
+}
+
+/**
+ * A checkpoint as the store holds it, which is every checkpoint in the open story for the whole
+ * session. `entriesSnapshot` is left on disk: it copies the story up to that point, so the
+ * checkpoints of one story outweigh the story itself several times over, and the only thing read
+ * from it is the anchoring entry's branch — which `branchId` now carries instead.
+ */
+export interface Checkpoint extends CheckpointBase {
+  /** Branch of the anchoring entry; null means main. Meaningless while `anchored` is false. */
+  branchId: string | null
+  /** Whether `lastEntryId` still resolves to an entry. False makes the checkpoint orphaned. */
+  anchored: boolean
 }
 
 // Branch for story branching/alternate timeline support
@@ -520,9 +599,6 @@ export interface Entry {
   injection: EntryInjection
 
   // Metadata
-  firstMentioned: string | null // Entry ID where first mentioned
-  lastMentioned: string | null // Entry ID where last mentioned
-  mentionCount: number
   createdBy: EntryCreator
   createdAt: number
   updatedAt: number
@@ -650,7 +726,7 @@ export interface EntryPreview {
 
 // ===== Lore Management System (per design doc section 3.4) =====
 
-export type LoreChangeType = 'create' | 'update' | 'merge' | 'delete' | 'complete'
+export type LoreChangeType = 'create' | 'update' | 'merge' | 'delete'
 
 export interface LoreChange {
   type: LoreChangeType
@@ -666,37 +742,19 @@ export interface LoreManagementResult {
   sessionId: string
 }
 
-// ===== Agentic Session Tracking =====
-
-export interface AgenticSession {
-  id: string
-  type: 'lore-management' | 'agentic-retrieval' | 'timeline-fill'
-  storyId: string
-  status: 'running' | 'completed' | 'failed' | 'cancelled'
-  startedAt: number
-  completedAt: number | null
-  messageCount: number
-  // Session is stored separately, not persisted to DB
+/** The chapter that triggered a lore run and the entries it was summarized from. */
+export interface LoreNewChapterInput {
+  chapter: Chapter
+  entries: StoryEntry[]
 }
 
 // UI State types
 export type ActivePanel =
-  | 'story'
-  | 'library'
-  | 'settings'
-  | 'templates'
-  | 'lorebook'
-  | 'memory'
-  | 'vault'
-  | 'gallery'
+  'story' | 'library' | 'settings' | 'templates' | 'lorebook' | 'memory' | 'vault' | 'gallery'
 export type SidebarTab = 'characters' | 'locations' | 'inventory' | 'quests' | 'time' | 'branches'
 
-export interface UIState {
-  activePanel: ActivePanel
-  sidebarTab: SidebarTab
-  sidebarOpen: boolean
-  settingsModalOpen: boolean
-}
+/** Left to right on screen, so the last of them is the one nearest the story. */
+export type NavPanelTab = 'timeline' | 'navigation'
 
 // Provider types matching Vercel AI SDK providers
 export type ProviderType =
@@ -722,8 +780,6 @@ export type ProviderType =
 export interface TextModel {
   id: string
   reasoning?: boolean
-  /** Whether the model uses a token budget for reasoning (Gemini 2.x, Anthropic) instead of effort levels */
-  isBudgetReasoning?: boolean
   structuredOutput?: boolean
 }
 
@@ -758,20 +814,29 @@ export interface APISettings {
   maxTokens: number
   reasoningEffort: ReasoningEffort // Reasoning effort for the main narrative model
   manualBody: string // Manual request body JSON for the main narrative model
-  enableThinking: boolean // Legacy toggle for reasoning (backward compatibility)
   llmTimeoutMs: number // Request timeout in milliseconds (default: 360000 = 6 minutes)
 }
 
-export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high'
+import type { LanguageModelV4CallOptions } from '@ai-sdk/provider'
+export type ReasoningEffort = Exclude<
+  NonNullable<LanguageModelV4CallOptions['reasoning']>,
+  'provider-default'
+>
 
 import type { ThemeId as ThemeIdImport } from '../../themes/themes'
 export type ThemeId = ThemeIdImport
 
+import type { ActivityReporting } from '#lib/services/activity/index.ts'
+
 export type FontSource = 'default' | 'system' | 'google'
+
+export type FontSizeOption = 'small' | 'medium' | 'large' | 'xlarge' | 'xxlarge'
 
 export interface UISettings {
   theme: ThemeId
-  fontSize: 'small' | 'medium' | 'large'
+  /** The Custom theme's stylesheet as the user wrote it; scoped when applied. */
+  customThemeCss: string
+  fontSize: FontSizeOption
   fontFamily: string
   fontSource: FontSource
   showWordCount: boolean
@@ -782,15 +847,42 @@ export interface UISettings {
   disableActionPrefixes: boolean
   showReasoning: boolean
   sidebarWidth: number
+  navPanelWidth: number
   autoScroll: boolean
   showScrollToTop: boolean
   showScrollToBottom: boolean
   storyMaxWidth: '2xl' | '3xl' | '4xl' | '5xl' | '7xl' | '9xl'
+  /** Show each entry's number and in-story time in the story view. */
+  showEntryNumberAndTime: boolean
+  /** Mark where each chapter begins in the story view, with its title and summary. */
+  showChapterBanners: boolean
+  /** Colour quoted speech in story text. Has no effect on Visual Prose stories. */
+  highlightDialogue: boolean
+  /**
+   * Hex colour for quoted speech. Empty means "the current theme's accent" — with 26
+   * themes a fixed hex clashes somewhere, so the default defers to the theme via a
+   * CSS fallback rather than picking a colour on the user's behalf.
+   */
+  dialogueColor: string
+  /** Android-only: ask the keyboard not to learn from what is typed. */
+  incognitoKeyboard: boolean
+  /**
+   * How much of a turn's own progress the story view reports while generating.
+   * `line` is the collapsed status line, `tree` opens the full timeline. Independent of
+   * `debugMode`: that captures request payloads, this captures what ran and for how long.
+   */
+  activityReporting: ActivityReporting
 }
 
+/**
+ * Note: an `autoDownload` flag lived here and is gone. It installed the update
+ * unattended, which on Windows launches the NSIS installer mid-session, and it could
+ * never do anything at all on Android, where the app cannot install its own APK. The
+ * dialog covers the same ground in one click, with the user present. A stored value for
+ * it is simply ignored, as with any other legacy settings key.
+ */
 export interface UpdateSettings {
   autoCheck: boolean // Check for updates on startup
-  autoDownload: boolean // Automatically download updates
   checkInterval: number // Hours between update checks (0 = only on startup)
   lastChecked: number | null // Timestamp of last check
 }
@@ -800,21 +892,82 @@ export interface UpdateSettings {
 export type ImageProviderType =
   | 'nanogpt'
   | 'openai'
+  | 'openai-compatible'
   | 'openrouter'
-  | 'chutes'
   | 'pollinations'
   | 'google'
   | 'zhipu'
   | 'comfyui'
   | 'a1111'
 
-export interface ImageProfile {
-  id: string
-  name: string
+export interface ReferenceImageConstraints {
+  maxBytes?: number
+  /** Pixels, applied to each side. */
+  minSide?: number
+  maxSide?: number
+  mimeTypes?: string[]
+}
+
+export interface ImageModelCapabilities {
+  /** Absent means unknown. */
+  supportsImg2Img?: boolean
+  /** How many reference images one request takes; absent means no known limit. */
+  maxReferenceImages?: number
+  /** The model edits only: a request without a reference fails. */
+  requiresReferenceImage?: boolean
+  referenceConstraints?: ReferenceImageConstraints
+  /**
+   * The exact values this model accepts for its size parameter, verbatim.
+   *
+   * Not normalised: NanoGPT's catalogue mixes `1024x1024` with `square_hd`, `auto` and
+   * `1k`/`2k`/`4k`, and a model offering only the latter has no dimensions to normalise to.
+   */
+  supportedResolutions?: string[]
+  /** The `w:h` ratios this model accepts, verbatim; options like `auto` are left out. */
+  supportedAspectRatios?: string[]
+  /** The fewest pixels a request may ask for. Set only by a profile's override, never listed. */
+  minPixels?: number
+  /** Formats the model returns on request; absent means unknown, and no format is sent. */
+  outputFormats?: ImageOutputFormat[]
+  /** Formats that take a compression level; absent means none do. */
+  compressionFormats?: ImageOutputFormat[]
+}
+
+/** What a profile says about its model where the provider publishes nothing usable. A blank field defers to the provider. */
+export interface ImageCapabilityOverride {
+  minPixels?: number
+  /** Sizes to send, as `WxH`. */
+  sizes?: string[]
+  references?: boolean
+  /** Formats the host returns on request. */
+  outputFormats?: ImageOutputFormat[]
+  /** The host takes a compression level for its lossy formats. */
+  outputCompression?: boolean
+}
+
+declare const imageConnectionBrand: unique symbol
+
+/** The provider, key and URL a provider is built from. Only `imageConnectionFor` makes one. */
+export interface ImageProviderConnection {
+  readonly [imageConnectionBrand]: true
   providerType: ImageProviderType
   apiKey: string
+  baseUrl: string | undefined
+}
+
+/** An `ImageProfile` as parsed from the settings blob, before its provider is checked. */
+export type StoredImageProfile = Omit<ImageProfile, keyof ImageProviderConnection> & {
+  providerType: string
+  apiKey: string
   baseUrl?: string
+}
+
+export interface ImageProfile extends ImageProviderConnection {
+  id: string
+  name: string
   model: string
+  /** Saved only for providers that take one. */
+  capabilityOverride?: ImageCapabilityOverride
   providerOptions: Record<string, unknown>
   createdAt: number
 }
@@ -849,51 +1002,6 @@ export interface EmbeddedImage {
  * (RustWebViewClient.shouldInterceptRequest). Keep these paths metadata-only.
  */
 export type EmbeddedImageMeta = Omit<EmbeddedImage, 'imageData'>
-
-// ===== Inline Image Generation System =====
-
-/**
- * Parsed <pic> tag from narrative content.
- * Used for inline image generation mode where AI embeds image tags directly in narrative.
- */
-export interface InlineImageTag {
-  /** Full original tag text (e.g., '<pic prompt="..." characters="..."></pic>') */
-  originalTag: string
-  /** Start position in content */
-  startIndex: number
-  /** End position in content */
-  endIndex: number
-  /** Image generation prompt */
-  prompt: string
-  /** Character names for portrait reference */
-  characters: string[]
-  /** Generated image ID (assigned during processing) */
-  imageId?: string
-  /** Processing status */
-  status: 'pending' | 'generating' | 'complete' | 'failed'
-}
-
-export type ImageSize = '512x512' | '1024x1024' | '1536x1536' | '2048x2048'
-
-export interface ImageGenerationSettings {
-  enabled: boolean // Toggle for image generation (default: false)
-  profileId: string | null // API profile to use for image generation
-  model: string // Image model (default: 'z-image-turbo')
-  styleId: string // Selected image style template
-  portraitStyleId?: string // Character portrait style template
-  size: ImageSize // Regular image size
-  referenceSize?: ImageSize // Reference image size
-  portraitSize?: ImageSize // Portrait image size
-  maxImagesPerMessage: number // Max images to generate per narrative (default: 2)
-
-  // Prompt analysis model settings (for identifying imageable scenes)
-  promptProfileId: string | null // API profile for prompt analysis
-  promptModel: string
-  promptTemperature: number
-  promptMaxTokens: number
-  reasoningEffort: ReasoningEffort
-  manualBody: string
-}
 
 export interface GenerationPreset {
   id: string
@@ -937,6 +1045,8 @@ export interface ExperimentalFeatures {
   lightweightBranches: boolean
   /** Number of entries between automatic world state snapshots (for fast rollback) */
   autoSnapshotInterval: number
+  /** When State Tracking was last turned on; a header written before it cannot vouch for a run. */
+  trackingEnabledSince: number | null
   /** Android: Keep generation alive when app is backgrounded or screen is locked */
   backgroundGeneration: boolean
   /** Android: Send OS notification when generation completes while app is backgrounded */
@@ -995,9 +1105,8 @@ export interface StoryBeatBeforeState {
 }
 
 /**
- * Records the complete world state change caused by a single classification.
- * Stored as JSON on the story_entries.world_state_delta column.
- * Contains enough information to fully undo the classification's effects.
+ * The world state change one classification made, as story files written before change records
+ * carry it on each entry. Import turns it into records (`fromWorldStateDelta`).
  */
 export interface WorldStateDelta {
   /** The raw classification result that was applied (stored as-is for debugging/audit) */
@@ -1024,10 +1133,85 @@ export interface WorldStateDelta {
   }
 }
 
+export type TrackedEntityType = 'character' | 'location' | 'item' | 'story_beat' | 'lorebook_entry'
+
 /**
- * Periodic full snapshot of world state for fast rollback reconstruction.
- * Instead of replaying all deltas from the start, rollback can start from the
- * nearest snapshot and only replay/undo deltas from there.
+ * Who made a change: the classifier, the story-image generator's portraits (`image`), lore
+ * management after a chapter (`chapter`), a lore management run the reader started (`tidy`), or
+ * the reader (`manual`).
+ */
+export type ChangeOrigin = 'classifier' | 'image' | 'chapter' | 'tidy' | 'manual'
+
+/** `softDelete` sets the row's tombstone flag; `delete` removes the row. */
+export type ChangeOp = 'create' | 'update' | 'delete' | 'softDelete'
+
+interface WorldStateRecordBase {
+  id: string
+  storyId: string
+  branchId: string | null
+  entryId: string
+  /** Write order within the story. */
+  seq: number
+  createdAt: number
+}
+
+/**
+ * One write to one entity. `entityId` is the row written, which on a lightweight branch can be
+ * an override or a tombstone.
+ * - create: `before` is the row this one shadows (null for a new entity); `after` is the full row.
+ * - update: `before`/`after` hold only the changed fields.
+ * `after` is absent on the classifier's records: they are written with the snapshot that follows
+ * them, so none is ever applied late.
+ * - delete / softDelete: `before` is the full row; `after` is `{ mergedInto }` when a lore
+ *   session merged the row into the entry it names, and null otherwise.
+ */
+export interface WorldStateChangeRecord extends WorldStateRecordBase {
+  kind: 'change'
+  origin: ChangeOrigin
+  entityType: TrackedEntityType
+  entityId: string
+  op: ChangeOp
+  before: Record<string, unknown> | null
+  after: Record<string, unknown> | null
+}
+
+/** Written for every narration classified while tracking is on, even when nothing changed. */
+export interface WorldStateHeaderRecord extends WorldStateRecordBase {
+  kind: 'header'
+  continuous: boolean
+  /** `classifier` marks history recorded before lorebook and manual changes were tracked. */
+  coverage: 'full' | 'classifier'
+}
+
+export interface WorldStateBreakRecord extends WorldStateRecordBase {
+  kind: 'break'
+}
+
+export type WorldStateRecord =
+  WorldStateChangeRecord | WorldStateHeaderRecord | WorldStateBreakRecord
+
+/**
+ * Where a snapshot, a checkpoint or a chapter was made in the write order, stored with the
+ * records as kind `mark`. A snapshot or checkpoint holds every record before its mark; a
+ * chapter's lore sessions are recorded after its own. Lives as long as what it marks.
+ */
+export interface WorldStateMark {
+  id: string
+  storyId: string
+  branchId: string | null
+  /** The snapshot's entry, the checkpoint's last entry, the chapter's end entry. */
+  entryId: string
+  seq: number
+  entityType: WorldStateMarkType
+  entityId: string
+  createdAt: number
+}
+
+export type WorldStateMarkType = 'snapshot' | 'checkpoint' | 'chapter'
+
+/**
+ * A full world state saved at an entry: every few entries while State Tracking is on, and on
+ * each written branch when it is turned off. A past state is rebuilt from the nearest one after it.
  */
 export interface WorldStateSnapshot {
   id: string

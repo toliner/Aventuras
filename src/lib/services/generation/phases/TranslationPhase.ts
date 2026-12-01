@@ -6,8 +6,8 @@
  * - Coordinate translations (narration, suggestions, action choices done elsewhere)
  * - Handle translation errors gracefully (non-fatal)
  *
- * NOTE: Translation service is currently stubbed. This phase gracefully handles
- * errors so the pipeline continues even when translation fails.
+ * Errors are handled gracefully (non-fatal) so the pipeline continues even when
+ * a translation call fails.
  */
 
 import type {
@@ -17,26 +17,35 @@ import type {
   AbortedEvent,
   ErrorEvent,
 } from '../types'
-import type { TranslationSettings } from '$lib/types'
-import type { TranslationResult } from '$lib/services/ai/utils/TranslationService'
-import { TranslationService } from '$lib/services/ai/utils/TranslationService'
+import type { TranslationSettings } from '#lib/types/index.ts'
+import type { TranslationResult } from '#lib/services/ai/utils/TranslationService.ts'
+import { TranslationService } from '#lib/services/ai/utils/TranslationService.ts'
 
 /** Dependencies for translation phase - injected to avoid tight coupling */
+import { NO_ACTIVITY, failStep, type ActivityReporter } from '#lib/services/activity/index.ts'
+
 export interface TranslationDependencies {
   translateNarration: (
     content: string,
     targetLanguage: string,
     isVisualProse: boolean,
+    storyId: string | undefined,
+    activityParentId?: string,
   ) => Promise<TranslationResult>
 }
 
 /** Input for the translation phase */
 export interface TranslationInput {
+  /** Story whose pack supplies the translation template. */
+  storyId: string
   narrativeContent: string
   narrativeEntryId: string
   isVisualProse: boolean
   translationSettings: TranslationSettings
   abortSignal?: AbortSignal
+  activity?: ActivityReporter
+  /** Step this phase's own reporting nests under. */
+  activityParentId?: string | null
 }
 
 /** Result from translation phase */
@@ -44,6 +53,8 @@ export interface TranslationResult2 {
   translated: boolean
   translatedContent: string | null
   targetLanguage: string | null
+  /** Narration translation is off in settings. */
+  skippedReason?: 'disabled'
 }
 
 /**
@@ -58,7 +69,7 @@ export class TranslationPhase {
   async *execute(input: TranslationInput): AsyncGenerator<GenerationEvent, TranslationResult2> {
     yield { type: 'phase_start', phase: 'translation' } satisfies PhaseStartEvent
 
-    const { narrativeContent, isVisualProse, translationSettings, abortSignal } = input
+    const { storyId, narrativeContent, isVisualProse, translationSettings, abortSignal } = input
 
     // Check if translation should be skipped
     if (!TranslationService.shouldTranslateNarration(translationSettings)) {
@@ -66,6 +77,7 @@ export class TranslationPhase {
         translated: false,
         translatedContent: null,
         targetLanguage: null,
+        skippedReason: 'disabled',
       }
 
       yield {
@@ -88,12 +100,32 @@ export class TranslationPhase {
 
     const targetLanguage = translationSettings.targetLanguage
 
+    const activity = input.activity ?? NO_ACTIVITY
+    const callId = activity.startStep(`Translating to ${targetLanguage}`, {
+      parentId: input.activityParentId,
+      isLLM: true,
+    })
+
     try {
       const translationResult = await this.deps.translateNarration(
         narrativeContent,
         targetLanguage,
         isVisualProse,
+        storyId,
+        callId,
       )
+      // Absorbed by the service, which hands the original back: there is nothing to save.
+      if (translationResult.failure) {
+        activity.endStep(callId, 'failed', undefined, translationResult.failure)
+        const result: TranslationResult2 = {
+          translated: false,
+          translatedContent: null,
+          targetLanguage: null,
+        }
+        yield { type: 'phase_complete', phase: 'translation', result } satisfies PhaseCompleteEvent
+        return result
+      }
+      activity.endStep(callId)
 
       if (abortSignal?.aborted) {
         yield { type: 'aborted', phase: 'translation' } satisfies AbortedEvent
@@ -114,10 +146,12 @@ export class TranslationPhase {
         type: 'phase_complete',
         phase: 'translation',
         result,
+        activityParentId: input.activityParentId ?? undefined,
       } satisfies PhaseCompleteEvent
 
       return result
     } catch (error) {
+      failStep(activity, callId, error)
       if (error instanceof Error && error.name === 'AbortError') {
         yield { type: 'aborted', phase: 'translation' } satisfies AbortedEvent
         return {

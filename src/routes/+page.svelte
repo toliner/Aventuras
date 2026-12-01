@@ -1,13 +1,17 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { database } from '$lib/services/database'
-  import { settings } from '$lib/stores/settings.svelte'
-  import { grammarService } from '$lib/services/grammar'
-  import { updaterService } from '$lib/services/updater'
-  import { packService } from '$lib/services/packs/pack-service'
-  import { warmupAllProfiles } from '$lib/services/modelHealthOrchestrator'
-  import AppShell from '$lib/components/layout/AppShell.svelte'
-  import WelcomeScreen from '$lib/components/intro/WelcomeScreen.svelte'
+  import { database } from '#lib/services/database.ts'
+  import { errMessage } from '#lib/utils/error.ts'
+  import { initPlatform } from '#lib/utils/platform.ts'
+  import { settings } from '#lib/stores/settings.svelte.ts'
+  import { grammarService } from '#lib/services/grammar.ts'
+  import { updaterService } from '#lib/services/updater.ts'
+  import { updateNotifier } from '#lib/stores/updateNotifier.svelte.ts'
+  import { packService } from '#lib/services/packs/pack-service.ts'
+  import { warmupAllProfiles } from '#lib/services/modelHealthOrchestrator.ts'
+  import { warmSlotCapabilities } from '#lib/services/ai/image/index.ts'
+  import AppShell from '#lib/components/layout/AppShell.svelte'
+  import WelcomeScreen from '#lib/components/intro/WelcomeScreen.svelte'
 
   let initialized = $state(false)
   let error = $state<string | null>(null)
@@ -15,8 +19,18 @@
 
   onMount(async () => {
     try {
+      await initPlatform()
+
       // Initialize database connection
       await database.init()
+
+      // Nothing from a previous run is still generating. Awaited so it cannot touch a new
+      // generation, but a failure here must not stop the app from starting.
+      try {
+        await database.failInterruptedEmbeddedImages()
+      } catch (err) {
+        console.error('[Images] Startup sweep failed:', err)
+      }
 
       // Seed prompt templates into the database (idempotent)
       await packService.initialize()
@@ -39,38 +53,37 @@
 
       // Check for updates on startup if enabled (don't await, run in background)
       if (settings.updateSettings.autoCheck) {
-        const { checkInterval, lastChecked, autoDownload } = settings.updateSettings
+        const { checkInterval, lastChecked } = settings.updateSettings
         const now = Date.now()
         const shouldCheck =
           checkInterval <= 0
             ? true
             : !lastChecked || now - lastChecked >= checkInterval * 60 * 60 * 1000
 
-        if (shouldCheck) {
-          updaterService
-            .checkForUpdates()
-            .then(async (updateInfo) => {
-              await settings.setLastChecked(Date.now())
-              if (updateInfo.available) {
-                console.log(`[Updater] Update available: v${updateInfo.version}`)
-
-                // Auto-download if enabled
-                if (autoDownload) {
-                  console.log('[Updater] Auto-downloading update...')
-                  updaterService.downloadAndInstall().catch(console.error)
-                }
-              }
-            })
-            .catch(console.error)
-        }
+        if (shouldCheck) void checkForUpdatesOnStartup()
       }
+
+      warmSlotCapabilities().catch((err) => console.warn('[ImageCapabilities] warmup failed', err))
 
       initialized = true
     } catch (e) {
       console.error('Initialization error:', e)
-      error = e instanceof Error ? e.message : 'Failed to initialize application'
+      error = errMessage(e)
     }
   })
+
+  // A failed startup check stays silent: the user did not ask for it and cannot act on it.
+  // The manual button in Settings reports failures.
+  async function checkForUpdatesOnStartup() {
+    try {
+      const updateInfo = await updaterService.checkForUpdates()
+      await settings.setLastChecked(Date.now())
+      // A dialog, not a log line: a console message reaches nobody outside a dev build.
+      updateNotifier.show(updateInfo)
+    } catch (err) {
+      console.error('[Updater] Startup check failed:', err)
+    }
+  }
 
   async function handleProviderSetupComplete() {
     showProviderSetup = false

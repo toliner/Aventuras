@@ -1,283 +1,123 @@
 # Aventuras
 
-## Overview
+Interactive fiction with an AI that remembers. Play a text adventure or write collaboratively,
+on desktop and Android, with any LLM provider you like — cloud or running on your own machine.
 
-Aventuras is a desktop and mobile interactive fiction application offering multiple story modes (Adventure Mode, Creative Writing Mode), deep AI integration via major providers, an advanced Memory System, dynamic Lorebook, and an autonomous Lore Management Agent. The app provides a robust set of writing tools and world tracking features, ensuring contextually rich and coherent AI-generated narratives.
+Aventuras keeps the story straight: chapters are summarized as you play, a lorebook feeds the
+right entries into the right scene, an agent tidies that lorebook behind you, and the world
+state — who is present, where you are, what you carry — is tracked turn by turn.
 
-## Features
+## Highlights
 
-### Story Modes
+- **Story modes** — Adventure with multiple-choice actions and world tracking, Creative Writing
+  with freeform AI suggestions, and Card Game campaigns with deck-based actions.
+  Adventure mode supports NPC initiative and player actions such as waiting or observing.
+- **Any provider** — OpenRouter, OpenAI, Anthropic, Google, xAI, Groq, DeepSeek, Mistral, Z.AI,
+  NanoGPT, Chutes, Pollinations, NVIDIA NIM, plus local llama.cpp, LM Studio and Ollama.
+  Streaming, extended thinking, and per-subsystem **Agent Profiles** so retrieval, classification
+  and narration can each use a different model.
+- **Memory that scales** — automatic chapter summarization, and a retrieval step that goes and
+  finds what the current scene needs from everything that came before.
+- **Lorebook** — characters, locations, items, factions, concepts and events, with aliases,
+  secrets, keyword and relevance-based injection, SillyTavern import, and an autonomous agent
+  that consolidates duplicates and fills gaps.
+- **The Vault** — a cross-story library of reusable characters, lorebooks and scenarios, with a
+  tool-calling assistant that edits them and shows you a diff before anything lands.
+- **Every prompt is editable** — they are Liquid templates, all of them, in an in-app editor.
+- **Images** — inline `<pic>` illustrations, scene backgrounds and character portraits, across
+  nine backends including local ComfyUI (0.26.0 or later) and A1111.
+- **Writing tools** — local grammar checking (Harper/WASM), style analysis for repetition,
+  suggestions that match how you write.
+- **Yours to keep** — SQLite on your machine, full backup/restore, `.avt` story export, LAN sync
+  between devices over QR pairing, and an optional translation layer over the whole app.
+- **Story time** — every entry knows when it happens in the story's world. Anchor the moments you
+  are sure of, and reconcile the stretches between them when the clock drifts.
+- **26 themes**, adjustable text size, dialogue highlighting.
 
-- **Adventure Mode** - Interactive fiction with multiple-choice actions and world tracking
-- **Creative Writing Mode** - Freeform collaborative writing with AI-generated suggestions
-- **POV Options** - First, second, or third person perspective
-- **Tense Control** - Past or present tense narrative style
+## Guides
 
-### AI Integration
+- [Story time](guides/story-time.md) — why story time drifts, anchors and reference points,
+  timeline anomalies, reconciling a stretch, and a new story's starting time.
+- [Prompt packs as folders](guides/prompt-packs-as-folders.md) — keeping a custom prompt pack in
+  step with each release through git, and what an exported folder holds.
 
-- Use any OpenAI-compatible gateway or provider like OpenRouter, NanoGPT, llama.cpp, LM Studio, and more
-- Streaming responses with real-time text generation
-- Configurable models, temperature, and token limits
-- Extended thinking/reasoning support with configurable effort levels
-- API profiles for saving multiple configurations
+## Install
 
-### Memory System
+Pre-built binaries are on the [Releases](https://github.com/toliner/Aventuras/releases) page:
 
-- Automatic chapter summarization to manage context windows
-- Configurable token thresholds and chapter buffers
-- Manual chapter creation and resummarization
-- AI-powered memory retrieval for relevant past events
-- Chapter metadata tracking (keywords, characters, locations, plot threads)
-- In-story time tracking per chapter
+| Platform | Download                                                       | Minimum                                                                  |
+| -------- | -------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Windows  | `Aventuras_vX.Y.Z_x64-setup.exe`                               | Windows 10                                                               |
+| macOS    | `Aventuras_vX.Y.Z_x64.dmg` / `_aarch64.dmg`                    | macOS 13.3                                                               |
+| Linux    | `Aventuras_vX.Y.Z_amd64.deb` / `.AppImage`, or `_x86_64.rpm`   | WebKitGTK 2.40 for the `.deb` / `.rpm`; the AppImage carries its own, needs glibc 2.35 |
+| Android  | `Aventuras_vX.Y.Z.apk`                                         | Android 8, with System WebView 111 or later                              |
+| iOS      | `Aventuras_vX.Y.Z_ios-arm64-unsigned.ipa` (sideload; unsigned) | iOS 26                                                                   |
 
-### Lorebook
+The minimums come from each platform's web engine, OS and runtime requirements. They are derived from documentation and
+have not been tested on devices at those versions; see
+[docs/development/platform-support.md](docs/development/platform-support.md).
 
-- Unified entry system for characters, locations, items, factions, concepts, and events
-- Dynamic state tracking (relationships, inventory, discoveries)
-- Keyword-based and relevance-based context injection
-- Hidden information and secrets system
-- Aliases for flexible entry referencing
-- Import/export support (JSON, YAML, SillyTavern format)
-- SillyTavern character card import (V1/V2 JSON and PNG)
-- AI-assisted autonomous lore management agent
+No API keys in config files — providers are set up in the app, under Settings → API Settings.
 
-### Writing Tools
+## Build from source
 
-- Local grammar checking powered by Harper.js (WebAssembly)
-- AI-powered style analysis for repetitive words and phrases
-- Action suggestions that match player writing style
-- Persistent action suggestions between sessions
-
-### World Tracking
-
-- Character relationships and dispositions with portrait support
-- Location visits and changes with automatic discovery
-- Inventory management with equipment tracking
-- Quest/story beat progression (milestones, revelations, plot points)
-- In-story time tracking (years, days, hours, minutes)
-- Collapsible UI cards for all world elements
-
-### Templates
-
-- Built-in genre templates (fantasy, sci-fi, mystery, horror, slice of life)
-- Custom template creation with system prompts
-- Initial state configuration (protagonist, locations, items)
-- Opening scene text support
-
-### Image Generation
-
-- Embedded image generation in story entries
-- AI-powered imageable scene detection
-- NanoGPT provider integration
-- Character portrait support for visual consistency
-- Configurable image size (512x512 or 1024x1024)
-
-### Save and Restore
-
-- Named checkpoints with full state snapshots
-- Retry system for undoing actions and generating alternatives
-- Character and time state preservation on retry
-
-### Network Sync
-
-- Local network sync between devices
-- QR code connection for easy pairing
-- Push/pull stories between devices
-- Server mode for sharing stories
-
-### UI Customization
-
-- Multiple themes (dark, light, light solarized, retro console, fallen down)
-- Custom font selection (system or Google fonts)
-- Adjustable text size (small, medium, large)
-- Word count display toggle
-
-### Cross-Platform
-
-- Desktop (Windows, macOS, Linux)
-- Android (APK)
-- iOS (planned)
-
-## Installation
-
-### Download Pre-built Binaries
-
-Pre-compiled binaries are available on the [Releases](https://github.com/AventurasTeam/Aventuras/releases) page:
-
-| Platform | Download                                  |
-| -------- | ----------------------------------------- |
-| Windows  | `aventuras_x.x.x_x64-setup.exe`           |
-| macOS    | `aventuras_x.x.x_x64.dmg`                 |
-| Linux    | `aventuras_x.x.x_amd64.deb` / `.AppImage` |
-| Android  | `aventuras-release.apk`                   |
-
-## Upgrading
-
-Default template packs refresh automatically when the app upgrades: when a built-in template's
-content changes between versions, the installed **Default** pack is updated to match on the next
-launch. Unsaved edits made directly to a default-pack template are reset by this refresh — copy a
-template into a **custom pack** (Vault → Prompts) to preserve modifications.
-
-Custom packs and story-level custom system prompts are never modified by an upgrade.
-
-Story-level custom system prompts can opt in to the newer template variables `{{ npcStateBlock }}`
-(the budgeted NPC current-state briefing) and `{{ actionType }}` (the semantic type of the latest
-player action). A custom prompt that omits these variables degrades silently — it renders without
-that content and never errors — so existing custom prompts keep working unchanged.
-
-## Tech Stack
-
-- **Language**: TypeScript (strict mode)
-- **Frontend Framework**: SvelteKit 2
-- **State Management**: Svelte 5 runes (`$state`, `$derived`, `$props`)
-- **Backend Framework**: Tauri 2 (Desktop/Android via Rust)
-- **Styling**: Tailwind CSS, shadcn-svelte
-- **Database**: SQLite (via `@tauri-apps/plugin-sql`)
-- **AI**: OpenAI-compatible APIs (OpenRouter, AI SDK), Local NLP via Harper.js (WASM)
-- **Package Manager**: npm
-
-## Development
-
-### Requirements
-
-- Node.js 18+
-- Rust (latest stable)
-- (Optional) Android SDK, NDK, Java 17+ for Android builds
-
-### Setup & Run Commands
+Requires the Node.js version in [`.nvmrc`](.nvmrc), the latest stable Rust, (for Android) the
+Android SDK, NDK r27d and JDK 21–24, and (for iOS) a Mac with Xcode.
 
 ```bash
-# Clone the repository
-git clone https://github.com/AventurasTeam/Aventuras.git
-cd aventuras
-
-# Install dependencies
+git clone https://github.com/toliner/Aventuras.git
+cd Aventuras
 npm install
-
-# Start Tauri development window (Desktop)
-# Hot-reloading is fully supported for all Svelte/TypeScript code changes
 npx tauri dev
 ```
 
-### Scripts
+| Script            | Does                                                               |
+| ----------------- | ------------------------------------------------------------------ |
+| `npm run dev`     | Vite dev server (frontend only)                                    |
+| `npx tauri dev`   | full app, with hot reload                                          |
+| `npm run build`   | production build                                                   |
+| `npm run check`   | type checking (`svelte-check`)                                     |
+| `npm test`        | test suite (Vitest)                                                |
+| `npm run lint`    | `lint:ts` (ESLint) and `lint:rust` (rustfmt, Clippy); `:fix` fixes |
+| `npm run format`  | Prettier                                                           |
+| `npm run release` | version bump, tag and push                                         |
 
-Available `npm run` scripts:
+Desktop builds are `npx tauri build`; Android and iOS are documented in
+[docs/development/release.md](docs/development/release.md). iOS produces an **unsigned**
+device `.ipa` (no Apple certificates or signing secrets — see
+[docs/development/ios-build-target.md](docs/development/ios-build-target.md) for the full
+account of how the target was added and how the unsigned CI pipeline works).
 
-- `build`: Build for production
-- `check`: Run `svelte-check` (type checking)
-- `check:watch`: Watch mode type checking
-- `test`: Run the Vitest test suite once (`vitest run`)
-- `test:watch`: Run Vitest in watch mode
-- `tauri`: Tauri CLI commands
-- `release`: Run release script (`node scripts/release.js`)
-- `lint`: Run ESLint
-- `lint:fix`: Fix ESLint issues
-- `format`: Format code with Prettier
+## Tech stack
 
-### Tests
+TypeScript (strict) · SvelteKit 3 · Svelte 5 runes · Tauri 2 (Rust) · Tailwind + bits-ui ·
+SQLite (`tauri-plugin-sql` / `sqlx`) · Vercel AI SDK · LiquidJS · CodeMirror 6 · Zod ·
+Harper.js (WASM) · Vitest
 
-Unit and integration tests run on [Vitest](https://vitest.dev).
+## Contributing
 
-```bash
-# Run the full suite once
-npm run test
+Start with [docs/](docs/README.md) — the architecture is documented per area, and
+[CLAUDE.md](CLAUDE.md) has the conventions. CI runs lint, type-check, tests and a build on every
+PR against `master`, `develop` or `dev`.
 
-# Run in watch mode during development
-npm run test:watch
-```
+## Custom story prompts
 
-### Environment Variables
+Adventure templates can use `{{ npcStateBlock }}` for active NPC goals and plans and
+`{{ actionType }}` for the player's latest action type. Both variables are optional in story-level
+custom prompts.
 
-- TODO: Document any required or optional environment variables (e.g., specific build or deployment variables).
-- **API Keys**: Configured primarily via the UI (Settings -> API Settings).
+## External access (MCP server)
 
-### Project Structure
-
-```text
-aventuras/
-├── src/                  # SvelteKit frontend source
-│   ├── routes/           # SvelteKit pages (+page.svelte, +layout.svelte)
-│   ├── lib/              # Shared application logic and components
-│   │   ├── components/   # UI components (PascalCase.svelte)
-│   │   ├── services/     # Business logic classes/modules (AI, DB, etc.)
-│   │   ├── stores/       # Svelte stores (*.svelte.ts for runes)
-│   │   ├── types/        # TypeScript types
-│   │   └── utils/        # Utility functions
-├── src-tauri/            # Rust backend
-│   ├── gen/android/      # Android scaffold files (DO NOT OVERWRITE)
-│   ├── src/              # Rust source code
-│   ├── Cargo.toml        # Rust dependencies
-│   └── tauri.conf.json   # Tauri configuration
-├── static/               # Static web assets
-├── scripts/              # Build and utility scripts
-├── package.json          # Node dependencies and scripts
-```
-
-### Building Release Binaries
-
-<details>
-<summary>Click to expand build instructions</summary>
-
-#### Building Desktop
-
-```bash
-npx tauri build
-```
-
-#### Building Android
-
-**IMPORTANT**: The Android project scaffold (`src-tauri/gen/android/`) is tracked in git.
-**Do NOT run `npx tauri android init`** as it will overwrite customizations.
-
-```bash
-# Dev build + deploy to device/emulator
-npx tauri android dev
-
-# Release build (unsigned APK)
-npx tauri android build
-```
-
-The unsigned APK will be at:
-
-```text
-src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
-```
-
-#### Signing APK
-
-```bash
-# Create keystore (first time only)
-keytool -genkey -v -keystore release.keystore -alias myalias -keyalg RSA -keysize 2048 -validity 10000
-
-# Align APK
-zipalign -v 4 app-universal-release-unsigned.apk app-aligned.apk
-
-# Sign APK
-apksigner sign --ks release.keystore --ks-key-alias myalias --out app-release.apk app-aligned.apk
-```
-
-</details>
-
-## External Access (MCP Server)
-
-Any MCP-capable AI agent can read and manage your vault, the characters, scenarios, and lorebooks,
-from outside the app. A self-contained stdio server in the `mcp/` directory operates the vault
-database directly, so it works whether Aventuras is running or not and makes no changes to the
-shipped binaries.
-
-Build it with `cd mcp && npm install && npm run build`, then configure your agent to run `node`
-with the absolute path to `mcp/dist/index.js`. It exposes 29 tools, or 13 under `--read-only`.
-
-See [`mcp/README.md`](mcp/README.md) for installation, client configuration, the full tool
-reference, and honest notes on concurrency and backups.
+An MCP-capable client can read and manage vault characters, scenarios, and lorebooks using the
+standalone stdio server under `mcp/`. Build it with `cd mcp && npm ci && npm run build`, then
+configure the client to run `node` with the absolute path to `mcp/dist/index.js`.
+See the [MCP server guide](mcp/README.md) for setup, tools, and database access.
 
 ## Acknowledgments
 
-- [Tauri](https://tauri.app/) - Desktop/mobile app framework
-- [SvelteKit](https://kit.svelte.dev/) - Frontend framework
-- [OpenRouter](https://openrouter.ai/) - LLM API aggregator
-- [Harper](https://writewithharper.com/) - Grammar checking
-- [Lucide](https://lucide.dev/) - Icon library
+[Tauri](https://tauri.app/) · [SvelteKit](https://kit.svelte.dev/) ·
+[OpenRouter](https://openrouter.ai/) · [Harper](https://writewithharper.com/) ·
+[Lucide](https://lucide.dev/)
 
 ## License
 

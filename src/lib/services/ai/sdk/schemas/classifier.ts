@@ -5,8 +5,11 @@
  * The .describe() calls provide semantic guidance to LLMs via schema introspection.
  */
 
-import { z } from 'zod'
-import type { RuntimeVariable } from '$lib/services/packs/types'
+import * as z from 'zod'
+import type { RuntimeVariable } from '#lib/services/packs/index.ts'
+
+/** The most traits a character keeps; the default prompt asks for the same. */
+export const MAX_TRAITS = 8
 
 // ============================================================================
 // Visual Descriptors Schema
@@ -79,17 +82,35 @@ const innerStateSchema = z.object({
 })
 
 export const characterUpdateSchema = z.object({
-  name: z.string().describe('Exact name of existing character to update'),
+  name: z.string().describe('Exact name of existing character to update, as listed'),
   changes: z.object({
+    newName: z
+      .string()
+      .describe(
+        'The real name the story reveals for a character listed under a placeholder ("the weapon vendor"); never a nickname or a guess',
+      )
+      .optional(),
     status: z
       .enum(['active', 'inactive', 'deceased'])
       .describe('active=present, inactive=away, deceased=dead')
       .optional(),
     relationship: z.string().describe('New relationship to protagonist').optional(),
-    newTraits: z.array(z.string()).describe('Personality traits to add').optional(),
-    removeTraits: z.array(z.string()).describe('Traits no longer applicable').optional(),
+    description: z
+      .string()
+      .describe(
+        'Replaces the whole description; only for a character whose current description is shown',
+      )
+      .optional(),
+    traits: z
+      .array(z.string())
+      .describe(
+        `Replaces the whole trait list: lasting personality only, at most ${MAX_TRAITS}; only for a character whose current traits are shown`,
+      )
+      .optional(),
     visualDescriptors: visualDescriptorsSchema
-      .describe('Complete visual appearance - replaces existing descriptors')
+      .describe(
+        'Complete visual appearance - replaces existing descriptors; only for a character whose appearance is shown',
+      )
       .optional(),
     innerState: innerStateSchema.optional(),
   }),
@@ -97,9 +118,12 @@ export const characterUpdateSchema = z.object({
 
 export const newCharacterSchema = z.object({
   name: z.string().describe("Character's proper name"),
-  description: z.string().describe('One sentence description').optional(),
+  description: z.string().describe('One sentence: who they are. Always provide it').optional(),
   relationship: z.string().describe('friend, enemy, ally, neutral, or unknown').optional(),
-  traits: z.array(z.string()).describe('Personality traits').optional(),
+  traits: z
+    .array(z.string())
+    .describe(`Lasting personality traits only, at most ${MAX_TRAITS}`)
+    .optional(),
   visualDescriptors: visualDescriptorsSchema
     .describe('Complete visual appearance - ALL categories should be filled')
     .optional(),
@@ -114,12 +138,19 @@ export const newCharacterSchema = z.object({
 // Location Schemas
 // ============================================================================
 
+/**
+ * No `current` here: `scene.currentLocationName` is the only thing that moves the scene.
+ * Both existed and both were applied, in an order the model could not see, so a response
+ * naming two different places silently kept whichever ran last.
+ */
 export const locationUpdateSchema = z.object({
   name: z.string().describe('Exact name of existing location'),
   changes: z.object({
-    visited: z.boolean().describe('true if protagonist has been here').optional(),
-    current: z.boolean().describe('true if this is the current scene location').optional(),
-    description: z.string().describe('Complete replacement description').optional(),
+    visited: z.boolean().describe('true if the protagonist has been here').optional(),
+    description: z
+      .string()
+      .describe('Replaces the whole description; only for a location whose current text is shown')
+      .optional(),
     descriptionAddition: z.string().describe('New details learned about location').optional(),
   }),
 })
@@ -127,8 +158,7 @@ export const locationUpdateSchema = z.object({
 export const newLocationSchema = z.object({
   name: z.string().describe("Location's proper name"),
   description: z.string().describe('One sentence description').optional(),
-  visited: z.boolean().describe('true if protagonist has been here').optional(),
-  current: z.boolean().describe('true if this is the current scene location').optional(),
+  visited: z.boolean().describe('true if the protagonist has been here').optional(),
 })
 
 // ============================================================================
@@ -207,7 +237,9 @@ export const sceneSchema = z.object({
     .optional(),
   presentCharacterNames: z
     .array(z.string())
-    .describe('Names of characters physically present')
+    .describe(
+      'Every other character in the scene at the end of the passage, named exactly as the character list spells them. Anyone left out is treated as away',
+    )
     .default([]),
   timeProgression: z
     .enum(['none', 'minutes', 'hours', 'days'])
@@ -256,4 +288,27 @@ export type Scene = z.infer<typeof sceneSchema>
 export type ClassificationResult = z.infer<typeof classificationResultSchema> & {
   /** Internal metadata: runtime variable definitions for use by applyClassificationResult. Not LLM output. */
   _runtimeVarDefs?: RuntimeVariable[]
+  /**
+   * Internal metadata: why this result is thinner than the model's output, if it is.
+   * Not LLM output.
+   *
+   * An empty classification and a failed one are the same object, and the difference
+   * matters to the user — "nothing happened this turn" and "the world update was thrown
+   * away" look identical in the world panel. Set by ClassifierService when the response
+   * failed validation, so the UI can say so instead of leaving the player to notice a
+   * missing location three turns later.
+   */
+  _error?: string
+  /** Set with `_error` when part of a rejected response was recovered and applied. */
+  _salvaged?: boolean
+  /** Internal metadata: which fields of each existing character the prompt listed. Not LLM output. */
+  _shownCharacters?: ShownCharacter[]
+}
+
+export interface ShownCharacter {
+  name: string
+  /** `appearance:` was listed, so `visualDescriptors` may be rewritten. */
+  appearance: boolean
+  /** `description:` and `traits:` were listed, so both may be rewritten. */
+  profile: boolean
 }

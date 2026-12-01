@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { settings, type ProviderPreset } from '$lib/stores/settings.svelte'
+  import { settings, type ProviderPreset } from '#lib/stores/settings.svelte.ts'
   import {
     Check,
     ExternalLink,
@@ -11,24 +11,33 @@
     Type,
     Languages,
     ArrowRight,
-  } from 'lucide-svelte'
+  } from '@lucide/svelte'
   import { fade, blur, slide } from 'svelte/transition'
   import { quintOut } from 'svelte/easing'
-  import { getSupportedLanguages } from '$lib/services/ai/utils/TranslationService'
+  import { getSupportedLanguages } from '#lib/services/ai/utils/TranslationService.ts'
   import { THEMES } from '../../../themes/themes'
+  import type { FontSizeOption } from '#lib/types/index.ts'
 
-  import * as Card from '$lib/components/ui/card'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Label } from '$lib/components/ui/label'
-  import { Switch } from '$lib/components/ui/switch'
-  import * as Select from '$lib/components/ui/select'
+  import * as Card from '#lib/components/ui/card/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { Switch } from '#lib/components/ui/switch/index.ts'
+  import * as Select from '#lib/components/ui/select/index.ts'
 
   interface Props {
     onComplete: () => void
   }
 
   let { onComplete }: Props = $props()
+
+  const fontSizes: { value: FontSizeOption; label: string }[] = [
+    { value: 'small', label: 'Small' },
+    { value: 'medium', label: 'Medium' },
+    { value: 'large', label: 'Large' },
+    { value: 'xlarge', label: 'XL' },
+    { value: 'xxlarge', label: 'XXL' },
+  ]
 
   // State
   let step = $state<'interface' | 'select' | 'configure'>('interface')
@@ -189,14 +198,14 @@
                 <Type size={18} class="text-primary" />
                 Font Size
               </Label>
-              <div class="grid grid-cols-3 gap-2">
-                {#each ['small', 'medium', 'large'] as size (size)}
+              <div class="grid grid-cols-5 gap-1.5">
+                {#each fontSizes as option (option.value)}
                   <Button
-                    variant={settings.uiSettings.fontSize === size ? 'default' : 'outline'}
-                    class="w-full capitalize"
-                    onclick={() => settings.setFontSize(size as 'small' | 'medium' | 'large')}
+                    variant={settings.uiSettings.fontSize === option.value ? 'default' : 'outline'}
+                    class="w-full px-1 text-xs"
+                    onclick={() => settings.setFontSize(option.value)}
                   >
-                    {size}
+                    {option.label}
                   </Button>
                 {/each}
               </div>

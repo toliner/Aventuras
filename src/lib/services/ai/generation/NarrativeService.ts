@@ -11,15 +11,20 @@
  * Uses ContextBuilder for prompt generation through the unified Liquid template pipeline.
  */
 
+import { describeActivityError } from '#lib/services/activity/index.ts'
+import { APICallError, RetryError } from 'ai'
 import { streamNarrative, generateNarrative } from '../sdk/generate'
-import { ContextBuilder } from '$lib/services/context'
+import { ContextBuilder } from '#lib/services/context/index.ts'
 import { StyleReviewerService } from './StyleReviewerService'
-import { templateEngine } from '$lib/services/templates/engine'
-import { createLogger } from '$lib/log'
-import { stripPicTags } from '$lib/utils/inlineImageParser'
-import { sentinelKind } from '$lib/utils/sentinelActions'
-import { countTokens } from '$lib/services/tokenizer'
-import type { StreamChunk } from '../core/types'
+import { templateEngine } from '#lib/services/templates/engine.ts'
+import { createLogger } from '#lib/log.ts'
+import { stripPicTags } from '#lib/utils/inlineImageParser.ts'
+import { sentinelKind } from '#lib/utils/sentinelActions.ts'
+import { countTokens } from '#lib/services/tokenizer.ts'
+import { formatTimeSpan } from '#lib/utils/storyTime.ts'
+import { storyImageMode } from '#lib/utils/image.ts'
+import { storyPov, storyTense } from '#lib/utils/storySettings.ts'
+import { STREAM_FAILURE, type StreamChunk } from '../core/types'
 import type {
   Story,
   StoryEntry,
@@ -29,9 +34,9 @@ import type {
   Item,
   StoryBeat,
   Chapter,
-  TimeTracker,
   StoryMode,
-} from '$lib/types'
+  TimeTracker,
+} from '#lib/types/index.ts'
 import type { StyleReviewResult } from './StyleReviewerService'
 import type { TimelineFillResult } from '../retrieval/TimelineFillService'
 
@@ -150,14 +155,14 @@ export interface NarrativeWorldState extends WorldStateContext {
 }
 
 /**
- * Format a TimeTracker into a human-readable string for the narrative prompt.
- * Always returns a value, defaulting to Year 1, Day 1, 0 hours 0 minutes if null.
+ * Prefix the turn message with the narrator reinforcement the pack rendered.
+ *
+ * Emptiness is decided on the trimmed render, but the untrimmed value is what is sent:
+ * a level whose branches all miss can still leave newlines behind, and trimming what goes
+ * out would change the text `full` has always sent.
  */
-export function formatStoryTime(time: TimeTracker | null | undefined): string {
-  const t = time ?? { years: 0, days: 0, hours: 0, minutes: 0 }
-  const year = t.years + 1
-  const day = t.days + 1
-  return `Year ${year}, Day ${day}, ${t.hours} hours ${t.minutes} minutes`
+export function joinReinforcement(reinforcement: string, userPrompt: string): string {
+  return reinforcement.trim() ? `${reinforcement}\n\n${userPrompt}` : userPrompt
 }
 
 /**
@@ -179,26 +184,36 @@ export function buildChapterSummariesBlock(
   for (const chapter of chapters) {
     block += `### Chapter ${chapter.number}`
     if (chapter.title) {
-      block += `: ${chapter.title}`
+      const cleanTitle = chapter.title.replace(/^Chapter\s+\d+:\s*/i, '')
+      block += `: ${cleanTitle}`
     }
     block += '\n'
 
-    const startTime = formatStoryTime(chapter.startTime)
-    const endTime = formatStoryTime(chapter.endTime)
-    if (startTime && endTime) {
-      block += `*Time: ${startTime} \u2192 ${endTime}*\n`
-    } else if (startTime) {
-      block += `*Time: ${startTime}*\n`
+    // `formatTimeSpan`, the same renderer the chapter headers in MemoryService and
+    // TimelineFillService use, so all three describe a chapter's time identically.
+    //
+    // It also refuses to invent one. The previous local formatter defaulted a missing time
+    // to the start of the story and never returned empty, which made the "start only" branch
+    // below unreachable: a chapter that recorded when it began but not when it ended was
+    // rendered to the narrator as having *ended at Year 1, Day 1* -- days of story collapsed
+    // into an instant, stated as fact.
+    const span = formatTimeSpan(chapter.startTime, chapter.endTime)
+    if (span) {
+      block += `*Time: ${span}*\n`
     }
 
     block += chapter.summary
     block += '\n'
 
+    // Guarded, though the type says these are always arrays: chapters are persisted JSON,
+    // and one written by a version that predates a field arrives without it. Every other
+    // reader of these arrays already checks (MemoryService, ChapterCard); this one did not,
+    // and it is the narrator prompt -- so a single old chapter took the whole turn down.
     const metadata: string[] = []
-    if (chapter.characters.length > 0) {
+    if (chapter.characters?.length) {
       metadata.push(`Characters: ${chapter.characters.join(', ')}`)
     }
-    if (chapter.locations.length > 0) {
+    if (chapter.locations?.length) {
       metadata.push(`Locations: ${chapter.locations.join(', ')}`)
     }
     if (chapter.emotionalTone) {
@@ -210,24 +225,35 @@ export function buildChapterSummariesBlock(
     block += '\n'
   }
 
-  if (timelineFillResult && timelineFillResult.responses.length > 0) {
-    block += '## Retrieved Context\n'
-    block +=
-      'The following information was retrieved from past chapters and is relevant to the current scene:\n\n'
-
-    for (const response of timelineFillResult.responses) {
-      const chapterLabel =
-        response.chapterNumbers.length === 1
-          ? `Chapter ${response.chapterNumbers[0]}`
-          : `Chapters ${response.chapterNumbers.join(', ')}`
-
-      block += `**${chapterLabel}**\n`
-      block += `Q: ${response.query}\n`
-      block += `A: ${response.answer}\n\n`
-    }
-  }
+  block += buildTimelineFillBlock(timelineFillResult)
 
   block += '</story_history>'
+  return block
+}
+
+/**
+ * The Q&A half of the chapter block: what memory retrieval found for this scene.
+ *
+ * Shared with the Active Context panel, which shows the same text as the injected memory.
+ */
+export function buildTimelineFillBlock(timelineFillResult?: TimelineFillResult | null): string {
+  if (!timelineFillResult || timelineFillResult.responses.length === 0) return ''
+
+  let block = '## Relevant Story Data\n'
+  block +=
+    'The following information was retrieved from past chapters and is relevant to the current scene:\n\n'
+
+  for (const response of timelineFillResult.responses) {
+    const chapterLabel =
+      response.chapterNumbers.length === 1
+        ? `Chapter ${response.chapterNumbers[0]}`
+        : `Chapters ${response.chapterNumbers.join(', ')}`
+
+    block += `**${chapterLabel}**\n`
+    block += `Q: ${response.query}\n`
+    block += `A: ${response.answer}\n\n`
+  }
+
   return block
 }
 
@@ -330,7 +356,7 @@ export function buildNpcStateBlock(
   opts?: { imminentOnPassiveBeat?: boolean },
 ): string {
   const activeNpcs = characters.filter(
-    (character) => character.relationship !== 'self' && character.status === 'active',
+    (character) => character.relationship !== 'self' && (character.status ?? 'active') === 'active',
   )
   const presentCharacterNames = lastScene?.presentCharacterNames
   const presentNpcs = presentCharacterNames
@@ -354,37 +380,6 @@ export function buildNpcStateBlock(
   return lines.length > 0 ? `${NPC_STATE_HEADER}${lines.join('\n')}` : ''
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function lastNarrationScene(entries: StoryEntry[]): { presentCharacterNames?: string[] } | null {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index]
-    if (entry.type !== 'narration') continue
-
-    const scene = entry.worldStateDelta?.classificationResult['scene']
-    if (!isRecord(scene)) return null
-    const presentCharacterNames = scene['presentCharacterNames']
-    if (
-      !Array.isArray(presentCharacterNames) ||
-      !presentCharacterNames.every((name) => typeof name === 'string')
-    ) {
-      return null
-    }
-    return { presentCharacterNames }
-  }
-  return null
-}
-
-function lastActionType(entries: StoryEntry[]): string {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index]
-    if (entry.type === 'user_action') return entry.metadata?.actionType ?? ''
-  }
-  return ''
-}
-
 /**
  * Options for narrative generation.
  */
@@ -399,6 +394,54 @@ export interface NarrativeOptions {
   signal?: AbortSignal
   /** Timeline fill result for Q&A injection */
   timelineFillResult?: TimelineFillResult | null
+  /** The step this request serves; its attempts and waits are reported beneath it. */
+  activityParentId?: string
+}
+
+/**
+ * The narrator's stream parts, as the chunks the narrative phase reads. Reasoning and text are
+ * passed on, the start of the response is marked, and everything else is dropped.
+ */
+export async function* narrativeChunks(
+  parts: AsyncIterable<{ type: string; text?: string; error?: unknown }>,
+): AsyncIterable<StreamChunk> {
+  // `streamText` reports a failure as a part rather than by throwing, and some providers report
+  // one bad chunk and stream on. Only an error the stream ends on is thrown.
+  let pending: Error | null = null
+  for await (const part of parts) {
+    if (part.type === 'start-step') {
+      // The first piece of the response is in, text or not: an empty answer is still one.
+      yield { content: '', done: false, started: true }
+    } else if (part.type === 'error') {
+      pending = streamError(part.error)
+    } else if (part.type === 'reasoning-delta') {
+      pending = null
+      // Native reasoning providers, or reasoning extracted from <think> tags.
+      yield { content: '', reasoning: part.text, done: false }
+    } else if (part.type === 'text-delta') {
+      pending = null
+      yield { content: part.text || '', done: false }
+    }
+  }
+  if (pending) throw pending
+}
+
+/**
+ * A refused request is passed on as it is. Anything else the stream reported -- a cut, or a
+ * provider's JSON `error` object -- becomes an error named `STREAM_FAILURE`.
+ */
+function streamError(error: unknown): Error {
+  if (APICallError.isInstance(error) || RetryError.isInstance(error)) return error
+  const failure = new Error(describeActivityError(streamErrorReason(error)), { cause: error })
+  failure.name = STREAM_FAILURE
+  return failure
+}
+
+function streamErrorReason(error: unknown): unknown {
+  if (error instanceof Error || error === null || typeof error !== 'object') return error
+  const { message, code } = error as { message?: unknown; code?: unknown }
+  if (typeof message !== 'string') return error
+  return code ? `${code} · ${message}` : message
 }
 
 /**
@@ -431,8 +474,14 @@ export class NarrativeService {
     story?: Story | null,
     options: NarrativeOptions = {},
   ): AsyncIterable<StreamChunk> {
-    const { tieredContextBlock, styleReview, retrievedChapterContext, signal, timelineFillResult } =
-      options
+    const {
+      tieredContextBlock,
+      styleReview,
+      retrievedChapterContext,
+      signal,
+      timelineFillResult,
+      activityParentId,
+    } = options
 
     log('stream', {
       entriesCount: entries.length,
@@ -443,7 +492,7 @@ export class NarrativeService {
     })
 
     // Build system prompt via ContextBuilder pipeline
-    const { systemPrompt, primingMessage } = await this.buildPrompts(
+    const { systemPrompt, reinforcement } = await this.buildPrompts(
       story,
       worldState,
       entries,
@@ -455,31 +504,25 @@ export class NarrativeService {
 
     // Build the user prompt from entries
     const mode = story?.mode ?? 'adventure'
-    const inlineImageMode = story?.settings?.imageGenerationMode === 'inline'
-    const userPrompt =
-      mode === 'card-game' ? '' : this.buildUserPrompt(entries, mode, inlineImageMode)
+    const inlineImageMode = storyImageMode(story?.settings) === 'inline'
+    const prompt =
+      mode === 'card-game'
+        ? reinforcement
+        : joinReinforcement(reinforcement, this.buildUserPrompt(entries, mode, inlineImageMode))
 
     try {
       // Stream using the main narrative profile
       const stream = streamNarrative({
         system: systemPrompt,
-        prompt: `${primingMessage}\n\n${userPrompt}`,
+        prompt,
         signal,
+        activityParentId,
       })
 
       // Use fullStream to capture both text and reasoning
       // - Native reasoning providers (Anthropic, OpenAI) emit reasoning-delta parts
       // - Models using <think> tags have reasoning extracted by extractReasoningMiddleware
-      for await (const part of stream.fullStream) {
-        if (part.type === 'reasoning-delta') {
-          // Reasoning delta from native providers or extracted from <think> tags
-          yield { content: '', reasoning: (part as { text?: string }).text, done: false }
-        } else if (part.type === 'text-delta') {
-          // Regular text content
-          yield { content: (part as { text?: string }).text || '', done: false }
-        }
-        // Ignore other part types (reasoning-start, reasoning-end, tool calls, finish, etc.)
-      }
+      yield* narrativeChunks(stream.fullStream)
 
       yield { content: '', done: true }
     } catch (error) {
@@ -500,12 +543,13 @@ export class NarrativeService {
     story?: Story | null,
     options: Omit<NarrativeOptions, 'timelineFillResult'> = {},
   ): Promise<string> {
-    const { tieredContextBlock, styleReview, retrievedChapterContext, signal } = options
+    const { tieredContextBlock, styleReview, retrievedChapterContext, signal, activityParentId } =
+      options
 
     log('generate', { entriesCount: entries.length })
 
     // Build system prompt via ContextBuilder pipeline
-    const { systemPrompt, primingMessage } = await this.buildPrompts(
+    const { systemPrompt, reinforcement } = await this.buildPrompts(
       story,
       worldState,
       entries,
@@ -515,19 +559,22 @@ export class NarrativeService {
     )
 
     const mode = story?.mode ?? 'adventure'
-    const inlineImageMode = story?.settings?.imageGenerationMode === 'inline'
-    const userPrompt =
-      mode === 'card-game' ? '' : this.buildUserPrompt(entries, mode, inlineImageMode)
+    const inlineImageMode = storyImageMode(story?.settings) === 'inline'
+    const prompt =
+      mode === 'card-game'
+        ? reinforcement
+        : joinReinforcement(reinforcement, this.buildUserPrompt(entries, mode, inlineImageMode))
 
     return generateNarrative({
       system: systemPrompt,
-      prompt: `${primingMessage}\n\n${userPrompt}`,
+      prompt,
       signal,
+      activityParentId,
     })
   }
 
   /**
-   * Build system and priming prompts through the ContextBuilder pipeline.
+   * Build both halves of the prompt through the ContextBuilder pipeline.
    *
    * Creates a ContextBuilder from the story, adds runtime variables
    * (tiered context, chapter summaries, style guidance), then renders
@@ -541,7 +588,7 @@ export class NarrativeService {
     styleReview?: StyleReviewResult | null,
     retrievedChapterContext?: string | null,
     timelineFillResult?: TimelineFillResult | null,
-  ): Promise<{ systemPrompt: string; primingMessage: string }> {
+  ): Promise<{ systemPrompt: string; reinforcement: string }> {
     const mode = story?.mode ?? 'adventure'
 
     // Create ContextBuilder -- forStory auto-populates mode, pov, tense, genre,
@@ -555,10 +602,33 @@ export class NarrativeService {
       ctx = new ContextBuilder()
       ctx.add({
         mode,
-        pov: story?.settings?.pov ?? 'second',
-        tense: story?.settings?.tense ?? 'present',
+        pov: storyPov(story),
+        tense: storyTense(story),
         protagonistName: 'the protagonist',
       })
+    }
+
+    // Every conditional block defaults to '' before anything is added.
+    //
+    // The templates guard these with `{% if x != '' %}`, and in Liquid an *absent* variable
+    // is nil -- and `nil != ''` is true, so the guard passes and the block renders empty.
+    // For `storyTime` that means a story with no time tracker got a bare
+    // `[CURRENT STORY TIME]` header with nothing under it. Seeding the keys makes the guards
+    // mean what they read as.
+    ctx.add({
+      styleGuidance: '',
+      tieredContextBlock: '',
+      retrievedChapterContext: '',
+      chapterSummaries: '',
+      storyTime: (ctx.getContext().storyTime as string) ?? '',
+    })
+
+    // `ContextBuilder.forStory` sets these; this covers contexts built another way.
+    if (!ctx.getContext().targetResponseLength) {
+      ctx.add({ targetResponseLength: story?.settings?.targetLength || 'dynamic' })
+    }
+    if (!ctx.getContext().narratorReinforcement) {
+      ctx.add({ narratorReinforcement: story?.settings?.narratorReinforcement || 'full' })
     }
 
     // Add runtime variables for template rendering
@@ -568,19 +638,30 @@ export class NarrativeService {
       ctx.add({ tieredContextBlock })
     }
 
+    // Looks dead -- no built-in template renders {{ retrievedChapterContext }}, because
+    // WorldStateInjector already appends this same string to `tieredContextBlock` above.
+    // It is not: the variable is advertised to users in the template editor
+    // (`templates/variables.ts`), so a custom pack template may reference it and would
+    // silently render empty without this. A template using both gets the chapter context
+    // twice; that is the user's call to make, and the reason to keep the two composed in
+    // one place is the same reason 3.1 of the retrieval rework wants them separated here
+    // rather than inside the injector.
     if (retrievedChapterContext) {
       ctx.add({ retrievedChapterContext })
     }
 
-    const actionType = lastActionType(entries)
+    const actionType =
+      entries.findLast((entry) => entry.type === 'user_action')?.metadata?.actionType ?? ''
+    // The classifier now projects scene membership onto the cast's active status.
     const npcStateBlock = buildNpcStateBlock(
       worldState.characters,
-      lastNarrationScene(entries),
+      null,
       story?.timeTracker ?? null,
-      { imminentOnPassiveBeat: ['continue', 'wait', 'time'].includes(actionType) },
+      {
+        imminentOnPassiveBeat: ['continue', 'wait', 'time'].includes(actionType),
+      },
     )
-    ctx.add({ npcStateBlock })
-    ctx.add({ actionType })
+    ctx.add({ npcStateBlock, actionType })
 
     // Build chapter summaries block
     if (worldState.chapters && worldState.chapters.length > 0) {
@@ -609,24 +690,17 @@ export class NarrativeService {
       ctx.add({ visualProseInstructions: VISUAL_PROSE_INSTRUCTIONS })
     }
 
+    // Render system prompt — use per-story override when set, otherwise fall back to pack template
+    const templateId = mode
     if (mode === 'card-game') {
-      ctx.add(
-        this.buildCardNarrativeContext(entries, story?.settings?.imageGenerationMode === 'inline'),
-      )
+      ctx.add(this.buildCardNarrativeContext(entries, storyImageMode(story?.settings) === 'inline'))
     }
 
-    // Render system prompt — use per-story override when set, otherwise fall back to pack template
-    let systemPrompt: string
-    let cardUserPrompt = ''
     const customPrompt = story?.settings?.customSystemPrompt
-    const templateId =
-      mode === 'creative-writing'
-        ? 'creative-writing'
-        : mode === 'card-game'
-          ? 'card-game'
-          : 'adventure'
-    const renderedPackPrompt =
-      mode === 'card-game' || !customPrompt ? await ctx.render(templateId) : null
+
+    let systemPrompt: string
+    let user: string
+
     if (customPrompt) {
       const rendered = templateEngine.render(customPrompt, ctx.getContext())
       if (rendered === null) {
@@ -635,38 +709,28 @@ export class NarrativeService {
         )
       }
       systemPrompt = rendered
+      // The override replaces the system half only; the turn message still comes from the
+      // pack, so its user half is rendered on its own rather than through `render`.
+      user = await ctx.renderTemplate(`${templateId}-user`)
     } else {
-      systemPrompt = renderedPackPrompt?.system ?? ''
+      ;({ system: systemPrompt, user } = await ctx.render(templateId))
     }
-    if (mode === 'card-game') cardUserPrompt = renderedPackPrompt?.user ?? ''
-
-    // Build priming message based on mode/pov/tense
-    const context = ctx.getContext()
-    const primingMessage =
-      mode === 'card-game'
-        ? cardUserPrompt
-        : this.buildPrimingMessage(
-            mode,
-            (context.pov as string) ?? 'second',
-            (context.tense as string) ?? 'present',
-            (context.protagonistName as string) ?? 'the protagonist',
-          )
 
     log('buildPrompts complete', {
       mode,
       usingCustomPrompt: !!customPrompt,
       systemPromptLength: systemPrompt.length,
-      primingMessageLength: primingMessage.length,
+      reinforcementLength: user.length,
     })
 
-    return { systemPrompt, primingMessage }
+    return { systemPrompt, reinforcement: user }
   }
 
   private buildCardNarrativeContext(
     entries: StoryEntry[],
     inlineImageMode: boolean,
   ): Record<string, unknown> {
-    const lastUserAction = [...entries].reverse().find((entry) => entry.type === 'user_action')
+    const lastUserAction = entries.findLast((entry) => entry.type === 'user_action')
     const cardHistoryEntries: Array<{ type: string; content: string; ruling: string }> = []
     for (const entry of entries) {
       if (entry.id === lastUserAction?.id) continue
@@ -709,10 +773,10 @@ export class NarrativeService {
     // Use all entries passed - these are already the visible (non-summarized) entries
     // Truncation/context management happens upstream via the memory system
 
-    // Format entries based on mode
+    const lastUserAction = entries.findLast((entry) => entry.type === 'user_action')
     const historyParts: string[] = []
     for (const entry of entries) {
-      // Strip <pic> tags if not in inline mode to prevent AI from immitating them
+      if (entry === lastUserAction) continue
       const content = inlineImageMode ? entry.content : stripPicTags(entry.content)
 
       if (entry.type === 'user_action') {
@@ -723,117 +787,21 @@ export class NarrativeService {
       }
     }
 
-    // Get the last user action as the current input
-    const lastUserAction = [...entries].reverse().find((e) => e.type === 'user_action')
+    let prompt = ''
+    if (historyParts.length > 0) {
+      prompt += `## Recent Story:\n${historyParts.join('\n\n')}\n\n`
+    }
+
+    const passiveAction = lastUserAction ? sentinelKind(lastUserAction) : null
+    if (passiveAction) {
+      return `${prompt}## The player takes no action this beat (${passiveAction}).\n\nResolve the world:`
+    }
+
     const currentAction = lastUserAction
       ? inlineImageMode
         ? lastUserAction.content
         : stripPicTags(lastUserAction.content)
       : ''
-    const currentActionSentinelKind = lastUserAction ? sentinelKind(lastUserAction) : null
-
-    // Build final prompt
-    let prompt = ''
-
-    if (historyParts.length > 1) {
-      // Include history minus the last action (which becomes current)
-      prompt += '## Recent Story:\n'
-      prompt += historyParts.slice(0, -1).join('\n\n')
-      prompt += '\n\n'
-    }
-
-    if (currentActionSentinelKind) {
-      prompt += `## The player takes no action this beat (${currentActionSentinelKind}).\n\nResolve the world:`
-    } else {
-      prompt += '## Current Action:\n'
-      prompt += currentAction
-      prompt += '\n\n'
-      prompt += 'Continue the narrative:'
-    }
-
-    return prompt
-  }
-
-  /**
-   * Build a priming user message to establish the narrator role.
-   * This helps models that expect user-first conversation format.
-   */
-  private buildPrimingMessage(
-    mode: string,
-    pov: string,
-    tense: string,
-    protagonistName: string,
-  ): string {
-    if (mode === 'creative-writing') {
-      return this.buildCreativeWritingPriming(pov, tense, protagonistName)
-    }
-    return this.buildAdventurePriming(pov, tense, protagonistName)
-  }
-
-  private buildAdventurePriming(pov: string, tense: string, protagonistName: string): string {
-    const tenseWord = tense === 'past' ? 'past' : 'present'
-    const actionExample =
-      tense === 'past' ? 'pushed open the heavy door' : 'pushes open the heavy door'
-
-    if (pov === 'third') {
-      return `You are the narrator of this interactive adventure. Write in ${tenseWord} tense, third person (they/the character name).
-
-Your role:
-- Control all NPCs and the environment - they pursue their own agendas and act on their own initiative
-- Bring NPCs to life fully: you may freely show their actions, dialogue, thoughts, and emotions
-- NEVER write ${protagonistName}'s dialogue, decisions, or inner thoughts - I decide those
-- When I say "I do X", describe the results in third person (e.g., "I open the door" -> "${protagonistName} ${actionExample}...")
-
-I am the player controlling ${protagonistName}. You narrate what happens next.`
-    }
-
-    return `You are the narrator of this interactive adventure. Write in ${tenseWord} tense, second person (you/your).
-
-Your role:
-- Control all NPCs and the environment - they pursue their own agendas and act on their own initiative
-- Bring NPCs to life fully: you may freely show their actions, dialogue, thoughts, and emotions
-- NEVER write my dialogue, decisions, or inner thoughts
-- When I say "I do X", describe the results using "you" (e.g., "I open the door" -> "You ${actionExample}...")
-
-I am the player. You narrate what happens next.`
-  }
-
-  private buildCreativeWritingPriming(pov: string, tense: string, protagonistName: string): string {
-    const tenseWord = tense === 'past' ? 'past' : 'present'
-
-    if (pov === 'first') {
-      return `You are a skilled fiction writer. Write in ${tenseWord} tense, first person (I/me/my).
-
-Your role:
-- Write prose based on my directions from ${protagonistName}'s internal perspective
-- Bring scenes to life with vivid detail and internal monologue
-- Write for any character I direct you to, including dialogue, actions, and thoughts
-- Maintain consistent characterization throughout
-
-I am the author directing the story. Write what I ask for.`
-    }
-
-    if (pov === 'second') {
-      return `You are a skilled fiction writer. Write in ${tenseWord} tense, second person (you/your).
-
-Your role:
-- Write prose based on my directions, addressing ${protagonistName} directly
-- Bring scenes to life with vivid detail
-- Write for any character I direct you to, including dialogue, actions, and thoughts
-- Maintain consistent characterization throughout
-
-I am the author directing the story. Write what I ask for.`
-    }
-
-    // Third person (default for creative-writing)
-    return `You are a skilled fiction writer. Write in ${tenseWord} tense, third person (they/the character name).
-
-Your role:
-- Write prose based on my directions
-- Bring scenes to life with vivid detail
-- Write for any character I direct you to, including dialogue, actions, and thoughts
-- Maintain consistent characterization throughout
-
-I am the author directing the story. Write what I ask for.`
+    return `${prompt}## Current Action:\n${currentAction}\n\nContinue the narrative:`
   }
 }

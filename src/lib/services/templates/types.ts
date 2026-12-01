@@ -46,12 +46,7 @@ export interface VariableDefinition {
  * Values may include arrays/objects so Vault templates can format structured runtime context.
  */
 export type TemplateValue =
-  | string
-  | number
-  | boolean
-  | undefined
-  | TemplateValue[]
-  | { [key: string]: TemplateValue }
+  string | number | boolean | undefined | TemplateValue[] | { [key: string]: TemplateValue }
 export type TemplateContext = Record<string, TemplateValue>
 
 /**

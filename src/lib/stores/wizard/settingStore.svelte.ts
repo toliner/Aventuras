@@ -1,13 +1,20 @@
-import { scenarioService, type Genre } from '$lib/services/ai/wizard/ScenarioService'
-import { type ExpandedSetting } from '$lib/services/ai/sdk'
-import { aiService } from '$lib/services/ai'
-import { TranslationService } from '$lib/services/ai/utils/TranslationService'
-import { settings } from '$lib/stores/settings.svelte'
-import { scenarioVault } from '$lib/stores/scenarioVault.svelte'
-import { LorebookImportExport } from '$lib/services/lorebookImportExport'
-import type { GeneratedCharacter } from '$lib/services/ai/sdk'
+import { scenarioService, type Genre } from '#lib/services/ai/wizard/ScenarioService.ts'
+import { type ExpandedSetting } from '#lib/services/ai/sdk/index.ts'
+import { aiService } from '#lib/services/ai/index.ts'
+import { TranslationService } from '#lib/services/ai/utils/TranslationService.ts'
+import { settings } from '#lib/stores/settings.svelte.ts'
+import { scenarioVault } from '#lib/stores/scenarioVault.svelte.ts'
+import { LorebookImportExport } from '#lib/services/lorebookImportExport/index.ts'
+import type { GeneratedCharacter } from '#lib/services/ai/sdk/index.ts'
 
 export class SettingStore {
+  /** The pack the wizard has selected; read live, since the user can change it mid-wizard. */
+  private packId: () => string | undefined
+
+  constructor(packId: () => string | undefined) {
+    this.packId = packId
+  }
+
   settingSeed = $state('')
   expandedSetting = $state<ExpandedSetting | null>(null)
   expandedSettingTranslated = $state<ExpandedSetting | null>(null)
@@ -21,6 +28,8 @@ export class SettingStore {
 
   // Scenario Selection
   selectedScenarioId = $state<string | null>(null)
+  /** The vault scenario last loaded into the wizard; a quick-start template replaces it. */
+  loadedVaultScenario = $state<{ id: string; name: string } | null>(null)
 
   // Vault Integration
   showScenarioVaultPicker = $state(false)
@@ -91,6 +100,7 @@ export class SettingStore {
           : undefined
 
       this.expandedSetting = await scenarioService.expandSetting(
+        this.packId(),
         seed,
         selectedGenre,
         customGenre || undefined,
@@ -132,6 +142,7 @@ export class SettingStore {
           : undefined
 
       this.expandedSetting = await scenarioService.refineSetting(
+        this.packId(),
         this.expandedSetting,
         selectedGenre,
         customGenre || undefined,
@@ -185,7 +196,7 @@ export class SettingStore {
       if (loc.description) fields[`loc_${i}_desc`] = loc.description
     })
 
-    const translated = await aiService.translateWizardBatch(fields, targetLanguage)
+    const translated = await aiService.translateWizardBatch(fields, targetLanguage, this.packId())
 
     const translatedLocations = (setting.keyLocations || []).map((loc, i) => ({
       name: translated[`loc_${i}_name`] || loc.name,

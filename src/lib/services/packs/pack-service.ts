@@ -1,7 +1,16 @@
-import { database } from '$lib/services/database'
-import { PROMPT_TEMPLATES } from '$lib/services/prompts/templates'
+import { database } from '#lib/services/database.ts'
+import { PROMPT_TEMPLATES } from '#lib/services/prompts/templates/index.ts'
 import { hashContent } from './hash'
-import type { PresetPack, FullPack } from './types'
+import { packTemplateStatement } from './replace-statements'
+import {
+  classifyTemplates,
+  isUntouched,
+  type ClassifiedTemplates,
+  type RefreshScope,
+} from './staleness'
+import type { PresetPack, FullPack, PackTemplate } from './types'
+
+export { isUntouched } from './staleness'
 
 /**
  * Pack Service
@@ -51,12 +60,17 @@ class PackService {
     for (const template of PROMPT_TEMPLATES) {
       // Seed system prompt content
       if (!existingIds.has(template.id)) {
-        await database.setPackTemplateContent('default-pack', template.id, template.content)
+        await database.setPackTemplateContent('default-pack', template.id, template.content, true)
       }
       // Seed user content (if template has it)
       const userContentId = `${template.id}-user`
       if (template.userContent && !existingIds.has(userContentId)) {
-        await database.setPackTemplateContent('default-pack', userContentId, template.userContent)
+        await database.setPackTemplateContent(
+          'default-pack',
+          userContentId,
+          template.userContent,
+          true,
+        )
       }
     }
 
@@ -68,25 +82,70 @@ class PackService {
     // custom packs (which are never auto-updated).
     await this.refreshDefaultPackTemplates(existingByTemplateId)
 
-    // Existing custom packs predate newly shipped templates. Add only missing template IDs so
-    // every prompt remains editable and selectable without overwriting user customizations.
-    const packs = await database.getAllPacks()
-    for (const pack of packs) {
-      if (pack.id === 'default-pack') continue
-      const packTemplates = await database.getPackTemplates(pack.id)
-      const packTemplateIds = new Set(packTemplates.map((template) => template.templateId))
-      for (const template of PROMPT_TEMPLATES) {
-        if (!packTemplateIds.has(template.id)) {
-          await database.setPackTemplateContent(pack.id, template.id, template.content)
-        }
-        const userTemplateId = `${template.id}-user`
-        if (template.userContent && !packTemplateIds.has(userTemplateId)) {
-          await database.setPackTemplateContent(pack.id, userTemplateId, template.userContent)
-        }
-      }
-    }
+    await this.backfillMissingTemplates()
 
     this.initialized = true
+  }
+
+  /**
+   * Add templates that exist in the code baseline but not yet in a pack.
+   *
+   * Custom packs are seeded once from PROMPT_TEMPLATES at creation and are deliberately
+   * never auto-updated, so a template *added* by a later app version is simply absent
+   * from them. Backfilling gives the user something they can actually open and edit in
+   * the template editor, which a runtime fallback alone would not.
+   *
+   * This is the persistence half; `ContextBuilder.resolveTemplate` is the safety half and
+   * neither replaces the other. The fallback there still matters for packs this never
+   * reaches -- one imported from a file after startup, or a row that fails to write --
+   * where a missing id would otherwise render an empty prompt and the service would
+   * silently issue a contentless request.
+   *
+   * Only ever inserts, so a user's edits to templates they already have are untouched.
+   */
+  private async backfillMissingTemplates(): Promise<void> {
+    const packs = await database.getAllPacks()
+
+    for (const pack of packs) {
+      const existing = await database.getPackTemplates(pack.id)
+      const existingIds = new Set(existing.map((t) => t.templateId))
+
+      // id -> content for everything missing, built before touching the database so the
+      // common case (nothing missing) does no writes and logs nothing.
+      const missing = new Map<string, string>()
+      for (const template of PROMPT_TEMPLATES) {
+        if (!existingIds.has(template.id)) missing.set(template.id, template.content)
+        const userId = `${template.id}-user`
+        if (template.userContent && !existingIds.has(userId)) {
+          missing.set(userId, template.userContent)
+        }
+      }
+      if (missing.size === 0) continue
+
+      const now = Date.now()
+      const inserts = await Promise.all(
+        [...missing].map(async ([templateId, content]) =>
+          packTemplateStatement({
+            id: crypto.randomUUID(),
+            packId: pack.id,
+            templateId,
+            content,
+            contentHash: await hashContent(content),
+            now,
+          }),
+        ),
+      )
+      // Every device on this version adds the same rows, so they are not an edit to sync.
+      await database.transaction([
+        { sql: "INSERT INTO sync_suspend (reason) VALUES ('template backfill')", params: [] },
+        ...inserts,
+        { sql: "DELETE FROM sync_suspend WHERE reason = 'template backfill'", params: [] },
+      ])
+      console.log('[PackService] Backfilled missing templates', {
+        pack: pack.id,
+        added: [...missing.keys()],
+      })
+    }
   }
 
   /**
@@ -134,9 +193,14 @@ class PackService {
 
     // Seed templates from code baseline (not from the database default-pack, which may be modified)
     for (const template of PROMPT_TEMPLATES) {
-      await database.setPackTemplateContent(packId, template.id, template.content)
+      await database.setPackTemplateContent(packId, template.id, template.content, true)
       if (template.userContent) {
-        await database.setPackTemplateContent(packId, `${template.id}-user`, template.userContent)
+        await database.setPackTemplateContent(
+          packId,
+          `${template.id}-user`,
+          template.userContent,
+          true,
+        )
       }
     }
 
@@ -155,6 +219,65 @@ class PackService {
     await database.updatePack(id, updates)
   }
 
+  /**
+   * Split a pack's edited templates by whether the app has shipped newer text for them.
+   *
+   * Returned as template ids; the caller names them for display. Ids the app no longer ships
+   * appear in neither group -- there is nothing to compare them against.
+   */
+  async classifyPackTemplates(packId: string): Promise<ClassifiedTemplates> {
+    const rows = await database.getPackTemplates(packId)
+
+    const shippedHashes = new Map(
+      await Promise.all(
+        rows.map(async (row) => {
+          const shipped = this.getDefaultContent(row.templateId)
+          return [row.templateId, shipped === null ? undefined : await hashContent(shipped)] as [
+            string,
+            string | undefined,
+          ]
+        }),
+      ).then((entries) => entries.filter((e): e is [string, string] => e[1] !== undefined)),
+    )
+
+    return classifyTemplates(rows, shippedHashes)
+  }
+
+  /**
+   * Return a pack's edited templates to the shipped text, at the scope the user chose.
+   *
+   * `'behind'` takes only the templates the app has changed since; `'edited'` takes every
+   * edit, which is what keeps a set of related customisations coherent rather than leaving
+   * half of it against the other half's replacement.
+   *
+   * Restricted to the default pack: a custom pack's baseline is not the shipped text -- for
+   * an imported pack it is the file its author wrote, so this would overwrite their prompts
+   * rather than restore anything.
+   */
+  async refreshTemplates(packId: string, scope: RefreshScope): Promise<number> {
+    const pack = await database.getPack(packId)
+    if (!pack) throw new Error('Pack not found')
+    if (!pack.isDefault) {
+      throw new Error(
+        'Only the built-in pack can be refreshed from the shipped prompts — a custom pack’s templates came from its author, not from the app.',
+      )
+    }
+
+    const { behind, customised } = await this.classifyPackTemplates(packId)
+    const templateIds = scope === 'behind' ? behind : [...behind, ...customised]
+    if (templateIds.length === 0) return 0
+
+    const rows = await Promise.all(
+      templateIds.map(async (templateId) => {
+        const content = this.getDefaultContent(templateId)!
+        return { templateId, content, contentHash: await hashContent(content) }
+      }),
+    )
+
+    await database.refreshPackTemplatesToShipped(packId, rows)
+    return rows.length
+  }
+
   /** Delete a pack. Default pack and packs in use by stories cannot be deleted. */
   async deletePack(packId: string): Promise<{ deleted: boolean; reason?: string }> {
     const pack = await database.getPack(packId)
@@ -165,7 +288,7 @@ class PackService {
     if (!canDelete) {
       return {
         deleted: false,
-        reason: 'Pack is in use by one or more stories. Reassign stories first.',
+        reason: 'Pack is in use by one or more stories. Remove those stories first.',
       }
     }
 
@@ -215,7 +338,7 @@ class PackService {
     const defaultContent = this.getDefaultContent(templateId)
     if (defaultContent === null) return false
 
-    await database.setPackTemplateContent(packId, templateId, defaultContent)
+    await database.setPackTemplateContent(packId, templateId, defaultContent, true)
     return true
   }
 
@@ -227,15 +350,15 @@ class PackService {
    * should use custom packs (which are never auto-updated).
    */
   private async refreshDefaultPackTemplates(
-    existingByTemplateId: Map<string, { templateId: string; contentHash: string }>,
+    existingByTemplateId: Map<string, PackTemplate>,
   ): Promise<void> {
     for (const template of PROMPT_TEMPLATES) {
       // Check system prompt content
       const existing = existingByTemplateId.get(template.id)
-      if (existing) {
+      if (existing && isUntouched(existing)) {
         const newHash = await hashContent(template.content)
         if (existing.contentHash !== newHash) {
-          await database.setPackTemplateContent('default-pack', template.id, template.content)
+          await database.setPackTemplateContent('default-pack', template.id, template.content, true)
         }
       }
 
@@ -243,13 +366,14 @@ class PackService {
       if (template.userContent) {
         const userContentId = `${template.id}-user`
         const existingUser = existingByTemplateId.get(userContentId)
-        if (existingUser) {
+        if (existingUser && isUntouched(existingUser)) {
           const newUserHash = await hashContent(template.userContent)
           if (existingUser.contentHash !== newUserHash) {
             await database.setPackTemplateContent(
               'default-pack',
               userContentId,
               template.userContent,
+              true,
             )
           }
         }

@@ -1,49 +1,65 @@
-import { story } from '$lib/stores/story.svelte'
-import { ui } from '$lib/stores/ui.svelte'
-import { settings } from '$lib/stores/settings.svelte'
-import { aiService } from '$lib/services/ai'
+import { story } from '#lib/stores/story.svelte.ts'
+import { ui } from '#lib/stores/ui.svelte.ts'
+import { settings } from '#lib/stores/settings.svelte.ts'
+import { aiService } from '#lib/services/ai/index.ts'
 import {
   type ExpandedSetting,
   type GeneratedCharacter,
-} from '$lib/services/ai/sdk/schemas/scenario'
-import { scenarioService, type WizardData } from '$lib/services/ai/wizard/ScenarioService'
-import { TranslationService } from '$lib/services/ai/utils/TranslationService'
-import { QUICK_START_SEEDS } from '$lib/services/templates'
-import { replaceUserPlaceholders, selectGreetingScene } from '$lib/components/wizard/wizardTypes'
-import type { VaultScenario } from '$lib/types'
-import { lorebookVault } from '$lib/stores/lorebookVault.svelte'
-import { stringToDescriptors } from '$lib/utils/visualDescriptors'
-import { packService } from '$lib/services/packs/pack-service'
-import { database } from '$lib/services/database'
-import type { PresetPack, CustomVariable } from '$lib/services/packs/types'
+} from '#lib/services/ai/sdk/schemas/scenario.ts'
+import { scenarioService, type WizardData } from '#lib/services/ai/wizard/ScenarioService.ts'
+import { TranslationService } from '#lib/services/ai/utils/TranslationService.ts'
+import { QUICK_START_SEEDS } from '#lib/services/templates.ts'
+import {
+  formatStoryTime,
+  greetingStart,
+  scenarioOpeningStart,
+} from '#lib/services/storyTime/index.ts'
+import { replaceUserPlaceholders } from '#lib/components/wizard/wizardTypes.ts'
+import type { VaultScenario } from '#lib/types/index.ts'
+import { lorebookVault } from '#lib/stores/lorebookVault.svelte.ts'
+import { descriptorsToString, stringToDescriptors } from '#lib/utils/visualDescriptors.ts'
+import { storyPov, storyTense } from '#lib/utils/storySettings.ts'
+import type { StoryTemplate } from '#lib/services/storyTemplate/index.ts'
+import { uniqueTerms } from '#lib/utils/text.ts'
+import { packService } from '#lib/services/packs/pack-service.ts'
+import { DEFAULT_PACK_ID } from '#lib/services/packs/index.ts'
+import { database } from '#lib/services/database.ts'
+import type { PresetPack, CustomVariable } from '#lib/services/packs/types.ts'
 
 // Import Modular Stores
-import { NarrativeStore } from './narrativeStore.svelte'
-import { SettingStore } from './settingStore.svelte'
-import { CharacterStore } from './characterStore.svelte'
-import { ImageStore } from './imageStore.svelte'
-import { CardSetupStore } from './cardSetupStore.svelte'
-import { createCardCampaign } from '$lib/services/card-game/factory'
+import { NarrativeStore } from './narrativeStore.svelte.ts'
+import { SettingStore } from './settingStore.svelte.ts'
+import { CharacterStore } from './characterStore.svelte.ts'
+import { ImageStore } from './imageStore.svelte.ts'
+import { CardSetupStore } from './cardSetupStore.svelte.ts'
+import { createCardCampaign } from '#lib/services/card-game/factory.ts'
 import { SvelteSet } from 'svelte/reactivity'
 
 export class WizardStore {
   // Sub-stores
-  narrative = new NarrativeStore()
-  setting = new SettingStore()
-  character = new CharacterStore()
-  image = new ImageStore()
+  narrative = new NarrativeStore(() => this.selectedPackId)
+  setting = new SettingStore(() => this.selectedPackId)
+  character = new CharacterStore(
+    () => this.selectedPackId,
+    (from, to) => this.image.renameSupportingCharacter(from, to),
+  )
+  image = new ImageStore(() => this.selectedPackId)
   card = new CardSetupStore()
 
   // Wizard State
   currentStep = $state(1)
   totalSteps = 9
+  isCreatingStory = $state(false)
 
   // Pack selection state
-  selectedPackId = $state<string>('default-pack')
+  selectedPackId = $state<string>(DEFAULT_PACK_ID)
   availablePacks = $state<PresetPack[]>([])
   packVariables = $state<CustomVariable[]>([])
   customVariableValues = $state<Record<string, string>>({})
   packsLoaded = $state(false)
+
+  /** The story template applied, for what it brings that no step holds. */
+  private template: StoryTemplate | null = null
 
   // Track auto-linked lorebook IDs so they can be removed when source is cleared
   private _scenarioLinkedLorebookVaultId = $state<string | null>(null)
@@ -74,8 +90,8 @@ export class WizardStore {
         return this.narrative.selectedMode !== 'card-game' || this.card.playerDeck.length === 20
       case 8: // Writing Style
         return true
-      case 9: // Opening
-        return this.narrative.storyTitle.trim().length > 0
+      case 9: // Opening — a new story's clock starts at the chosen time, never at a null one
+        return this.narrative.storyTitle.trim().length > 0 && this.narrative.startingTime !== null
       default:
         return false
     }
@@ -102,6 +118,9 @@ export class WizardStore {
     if (this.packsLoaded) return
     this.availablePacks = await packService.getAllPacks()
     this.packsLoaded = true
+    if (!this.availablePacks.some((pack) => pack.id === this.selectedPackId)) {
+      this.selectedPackId = DEFAULT_PACK_ID
+    }
     await this.loadPackVariables(this.selectedPackId)
   }
 
@@ -109,7 +128,9 @@ export class WizardStore {
     this.packVariables = await database.getPackVariables(packId)
     const newValues: Record<string, string> = {}
     for (const v of this.packVariables) {
-      newValues[v.variableName] = v.defaultValue ?? ''
+      const templated =
+        packId === this.template?.packId ? this.template.variables[v.variableName] : undefined
+      newValues[v.variableName] = templated ?? v.defaultValue ?? ''
     }
     this.customVariableValues = newValues
   }
@@ -133,12 +154,91 @@ export class WizardStore {
 
   // Orchestrations
 
+  /** Fills every step from an existing story, all of it editable before the new one is created. */
+  applyTemplate(template: StoryTemplate) {
+    this.template = template
+    this.selectedPackId = template.packId
+
+    const { narrative, character, image, setting } = this
+    const { settings: storySettings } = template
+    narrative.selectedMode = template.mode
+    if (template.genre) narrative.setCustomGenre(template.genre)
+    narrative.selectedPOV = storyPov(template)
+    narrative.selectedTense = storyTense(template)
+    narrative.tone = storySettings.tone ?? narrative.tone
+    narrative.visualProseMode = storySettings.visualProseMode ?? narrative.visualProseMode
+    narrative.imageGenerationMode =
+      storySettings.imageGenerationMode ?? narrative.imageGenerationMode
+    narrative.backgroundImagesEnabled =
+      storySettings.backgroundImagesEnabled ?? narrative.backgroundImagesEnabled
+    narrative.referenceMode = storySettings.referenceMode ?? narrative.referenceMode
+    narrative.targetLength = storySettings.targetLength ?? narrative.targetLength
+    narrative.narratorReinforcement =
+      storySettings.narratorReinforcement ?? narrative.narratorReinforcement
+    narrative.storyTitle = template.title
+
+    if (template.setting) {
+      setting.settingSeed = template.setting
+      setting.useSettingAsIs()
+      if (setting.expandedSetting) {
+        setting.expandedSetting.themes = [...(storySettings.themes ?? [])]
+      }
+    }
+
+    const { protagonist } = template
+    if (protagonist) {
+      character.manualCharacterName = protagonist.name
+      character.manualCharacterDescription = protagonist.description
+      character.manualCharacterTraits = uniqueTerms(protagonist.traits)
+      character.useManualCharacter()
+      image.protagonistVisualDescriptors = descriptorsToString(protagonist.visualDescriptors)
+      image.protagonistPortrait = protagonist.portrait
+    }
+
+    character.supportingCharacters = template.characters.map((c) => ({
+      name: c.name,
+      role: 'supporting',
+      description: c.description,
+      relationship: c.relationship,
+      traits: [...c.traits],
+    }))
+    for (const c of template.characters) {
+      image.supportingCharacterVisualDescriptors[c.name] = descriptorsToString(c.visualDescriptors)
+      image.supportingCharacterPortraits[c.name] = c.portrait
+    }
+
+    if (template.lorebookEntries.length > 0) {
+      narrative.addStoryLorebook(template.sourceTitle, template.lorebookEntries)
+    }
+
+    if (template.opening) {
+      narrative.manualOpeningText = template.opening.text
+      const { start } = template.opening
+      narrative.manualStartText = start ? formatStoryTime(start) : ''
+    }
+  }
+
+  /**
+   * A new world takes the template's starting location with it, and its opening unless edited,
+   * since an opening left in place outranks the new world's own.
+   */
+  private releaseTemplateWorld() {
+    if (!this.template) return
+    if (this.narrative.manualOpeningText === this.template.opening?.text) {
+      this.narrative.manualOpeningText = ''
+      this.narrative.manualStartText = ''
+    }
+    this.template = { ...this.template, startingLocation: null }
+  }
+
   // Select Scenario (Cross-store)
   selectScenario(scenarioId: string) {
     const scenario = QUICK_START_SEEDS.find((s) => s.id === scenarioId)
     if (!scenario) return
 
+    this.releaseTemplateWorld()
     this.setting.selectedScenarioId = scenarioId
+    this.setting.loadedVaultScenario = null
 
     // Narrative: Genre
     // Always set to 'custom' so that the text field (customGenre) is treated as the source of truth
@@ -161,13 +261,47 @@ export class WizardStore {
       // Type assertion needed as Character type doesn't have background/motivation directly
       this.character.manualCharacterBackground = (proto as any).background ?? ''
       this.character.manualCharacterMotivation = (proto as any).motivation ?? ''
-      this.character.manualCharacterTraits = proto.traits?.join(', ') ?? ''
+      this.character.manualCharacterTraits = uniqueTerms(proto.traits ?? [])
       this.character.showManualInput = true
       this.character.useManualCharacter()
     }
+
+    // A seed brings no opening of its own, so its start is what generation is told.
+    const seedStart = scenario.initialState.startingTime
+    if (seedStart) this.narrative.guidanceStartText = formatStoryTime(seedStart)
+  }
+
+  /**
+   * An alternate greeting is a different opening, and the scenario's start describes the first
+   * message only, so switching to one leaves its start to be stated like any other.
+   */
+  selectGreeting(index: number) {
+    const selectedIndex =
+      index > 0 && this.character.cardImportedAlternateGreetings[index - 1]?.trim() ? index : 0
+    this.character.selectedGreetingIndex = selectedIndex
+    this.narrative.importedStartText = greetingStart(
+      selectedIndex,
+      this.character.cardImportedStartingTime,
+    )
+  }
+
+  useCardOpening() {
+    const scene = this.character.selectedGreeting
+    this.narrative.useCardOpening(scene)
+  }
+
+  /** The imported opening goes, and the start that belonged to it with it. */
+  clearCardImport() {
+    this.clearScenarioLinkedLorebook()
+    this.character.clearCardImport()
+    this.narrative.setImportedStart(null)
+    this.setting.loadedVaultScenario = null
   }
 
   selectScenarioFromVault(scenario: VaultScenario) {
+    this.releaseTemplateWorld()
+    this.setting.selectedScenarioId = null
+    this.setting.loadedVaultScenario = { id: scenario.id, name: scenario.name }
     // 1. Setting
     this.setting.settingSeed = scenario.settingSeed
     this.setting.expandedSetting = null
@@ -198,11 +332,15 @@ export class WizardStore {
       this.character.cardImportedTitle = scenario.name
       this.narrative.storyTitle = scenario.name
     }
-
     // 4. Opening (Character/Narrative Store Integration)
+    const openingStart = scenarioOpeningStart(scenario)
+    this.character.cardImportedStartingTime = openingStart
+    this.narrative.setImportedStart(openingStart)
     if (scenario.firstMessage) {
       this.character.cardImportedFirstMessage = scenario.firstMessage
-      this.character.cardImportedAlternateGreetings = scenario.alternateGreetings || []
+      this.character.cardImportedAlternateGreetings = (scenario.alternateGreetings ?? []).filter(
+        (greeting) => greeting.trim(),
+      )
       this.character.selectedGreetingIndex = 0
     } else {
       this.character.cardImportedFirstMessage = null
@@ -282,7 +420,7 @@ export class WizardStore {
       opponentDeckTheme: this.card.opponentTheme,
     }
 
-    await this.narrative.generateOpeningScene(wizardData, this.selectedPackId)
+    await this.narrative.generateOpeningScene(wizardData)
   }
 
   // Wrapper for Refine Opening
@@ -309,44 +447,45 @@ export class WizardStore {
       opponentDeckTheme: this.card.opponentTheme,
     }
 
-    await this.narrative.refineOpeningScene(wizardData, this.selectedPackId)
+    await this.narrative.refineOpeningScene(wizardData)
   }
 
-  // Wrapper for Use Imported Card Opening (Cross-store: reads character, writes narrative)
-  useCardOpening() {
-    this.narrative.useCardOpening(
-      this.character.cardImportedFirstMessage,
-      this.character.cardImportedAlternateGreetings,
-      this.character.selectedGreetingIndex,
-    )
+  /** The template's own narrator prompt, kept only with the mode and pack it was used with. */
+  get promptOverride(): string | undefined {
+    const { template } = this
+    const fits =
+      template?.mode === this.narrative.selectedMode && template.packId === this.selectedPackId
+    return fits ? template?.settings.customSystemPrompt : undefined
   }
 
   // Create Story
   async createStory() {
+    if (this.isCreatingStory) return
     if (!this.narrative.storyTitle.trim()) return
-
-    // Use manual opening if provided
-    if (!this.narrative.generatedOpening && this.narrative.manualOpeningText.trim()) {
-      this.narrative.generatedOpening = {
-        scene: this.narrative.manualOpeningText.trim(),
-        title: this.narrative.storyTitle || 'Untitled Story',
-        initialLocation: {
-          name: 'Starting Location',
-          description: 'The place where your journey begins.',
-        },
-      }
+    const startingTime = this.narrative.startingTime
+    if (!startingTime) {
+      this.narrative.openingError = 'The starting time is not a valid time, e.g. Y1 D1 19:00'
+      return
     }
 
-    // Use card imported opening if available
-    if (!this.narrative.generatedOpening && this.character.cardImportedFirstMessage) {
-      const scene = selectGreetingScene(
-        this.character.cardImportedFirstMessage,
-        this.character.cardImportedAlternateGreetings,
-        this.character.selectedGreetingIndex,
-      )
-      if (scene) {
-        this.narrative.generatedOpening = {
-          scene,
+    this.isCreatingStory = true
+    try {
+      // Local rather than written back to the store: a creation that fails must leave the step as
+      // the reader left it, or the retry reads the generated opening's start instead of theirs.
+      let opening = this.narrative.generatedOpening
+      if (!opening && this.narrative.manualOpeningText.trim()) {
+        opening = {
+          scene: this.narrative.manualOpeningText.trim(),
+          title: this.narrative.storyTitle || 'Untitled Story',
+          initialLocation: this.template?.startingLocation ?? {
+            name: 'Starting Location',
+            description: 'The place where your journey begins.',
+          },
+        }
+      }
+      if (!opening && this.character.selectedGreeting) {
+        opening = {
+          scene: this.character.selectedGreeting,
           title: this.character.cardImportedTitle || this.narrative.storyTitle || 'Untitled Story',
           initialLocation: {
             name: 'Starting Location',
@@ -354,264 +493,280 @@ export class WizardStore {
           },
         }
       }
-    }
 
-    if (!this.narrative.generatedOpening?.scene?.trim()) {
-      this.narrative.openingError =
-        'Please provide an opening scene (write your own or generate with AI)'
-      return
-    }
-
-    const protagonistName = this.character.protagonist?.name || 'the protagonist'
-
-    const processedSettingSeed = replaceUserPlaceholders(this.setting.settingSeed, protagonistName)
-
-    let processedExpandedSetting: ExpandedSetting | null = null
-    if (this.setting.expandedSetting) {
-      processedExpandedSetting = {
-        ...this.setting.expandedSetting,
-        description: replaceUserPlaceholders(
-          this.setting.expandedSetting.description,
-          protagonistName,
-        ),
-        keyLocations: this.setting.expandedSetting.keyLocations.map((l) => ({
-          ...l,
-          description: replaceUserPlaceholders(l.description, protagonistName),
-        })),
-        atmosphere: replaceUserPlaceholders(
-          this.setting.expandedSetting.atmosphere,
-          protagonistName,
-        ),
-        themes: this.setting.expandedSetting.themes.map((t) =>
-          replaceUserPlaceholders(t, protagonistName),
-        ),
-        potentialConflicts: this.setting.expandedSetting.potentialConflicts.map((c) =>
-          replaceUserPlaceholders(c, protagonistName),
-        ),
+      if (!opening?.scene?.trim()) {
+        this.narrative.openingError =
+          'Please provide an opening scene (write your own or generate with AI)'
+        return
       }
-    }
 
-    const processedOpening = {
-      ...this.narrative.generatedOpening,
-      scene: replaceUserPlaceholders(this.narrative.generatedOpening.scene, protagonistName),
-    }
+      const protagonistName = this.character.protagonist?.name || 'the protagonist'
 
-    const processedCharacters = this.character.supportingCharacters.map((char) => ({
-      ...char,
-      name: replaceUserPlaceholders(char.name, protagonistName),
-      description: replaceUserPlaceholders(char.description, protagonistName),
-      role: char.role ? replaceUserPlaceholders(char.role, protagonistName) : '',
-      relationship: char.relationship
-        ? replaceUserPlaceholders(char.relationship, protagonistName)
-        : '',
-      traits: char.traits.map((t) => replaceUserPlaceholders(t, protagonistName)),
-    }))
+      const processedSettingSeed = replaceUserPlaceholders(
+        this.setting.settingSeed,
+        protagonistName,
+      )
 
-    const processedEntries = this.narrative.importedEntries.map((e) => ({
-      ...e,
-      name: replaceUserPlaceholders(e.name, protagonistName),
-      description: replaceUserPlaceholders(e.description, protagonistName),
-      keywords: e.keywords.map((k) => replaceUserPlaceholders(k, protagonistName)),
-      // To fix a regression issue where lorebooks from older versions didnt default to empty array when no aliases were set
-      aliases: e.aliases ?? [],
-    }))
+      let processedExpandedSetting: ExpandedSetting | null = null
+      if (this.setting.expandedSetting) {
+        processedExpandedSetting = {
+          ...this.setting.expandedSetting,
+          description: replaceUserPlaceholders(
+            this.setting.expandedSetting.description,
+            protagonistName,
+          ),
+          keyLocations: this.setting.expandedSetting.keyLocations.map((l) => ({
+            ...l,
+            description: replaceUserPlaceholders(l.description, protagonistName),
+          })),
+          atmosphere: replaceUserPlaceholders(
+            this.setting.expandedSetting.atmosphere,
+            protagonistName,
+          ),
+          themes: this.setting.expandedSetting.themes.map((t) =>
+            replaceUserPlaceholders(t, protagonistName),
+          ),
+          potentialConflicts: this.setting.expandedSetting.potentialConflicts.map((c) =>
+            replaceUserPlaceholders(c, protagonistName),
+          ),
+        }
+      }
 
-    const wizardData: WizardData = {
-      mode: this.narrative.selectedMode,
-      genre: this.narrative.selectedGenre,
-      customGenre: this.narrative.customGenre || undefined,
-      settingSeed: processedSettingSeed,
-      expandedSetting: processedExpandedSetting || undefined,
-      protagonist: this.character.protagonist || undefined,
-      characters: processedCharacters.length > 0 ? processedCharacters : undefined,
-      writingStyle: {
-        pov: this.narrative.selectedPOV,
-        tense: this.narrative.selectedTense,
-        tone: this.narrative.tone,
-        visualProseMode: this.narrative.visualProseMode,
-        imageGenerationMode: this.narrative.imageGenerationMode,
-        backgroundImagesEnabled: this.narrative.backgroundImagesEnabled,
-        referenceMode: this.narrative.referenceMode,
-      },
-      title: this.narrative.storyTitle,
-      openingGuidance: this.narrative.openingGuidance.trim() || undefined,
-    }
+      const processedOpening = {
+        ...opening,
+        scene: replaceUserPlaceholders(opening.scene, protagonistName),
+      }
 
-    const storyData = await scenarioService.prepareStoryData(wizardData, processedOpening)
+      const processedCharacters = this.character.supportingCharacters.map((char) => ({
+        ...char,
+        name: replaceUserPlaceholders(char.name, protagonistName),
+        description: replaceUserPlaceholders(char.description, protagonistName),
+        role: char.role ? replaceUserPlaceholders(char.role, protagonistName) : '',
+        relationship: char.relationship
+          ? replaceUserPlaceholders(char.relationship, protagonistName)
+          : '',
+        traits: char.traits.map((t) => replaceUserPlaceholders(t, protagonistName)),
+      }))
 
-    if (storyData.protagonist) {
-      storyData.protagonist.portrait = this.image.protagonistPortrait ?? undefined
-      storyData.protagonist.visualDescriptors = this.image.protagonistVisualDescriptors
-        ? stringToDescriptors(this.image.protagonistVisualDescriptors)
-        : {}
-    }
+      const processedEntries = this.narrative.importedEntries.map((e) => ({
+        ...e,
+        name: replaceUserPlaceholders(e.name, protagonistName),
+        description: replaceUserPlaceholders(e.description, protagonistName),
+        keywords: e.keywords.map((k) => replaceUserPlaceholders(k, protagonistName)),
+        // To fix a regression issue where lorebooks from older versions didnt default to empty array when no aliases were set
+        aliases: e.aliases ?? [],
+      }))
 
-    storyData.characters = storyData.characters.map((char) => ({
-      ...char,
-      portrait: char.name
-        ? (this.image.supportingCharacterPortraits[char.name] ?? undefined)
-        : undefined,
-      visualDescriptors:
-        char.name && this.image.supportingCharacterVisualDescriptors[char.name]
-          ? stringToDescriptors(this.image.supportingCharacterVisualDescriptors[char.name])
-          : {},
-    }))
+      const wizardData: WizardData = {
+        mode: this.narrative.selectedMode,
+        genre: this.narrative.selectedGenre,
+        customGenre: this.narrative.customGenre || undefined,
+        settingSeed: processedSettingSeed,
+        expandedSetting: processedExpandedSetting || undefined,
+        protagonist: this.character.protagonist || undefined,
+        characters: processedCharacters.length > 0 ? processedCharacters : undefined,
+        writingStyle: {
+          pov: this.narrative.selectedPOV,
+          tense: this.narrative.selectedTense,
+          tone: this.narrative.tone,
+          visualProseMode: this.narrative.visualProseMode,
+          imageGenerationMode: this.narrative.imageGenerationMode,
+          backgroundImagesEnabled: this.narrative.backgroundImagesEnabled,
+          referenceMode: this.narrative.referenceMode,
+          targetLength: this.narrative.targetLength,
+          narratorReinforcement: this.narrative.narratorReinforcement,
+        },
+        title: this.narrative.storyTitle,
+        startingTime,
+        openingGuidance: this.narrative.openingGuidance.trim() || undefined,
+      }
 
-    // Build translations object if we have translations
-    const translationSettings = settings.translationSettings
-    let translations:
-      | {
-          language: string
-          openingScene?: string
-          protagonist?: {
-            name?: string
-            description?: string
-            traits?: string[]
-            visualDescriptors?: string[]
-          }
-          startingLocation?: { name?: string; description?: string }
-          characters?: {
-            [originalName: string]: {
+      const storyData = await scenarioService.prepareStoryData(wizardData, processedOpening)
+
+      if (storyData.protagonist) {
+        storyData.protagonist.portrait = this.image.protagonistPortrait ?? undefined
+        storyData.protagonist.visualDescriptors = this.image.protagonistVisualDescriptors
+          ? stringToDescriptors(this.image.protagonistVisualDescriptors)
+          : {}
+      }
+
+      storyData.characters = storyData.characters.map((char) => ({
+        ...char,
+        portrait: char.name
+          ? (this.image.supportingCharacterPortraits[char.name] ?? undefined)
+          : undefined,
+        visualDescriptors:
+          char.name && this.image.supportingCharacterVisualDescriptors[char.name]
+            ? stringToDescriptors(this.image.supportingCharacterVisualDescriptors[char.name])
+            : {},
+      }))
+
+      // Build translations object if we have translations
+      const translationSettings = settings.translationSettings
+      let translations:
+        | {
+            language: string
+            openingScene?: string
+            protagonist?: {
               name?: string
               description?: string
-              relationship?: string
               traits?: string[]
               visualDescriptors?: string[]
             }
-          }
-        }
-      | undefined
-
-    if (TranslationService.shouldTranslate(translationSettings)) {
-      const targetLanguage = translationSettings.targetLanguage
-      translations = { language: targetLanguage }
-
-      // Opening scene translation
-      if (this.narrative.generatedOpeningTranslated?.scene) {
-        translations.openingScene = this.narrative.generatedOpeningTranslated.scene
-      }
-
-      // Protagonist translation
-      if (this.character.protagonistTranslated) {
-        // Translate visual descriptors if present
-        let protagonistVisualDescriptorsTranslated: string[] | undefined
-        if (this.image.protagonistVisualDescriptors?.trim()) {
-          try {
-            const visualDescriptorsArray = this.image.protagonistVisualDescriptors
-              .split(',')
-              .map((d) => d.trim())
-              .filter(Boolean)
-            if (visualDescriptorsArray.length > 0) {
-              const translated = await aiService.translateWizardBatch(
-                { visualDescriptors: visualDescriptorsArray.join(', ') },
-                targetLanguage,
-              )
-              if (translated.visualDescriptors) {
-                protagonistVisualDescriptorsTranslated = translated.visualDescriptors
-                  .split(',')
-                  .map((d) => d.trim())
-                  .filter(Boolean)
+            startingLocation?: { name?: string; description?: string }
+            characters?: {
+              [originalName: string]: {
+                name?: string
+                description?: string
+                relationship?: string
+                traits?: string[]
+                visualDescriptors?: string[]
               }
             }
-          } catch (e) {
-            console.error('[Wizard] Failed to translate protagonist visual descriptors:', e)
           }
-        }
-        translations.protagonist = {
-          name: this.character.protagonistTranslated.name,
-          description: this.character.protagonistTranslated.description,
-          traits: this.character.protagonistTranslated.traits,
-          visualDescriptors: protagonistVisualDescriptorsTranslated,
-        }
-      }
+        | undefined
 
-      // Starting location translation (from opening's initialLocation)
-      if (this.narrative.generatedOpeningTranslated?.initialLocation) {
-        translations.startingLocation = {
-          name: this.narrative.generatedOpeningTranslated.initialLocation.name,
-          description: this.narrative.generatedOpeningTranslated.initialLocation.description,
-        }
-      }
+      if (TranslationService.shouldTranslate(translationSettings)) {
+        const targetLanguage = translationSettings.targetLanguage
+        translations = { language: targetLanguage }
 
-      // Supporting characters translation - key by processed name (after placeholder replacement)
-      if (this.character.supportingCharactersTranslated.length > 0) {
-        translations.characters = {}
-        for (let i = 0; i < this.character.supportingCharacters.length; i++) {
-          const processed = processedCharacters[i]
-          const translated = this.character.supportingCharactersTranslated[i]
-          // Use processed name as key since createStoryFromWizard looks up by processed name
-          if (processed?.name && translated) {
-            // Translate visual descriptors if present for this character
-            let charVisualDescriptorsTranslated: string[] | undefined
-            const charVisualDescriptors =
-              this.image.supportingCharacterVisualDescriptors[processed.name]
-            if (charVisualDescriptors?.trim()) {
-              try {
-                const visualDescriptorsArray = charVisualDescriptors
-                  .split(',')
-                  .map((d) => d.trim())
-                  .filter(Boolean)
-                if (visualDescriptorsArray.length > 0) {
-                  const translatedVD = await aiService.translateWizardBatch(
-                    { visualDescriptors: visualDescriptorsArray.join(', ') },
-                    targetLanguage,
-                  )
-                  if (translatedVD.visualDescriptors) {
-                    charVisualDescriptorsTranslated = translatedVD.visualDescriptors
-                      .split(',')
-                      .map((d) => d.trim())
-                      .filter(Boolean)
-                  }
+        // Opening scene translation
+        if (this.narrative.generatedOpeningTranslated?.scene) {
+          translations.openingScene = this.narrative.generatedOpeningTranslated.scene
+        }
+
+        // Protagonist translation
+        if (this.character.protagonistTranslated) {
+          // Translate visual descriptors if present
+          let protagonistVisualDescriptorsTranslated: string[] | undefined
+          if (this.image.protagonistVisualDescriptors?.trim()) {
+            try {
+              const visualDescriptorsArray = this.image.protagonistVisualDescriptors
+                .split(',')
+                .map((d) => d.trim())
+                .filter(Boolean)
+              if (visualDescriptorsArray.length > 0) {
+                const translated = await aiService.translateWizardBatch(
+                  { visualDescriptors: visualDescriptorsArray.join(', ') },
+                  targetLanguage,
+                  this.selectedPackId,
+                )
+                if (translated.visualDescriptors) {
+                  protagonistVisualDescriptorsTranslated = translated.visualDescriptors
+                    .split(',')
+                    .map((d) => d.trim())
+                    .filter(Boolean)
                 }
-              } catch (e) {
-                console.error('[Wizard] Failed to translate character visual descriptors:', e)
               }
+            } catch (e) {
+              console.error('[Wizard] Failed to translate protagonist visual descriptors:', e)
             }
-            translations.characters[processed.name] = {
-              name: translated.name,
-              description: translated.description,
-              relationship: translated.relationship,
-              traits: translated.traits,
-              visualDescriptors: charVisualDescriptorsTranslated,
+          }
+          translations.protagonist = {
+            name: this.character.protagonistTranslated.name,
+            description: this.character.protagonistTranslated.description,
+            traits: this.character.protagonistTranslated.traits,
+            visualDescriptors: protagonistVisualDescriptorsTranslated,
+          }
+        }
+
+        // Starting location translation (from opening's initialLocation)
+        if (this.narrative.generatedOpeningTranslated?.initialLocation) {
+          translations.startingLocation = {
+            name: this.narrative.generatedOpeningTranslated.initialLocation.name,
+            description: this.narrative.generatedOpeningTranslated.initialLocation.description,
+          }
+        }
+
+        // Supporting characters translation - key by processed name (after placeholder replacement)
+        if (this.character.supportingCharactersTranslated.length > 0) {
+          translations.characters = {}
+          for (let i = 0; i < this.character.supportingCharacters.length; i++) {
+            const processed = processedCharacters[i]
+            const translated = this.character.supportingCharactersTranslated[i]
+            // Use processed name as key since createStoryFromWizard looks up by processed name
+            if (processed?.name && translated) {
+              // Translate visual descriptors if present for this character
+              let charVisualDescriptorsTranslated: string[] | undefined
+              const charVisualDescriptors =
+                this.image.supportingCharacterVisualDescriptors[processed.name]
+              if (charVisualDescriptors?.trim()) {
+                try {
+                  const visualDescriptorsArray = charVisualDescriptors
+                    .split(',')
+                    .map((d) => d.trim())
+                    .filter(Boolean)
+                  if (visualDescriptorsArray.length > 0) {
+                    const translatedVD = await aiService.translateWizardBatch(
+                      { visualDescriptors: visualDescriptorsArray.join(', ') },
+                      targetLanguage,
+                      this.selectedPackId,
+                    )
+                    if (translatedVD.visualDescriptors) {
+                      charVisualDescriptorsTranslated = translatedVD.visualDescriptors
+                        .split(',')
+                        .map((d) => d.trim())
+                        .filter(Boolean)
+                    }
+                  }
+                } catch (e) {
+                  console.error('[Wizard] Failed to translate character visual descriptors:', e)
+                }
+              }
+              translations.characters[processed.name] = {
+                name: translated.name,
+                description: translated.description,
+                relationship: translated.relationship,
+                traits: translated.traits,
+                visualDescriptors: charVisualDescriptorsTranslated,
+              }
             }
           }
         }
+
+        // Debug: log what translations we're passing
+        console.log('[Wizard] Translations being passed to createStoryFromWizard:', {
+          hasOpeningScene: !!translations.openingScene,
+          hasProtagonist: !!translations.protagonist,
+          hasStartingLocation: !!translations.startingLocation,
+          startingLocation: translations.startingLocation,
+          characterCount: translations.characters ? Object.keys(translations.characters).length : 0,
+          characters: translations.characters,
+        })
       }
 
-      // Debug: log what translations we're passing
-      console.log('[Wizard] Translations being passed to createStoryFromWizard:', {
-        hasOpeningScene: !!translations.openingScene,
-        hasProtagonist: !!translations.protagonist,
-        hasStartingLocation: !!translations.startingLocation,
-        startingLocation: translations.startingLocation,
-        characterCount: translations.characters ? Object.keys(translations.characters).length : 0,
-        characters: translations.characters,
+      const newStory = await story.createStoryFromWizard({
+        ...storyData,
+        settings: {
+          ...storyData.settings,
+          genreColor: this.template?.settings.genreColor,
+          customSystemPrompt: this.promptOverride,
+        },
+        startingTime,
+        importedEntries: processedEntries.length > 0 ? processedEntries : undefined,
+        translations,
+        initialCardState:
+          this.narrative.selectedMode === 'card-game'
+            ? createCardCampaign(
+                protagonistName,
+                this.card.opponentName,
+                this.card.playerDeck,
+                this.card.opponentDeck,
+              )
+            : undefined,
       })
+
+      // Assign pack and save custom variable values
+      await database.setStoryPack(newStory.id, this.selectedPackId)
+      if (Object.keys(this.customVariableValues).length > 0) {
+        await database.setStoryCustomVariables(newStory.id, this.customVariableValues)
+      }
+
+      await story.loadStory(newStory.id)
+      ui.setActivePanel('story')
+      this.onClose()
+    } finally {
+      this.isCreatingStory = false
     }
-
-    const newStory = await story.createStoryFromWizard({
-      ...storyData,
-      importedEntries: processedEntries.length > 0 ? processedEntries : undefined,
-      translations,
-      initialCardState:
-        this.narrative.selectedMode === 'card-game'
-          ? createCardCampaign(
-              protagonistName,
-              this.card.opponentName,
-              this.card.playerDeck,
-              this.card.opponentDeck,
-            )
-          : undefined,
-    })
-
-    // Assign pack and save custom variable values
-    await database.setStoryPack(newStory.id, this.selectedPackId)
-    if (Object.keys(this.customVariableValues).length > 0) {
-      await database.setStoryCustomVariables(newStory.id, this.customVariableValues)
-    }
-
-    await story.loadStory(newStory.id)
-    ui.setActivePanel('story')
-    this.onClose()
   }
 }

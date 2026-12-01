@@ -5,16 +5,19 @@
  * via .add(), then render templates via .render(). Variables accumulate
  * across services -- all templates can access all variables.
  *
- * External templates (image styles, lorebook tools) don't use ContextBuilder.
+ * External templates (image styles) don't use ContextBuilder.
  * Services fetch those directly from the pack and inject data programmatically.
  */
 
-import { database } from '$lib/services/database'
-import { templateEngine } from '$lib/services/templates/engine'
-import { createLogger } from '$lib/log'
+import { database } from '#lib/services/database.ts'
+import { PROMPT_TEMPLATES } from '#lib/services/prompts/templates/index.ts'
+import { templateEngine } from '#lib/services/templates/engine.ts'
+import { createLogger } from '#lib/log.ts'
 import type { RenderResult } from './types'
-import type { Character, Location, Item, StoryBeat } from '$lib/types'
-import type { RuntimeVariable, RuntimeVarsMap } from '$lib/services/packs/types'
+import type { Character, Location, Item, StoryBeat } from '#lib/types/index.ts'
+import type { RuntimeVariable, RuntimeVarsMap } from '#lib/services/packs/types.ts'
+import { storyImageMode } from '#lib/utils/image.ts'
+import { storyPov, storyTense } from '#lib/utils/storySettings.ts'
 
 const log = createLogger('ContextBuilder')
 
@@ -24,6 +27,48 @@ export class ContextBuilder {
 
   constructor(packId?: string) {
     if (packId) this.packId = packId
+  }
+
+  /**
+   * Factory for services that populate their own context and need nothing from the story
+   * but the pack its templates come from. Resolves the pack and its variables; skips the
+   * entity loads `forStory` does.
+   *
+   * `storyId` is undefined only where no story exists yet, which resolves to the default
+   * pack. It is a required argument so that a caller which *has* a story cannot omit it
+   * by accident -- that omission renders the default pack's template for a story the user
+   * pointed at another pack, and nothing about the output says so.
+   *
+   * Never throws: a caller holds a template it must render, and several build their
+   * context outside the try that guards the model call. Losing the pack costs a
+   * customization; propagating the failure would cost the turn.
+   */
+  static async forPack(storyId: string | undefined): Promise<ContextBuilder> {
+    let packId = 'default-pack'
+    let storyVarValues: Record<string, string> | null = null
+
+    if (storyId) {
+      try {
+        packId = (await database.getStoryPackId(storyId)) || 'default-pack'
+        storyVarValues = await database.getStoryCustomVariables(storyId)
+      } catch (error) {
+        log('forPack: pack lookup failed, using default pack', { storyId, error })
+      }
+    }
+
+    const builder = await ContextBuilder.forPackId(packId)
+    if (storyVarValues) builder.add(storyVarValues)
+
+    return builder
+  }
+
+  /**
+   * Same, for the wizard and anywhere else holding a pack directly rather than a story.
+   */
+  static async forPackId(packId: string | undefined): Promise<ContextBuilder> {
+    const builder = new ContextBuilder(packId || 'default-pack')
+    await builder.loadCustomVariables()
+    return builder
   }
 
   /**
@@ -40,17 +85,21 @@ export class ContextBuilder {
     const packId = packIdOverride || (await database.getStoryPackId(storyId)) || 'default-pack'
     const builder = new ContextBuilder(packId)
 
+    const mode = story.mode || 'adventure'
+
     // Load story data into context
     builder.add({
-      mode: story.mode || 'adventure',
-      pov: story.settings?.pov || 'second',
-      tense: story.settings?.tense || 'present',
+      mode,
+      pov: storyPov(story),
+      tense: storyTense(story),
       genre: story.genre || '',
       tone: story.settings?.tone || '',
       themes: story.settings?.themes?.join(', ') || '',
       settingDescription: story.description || '',
       visualProseMode: story.settings?.visualProseMode || false,
-      inlineImageMode: story.settings?.imageGenerationMode === 'inline',
+      inlineImageMode: storyImageMode(story.settings) === 'inline',
+      targetResponseLength: story.settings?.targetLength || 'dynamic',
+      narratorReinforcement: story.settings?.narratorReinforcement || 'full',
     })
 
     // Protagonist
@@ -97,13 +146,6 @@ export class ContextBuilder {
     return builder
   }
 
-  /** Create a builder for wizard/service prompts before a story exists. */
-  static async forPack(packId: string = 'default-pack'): Promise<ContextBuilder> {
-    const builder = new ContextBuilder(packId)
-    await builder.loadCustomVariables()
-    return builder
-  }
-
   /**
    * Merge variables into context. Returns this for chaining.
    */
@@ -118,35 +160,64 @@ export class ContextBuilder {
   async render(templateId: string): Promise<RenderResult> {
     log('render', { templateId, packId: this.packId })
 
-    const systemTemplate = await database.getPackTemplate(this.packId, templateId)
-    if (!systemTemplate) {
-      log('WARNING: system template not found', { templateId, packId: this.packId })
-    }
-    const userTemplate = await database.getPackTemplate(this.packId, `${templateId}-user`)
-    if (!userTemplate) {
-      log('WARNING: user template not found', {
-        templateId: `${templateId}-user`,
-        packId: this.packId,
-      })
-    }
-
-    const systemResult = systemTemplate?.content
-      ? templateEngine.render(systemTemplate.content, this.context)
-      : ''
-    if (systemResult === null) {
-      log('ERROR: system template render failed, using raw content', { templateId })
-    }
-    const userResult = userTemplate?.content
-      ? templateEngine.render(userTemplate.content, this.context)
-      : ''
-    if (userResult === null) {
-      log('ERROR: user template render failed, using raw content', { templateId })
-    }
-
     return {
-      system: systemResult ?? systemTemplate?.content ?? '',
-      user: userResult ?? userTemplate?.content ?? '',
+      system: await this.renderTemplate(templateId),
+      user: await this.renderTemplate(`${templateId}-user`),
     }
+  }
+
+  /**
+   * Render one template id, for a caller that needs a single half — a story overriding
+   * its system prompt still takes its user half from the pack, and resolving the half it
+   * discards costs a lookup and a full render of the largest prompt in the app.
+   */
+  async renderTemplate(templateId: string): Promise<string> {
+    const template = await this.resolveTemplate(templateId)
+    if (!template?.content) return ''
+
+    const result = templateEngine.render(template.content, this.context)
+    if (result === null) {
+      log('ERROR: template render failed, using raw content', { templateId })
+    }
+    return result ?? template.content
+  }
+
+  /**
+   * Look up one template id, falling back to the default pack and then to the code
+   * baseline.
+   *
+   * A pack only holds the templates it was seeded with, so a template introduced by a
+   * later app version can be missing from a pack that predates it -- packs imported
+   * from a file never pass through PackService's backfill at all. Without a fallback
+   * that renders as an empty prompt and the caller silently issues a contentless
+   * request, which is far worse than using a slightly less customized template.
+   */
+  async resolveTemplate(templateId: string): Promise<{ content: string } | null> {
+    const own = await database.getPackTemplate(this.packId, templateId)
+    if (own) return own
+
+    if (this.packId !== 'default-pack') {
+      const fallback = await database.getPackTemplate('default-pack', templateId)
+      if (fallback) {
+        log('template missing from pack, falling back to default pack', {
+          templateId,
+          packId: this.packId,
+        })
+        return fallback
+      }
+    }
+
+    // Last resort: the compiled-in baseline. `-user` ids map to a template's userContent.
+    const baseId = templateId.endsWith('-user') ? templateId.slice(0, -'-user'.length) : templateId
+    const baseline = PROMPT_TEMPLATES.find((t) => t.id === baseId)
+    const content = templateId.endsWith('-user') ? baseline?.userContent : baseline?.content
+    if (content) {
+      log('template missing from every pack, falling back to code baseline', { templateId })
+      return { content }
+    }
+
+    log('WARNING: template not found anywhere', { templateId, packId: this.packId })
+    return null
   }
 
   /**
@@ -226,8 +297,7 @@ export class ContextBuilder {
         const lines: string[] = []
         for (const entity of entities) {
           const runtimeVars = (entity.metadata as Record<string, unknown> | null)?.runtimeVars as
-            | RuntimeVarsMap
-            | undefined
+            RuntimeVarsMap | undefined
           if (!runtimeVars) continue
 
           const pairs: string[] = []

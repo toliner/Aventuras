@@ -6,8 +6,8 @@
  */
 
 import { tool } from 'ai'
-import { z } from 'zod'
-import type { VaultCharacter, VaultLorebook } from '$lib/types'
+import * as z from 'zod'
+import type { VaultCharacter, VaultLorebook } from '#lib/types/index.ts'
 import type { VaultPendingChange } from '../schemas/vault'
 import { entryTypeSchema, injectionModeSchema } from '../schemas/lorebook'
 

@@ -1,6 +1,7 @@
 /** Shape checks and version warnings for an incoming `.avt`. */
 
 import type { AventuraExport } from './types'
+import { sanitizePackBinding } from './packBinding'
 
 /**
  * Compare semantic versions. Returns negative if a < b, 0 if equal, positive if a > b.
@@ -26,6 +27,11 @@ export function validateExport(data: AventuraExport): string | null {
   }
   if (data.entries.length === 0) {
     return 'Invalid story file: The file contains no story entries.'
+  }
+  // Older files carry deltas on their entries, newer ones change records. Only a development
+  // build in between wrote both, and its deltas would replay history the records already hold.
+  if (data.worldStateRecords?.length && data.entries.some((entry) => entry.worldStateDelta)) {
+    return 'This story file was written by a development build of Aventuras, and holds its world-state history in two forms. It cannot be imported.'
   }
   return null
 }
@@ -60,14 +66,20 @@ const FEATURE_HISTORY: { version: string; warning: string }[] = [
   },
   {
     version: '1.9.0',
-    warning: 'card-game state (v1.9.0). Card duel snapshots and rulings will not be restored.',
+    warning: 'prompt pack information (v1.9.0). The story will be bound to the built-in pack.',
   },
 ]
 
 /** Log warnings for imports from older versions that may be missing features. */
-export function logVersionCompatibilityWarnings(importVersion: string): void {
+export function logVersionCompatibilityWarnings(
+  data: Pick<AventuraExport, 'version' | 'packBinding'> | string,
+): void {
+  // Keep the version-only form for callers that cannot inspect the payload yet.
+  const importVersion = typeof data === 'string' ? data : data.version
+  const hasPackBinding = typeof data !== 'string' && sanitizePackBinding(data.packBinding) !== null
   for (const { version, warning } of FEATURE_HISTORY) {
     if (compareVersions(importVersion, version) < 0) {
+      if (version === '1.9.0' && hasPackBinding) continue
       console.warn(`[Import] File from v${importVersion} predates ${warning}`)
     }
   }

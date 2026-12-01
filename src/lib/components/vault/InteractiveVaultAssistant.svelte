@@ -5,15 +5,17 @@
     type ToolCallDisplay,
     type VaultState,
     type FocusedEntity,
-  } from '$lib/services/ai/vault/InteractiveVaultService'
-  import type { VaultPendingChange } from '$lib/services/ai/sdk/schemas/vault'
-  import type { VaultConversation } from '$lib/types'
-  import { database } from '$lib/services/database'
+  } from '#lib/services/ai/vault/InteractiveVaultService.ts'
+  import type { VaultPendingChange } from '#lib/services/ai/sdk/schemas/vault.ts'
+  import type { VaultConversation } from '#lib/types/index.ts'
+  import { database } from '#lib/services/database.ts'
 
-  import { characterVault } from '$lib/stores/characterVault.svelte'
-  import { lorebookVault } from '$lib/stores/lorebookVault.svelte'
-  import { scenarioVault } from '$lib/stores/scenarioVault.svelte'
-  import { vaultEditor } from '$lib/stores/vaultEditorStore.svelte'
+  import { characterVault } from '#lib/stores/characterVault.svelte.ts'
+  import { lorebookVault } from '#lib/stores/lorebookVault.svelte.ts'
+  import { scenarioVault } from '#lib/stores/scenarioVault.svelte.ts'
+  import { characterToRecord, scenarioToRecord } from '#lib/utils/vaultMerge.ts'
+  import { vaultEditor } from '#lib/stores/vaultEditorStore.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
   import {
     ChevronLeft,
     Bot,
@@ -37,19 +39,19 @@
     CornerDownLeft,
     CircleUser,
     Pencil,
-  } from 'lucide-svelte'
-  import { Button } from '$lib/components/ui/button'
+  } from '@lucide/svelte'
+  import { Button } from '#lib/components/ui/button/index.ts'
   import VaultDiffView from './VaultDiffView.svelte'
   import VaultEntityEditPanel from './VaultEntityEditPanel.svelte'
   import VaultAssistantInput from './VaultAssistantInput.svelte'
   import { fade, slide } from 'svelte/transition'
   import { onMount, onDestroy, tick } from 'svelte'
-  import * as Dialog from '$lib/components/ui/dialog'
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
-  import { parseMarkdown } from '$lib/utils/markdown'
-  import { cn } from '$lib/utils/cn'
+  import * as Dialog from '#lib/components/ui/dialog/index.ts'
+  import * as ResponsiveModal from '#lib/components/ui/responsive-modal/index.ts'
+  import { parseMarkdown } from '#lib/utils/markdown.ts'
+  import { cn } from '#lib/utils/cn.ts'
   import { SvelteSet } from 'svelte/reactivity'
-  import { createIsCompact } from '$lib/hooks/is-compact.svelte'
+  import { createIsCompact } from '#lib/hooks/is-compact.svelte.ts'
 
   interface Props {
     onClose: () => void
@@ -236,29 +238,39 @@
 
     // Auto-open focused entity if provided
     if (focusedEntity) {
-      let entityData: any = null
-      if (focusedEntity.entityType === 'character') {
-        entityData = characterVault.getById(focusedEntity.entityId)
-      } else if (focusedEntity.entityType === 'lorebook') {
-        entityData = lorebookVault.getById(focusedEntity.entityId)
-      } else if (focusedEntity.entityType === 'scenario') {
-        entityData = scenarioVault.getById(focusedEntity.entityId)
+      const { entityId, entityType } = focusedEntity
+      // A dummy change to satisfy the viewer store requirement
+      const base = { id: `view-${entityId}`, toolCallId: 'init', status: 'pending' } as const
+      let dummyChange: VaultPendingChange | null = null
+      if (entityType === 'character') {
+        const character = characterVault.getById(entityId)
+        if (character) {
+          dummyChange = {
+            ...base,
+            entityType,
+            action: 'create',
+            data: characterToRecord(character),
+          }
+        }
+      } else if (entityType === 'scenario') {
+        const scenario = scenarioVault.getById(entityId)
+        if (scenario) {
+          dummyChange = { ...base, entityType, action: 'create', data: scenarioToRecord(scenario) }
+        }
+      } else if (entityType === 'lorebook') {
+        const lorebook = lorebookVault.getById(entityId)
+        if (lorebook) {
+          dummyChange = {
+            ...base,
+            entityType,
+            action: 'update',
+            entityId,
+            data: { name: lorebook.name, description: lorebook.description, tags: lorebook.tags },
+          }
+        }
       }
 
-      if (entityData) {
-        // Construct a dummy change to satisfy the viewer store requirement
-        const dummyChange = {
-          id: `view-${focusedEntity.entityId}`,
-          toolCallId: 'init',
-          entityType: focusedEntity.entityType,
-          action: 'update',
-          status: 'pending',
-          entityId: focusedEntity.entityId,
-          data: JSON.parse(JSON.stringify(entityData)),
-        } as unknown as VaultPendingChange
-
-        vaultEditor.openViewer(dummyChange, focusedEntity.entityId, focusedEntity.entityType)
-      }
+      if (dummyChange) vaultEditor.openViewer(dummyChange, entityId, entityType)
     }
   })
 
@@ -272,7 +284,7 @@
     vaultEditor.reset()
   })
 
-  async function initializeService(focused: FocusedEntity | null = null) {
+  async function initializeService() {
     try {
       service = new InteractiveVaultService('interactiveVault')
 
@@ -284,12 +296,11 @@
           totalEntryCount: allLorebooks.reduce((sum, lb) => sum + lb.entries.length, 0),
           scenarioCount: scenarioVault.items.length,
         },
-        focused ?? undefined,
+        focusedEntity,
       )
 
-      const entityToUse = focused ?? focusedEntity
-      const greetingContent = entityToUse
-        ? `Hello! I can see you were editing the ${entityToUse.entityType} **${entityToUse.entityName}**. What would you like to work on?`
+      const greetingContent = focusedEntity
+        ? `Hello! I can see you were editing the ${focusedEntity.entityType} **${focusedEntity.entityName}**. What would you like to work on?`
         : "Hello! I'm your Vault Assistant. I can help you manage characters, lorebooks, and scenarios in your vault.\n\nTry asking me to create a character, organize lorebook entries, or set up a new scenario."
 
       messages = [
@@ -480,11 +491,12 @@
     const myGenerationId = ++activeGenerationId
 
     try {
+      // The service's focus, not the prop: loading a saved conversation drops it.
+      const focus = service.getFocusedEntity()
+
       // Check for external lorebook edits before streaming
       const lorebookId =
-        focusedEntity?.entityType === 'lorebook'
-          ? focusedEntity.entityId
-          : vaultEditor.currentLorebookId
+        focus?.entityType === 'lorebook' ? focus.entityId : vaultEditor.currentLorebookId
       if (lorebookId) {
         service.injectLorebookChangeNote(lorebookId)
       }
@@ -493,22 +505,12 @@
         characters: () => characterVault.items,
         lorebooks: () => lorebookVault.items,
         scenarios: () => scenarioVault.items,
+        pendingChanges: () => vaultEditor.effectivePendingChanges,
+        viewDraft: () => vaultEditor.viewDraft,
         get activeLorebookId() {
-          if (focusedEntity?.entityType === 'lorebook') return focusedEntity.entityId
+          if (focus?.entityType === 'lorebook') return focus.entityId
           return vaultEditor.currentLorebookId ?? undefined
         },
-        get activeEntries() {
-          const id =
-            focusedEntity?.entityType === 'lorebook'
-              ? focusedEntity.entityId
-              : vaultEditor.currentLorebookId
-          if (!id) return undefined
-          return lorebookVault.getById(id)?.entries
-        },
-        activeCharacterId:
-          focusedEntity?.entityType === 'character' ? focusedEntity.entityId : undefined,
-        activeScenarioId:
-          focusedEntity?.entityType === 'scenario' ? focusedEntity.entityId : undefined,
       }
 
       for await (const event of service.sendMessageStreaming(
@@ -650,8 +652,16 @@
             }
             break
 
-          case 'done':
+          case 'done': {
+            const dropped = event.result.unlinkedChangeIds.length
+            if (dropped > 0) {
+              ui.showToast(
+                `The assistant made ${dropped} ${dropped === 1 ? 'change' : 'changes'} that couldn't be shown for approval, so ${dropped === 1 ? 'it was' : 'they were'} dropped.`,
+                'error',
+              )
+            }
             break
+          }
 
           case 'aborted':
             // User-initiated stop (button or Escape) — handleAbort() already reset
@@ -725,7 +735,7 @@
       .join(' ')
   }
 
-  const IMAGE_TOOL_NAMES = new Set(['generate_standard_image', 'generate_portrait'])
+  const IMAGE_TOOL_NAMES = new Set(['generate_standard_image', 'generate_portrait', 'edit_image'])
 
   // --- Approval handlers (delegated to store) ---
 
@@ -749,6 +759,12 @@
     if (!service) return
     vaultEditor.reject(change, service)
     await queueSave()
+  }
+
+  function handleViewModeSaved(changeIds: string[]) {
+    if (!service) return
+    vaultEditor.markSaved(changeIds, service)
+    queueSave()
   }
 
   function handleEdit(change: VaultPendingChange) {
@@ -886,6 +902,7 @@
               handleApprove(specificChange ?? vaultEditor.activeChange!)}
             onReject={(change) => handleReject(change)}
             onApproveAllAsync={handleApproveAll}
+            onViewModeSaved={handleViewModeSaved}
             onClose={() => vaultEditor.closeEditor()}
           />
         </div>
@@ -1010,7 +1027,7 @@
                           </div>
                         </button>
                         <button
-                          class="text-surface-500 hover:bg-surface-600 hover:text-surface-200 flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-md transition-all focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
+                          class="text-surface-500 hover:bg-surface-600 hover:text-surface-200 can-hover:opacity-0 flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-md transition-all group-hover:opacity-100 focus-visible:opacity-100"
                           onclick={(e) => {
                             e.stopPropagation()
                             startRename(conv)
@@ -1020,7 +1037,7 @@
                           <Pencil class="h-3 w-3" />
                         </button>
                         <button
-                          class="text-surface-500 flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-md transition-all hover:bg-red-500/20 hover:text-red-400 focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
+                          class="text-surface-500 can-hover:opacity-0 flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-md transition-all group-hover:opacity-100 hover:bg-red-500/20 hover:text-red-400 focus-visible:opacity-100"
                           onclick={(e) => {
                             e.stopPropagation()
                             handleDeleteConversation(conv.id)
@@ -1105,7 +1122,7 @@
                       <!-- svelte-ignore a11y_no_static_element_interactions -->
                       <!-- svelte-ignore a11y_click_events_have_key_events -->
                       <div
-                        class="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
+                        class="can-hover:opacity-0 flex items-center gap-1 transition-opacity group-hover:opacity-100"
                         onclick={(e) => e.stopPropagation()}
                       >
                         <button
@@ -1314,7 +1331,7 @@
                               </button>
                               {#if toolCall.imageId}
                                 <button
-                                  class="absolute right-1.5 bottom-1.5 flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-1 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100 hover:bg-black/90"
+                                  class="can-hover:opacity-0 absolute right-1.5 bottom-1.5 flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-1 text-[10px] text-white transition-opacity group-hover:opacity-100 hover:bg-black/90"
                                   onclick={(e) => {
                                     e.stopPropagation()
                                     handleReferenceImage(toolCall.imageId!)
@@ -1326,7 +1343,7 @@
                                 </button>
                                 {#if activeCharacterEntity}
                                   <button
-                                    class="absolute bottom-1.5 left-1.5 flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-1 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100 hover:bg-black/90"
+                                    class="can-hover:opacity-0 absolute bottom-1.5 left-1.5 flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-1 text-[10px] text-white transition-opacity group-hover:opacity-100 hover:bg-black/90"
                                     onclick={(e) => {
                                       e.stopPropagation()
                                       handleSetPortrait(toolCall.imageId!)
@@ -1419,6 +1436,7 @@
                   handleApprove(specificChange ?? vaultEditor.activeChange!)}
                 onReject={(change) => handleReject(change)}
                 onApproveAllAsync={handleApproveAll}
+                onViewModeSaved={handleViewModeSaved}
                 onClose={() => vaultEditor.closeEditor()}
               />
             </div>
@@ -1432,7 +1450,7 @@
 {#if isCompact.current}
   <Dialog.Root open={true} onOpenChange={handleOpenChange}>
     <Dialog.Content
-      class="flex h-[100dvh] w-screen max-w-none flex-col gap-0 overflow-hidden rounded-none border-none p-0"
+      class="top-0 flex h-(--app-height) w-screen max-w-none translate-y-0 flex-col gap-0 overflow-hidden rounded-none border-none p-0"
       style="padding-top: var(--safe-top);"
       onEscapeKeydown={handleEscapeKeydown}
     >

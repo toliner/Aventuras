@@ -4,7 +4,7 @@
  * Single entry point for all Vercel AI SDK provider operations.
  */
 
-export { createModelFromProfile, createProviderFromProfile } from './registry'
+export { createModelFromProfile } from './registry'
 export { fetchModelsFromProvider } from './modelFetcher'
 export {
   PROVIDERS,
@@ -13,12 +13,11 @@ export {
   hasDefaultEndpoint,
   getProviderList,
   supportsReasoning,
-  supportsBinaryReasoning,
   supportsCapabilityFetch,
-  getReasoningExtraction,
+  usesThinkTag,
   type ProviderConfig,
   type ProviderServices,
   type ServiceModelDefaults,
   type ProviderCapabilities,
-  type ImageDefaults,
 } from './config'
+export { createSdkFetch, type Fetch } from './sdkFetch'

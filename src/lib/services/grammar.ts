@@ -1,7 +1,7 @@
-import { LocalLinter, BinaryModule, type Lint, type Suggestion, type LintConfig } from 'harper.js'
-import wasmUrl from 'harper.js/dist/harper_wasm_bg.wasm?url'
-import { database } from '$lib/services/database'
-import { createLogger } from '$lib/log'
+import { LocalLinter, type Lint, type Suggestion, type LintConfig } from 'harper.js'
+import { binary } from 'harper.js/binary'
+import { database } from '#lib/services/database.ts'
+import { createLogger } from '#lib/log.ts'
 
 const log = createLogger('Grammar')
 
@@ -92,10 +92,7 @@ class GrammarService {
       try {
         log('Initializing Harper linter...')
 
-        // Load the WASM binary using Vite's URL import
-        const binary = BinaryModule.create(wasmUrl)
-        await binary.setup()
-
+        // Use Harper's package-provided WASM binary
         this.linter = new LocalLinter({ binary })
         await this.linter.setup()
 
@@ -160,8 +157,6 @@ class GrammarService {
     issue: GrammarIssue,
     suggestionIndex: number,
   ): Promise<string> {
-    if (!this.linter) return text
-
     try {
       // Reconstruct by replacing the span with the suggestion text
       const suggestion = issue.suggestions[suggestionIndex]

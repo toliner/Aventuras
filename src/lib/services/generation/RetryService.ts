@@ -3,7 +3,7 @@
  *
  * Extracted from ActionInput.svelte to provide a focused service for:
  * - Backup state preparation before user actions
- * - State restoration after stopping generation
+ * - State restoration before regenerating
  * - Full state and persistent (ID-based) restore paths
  */
 
@@ -16,8 +16,10 @@ import type {
   TimeTracker,
   ActionInputType,
   PersistentCharacterSnapshot,
-} from '$lib/types'
-import { createLogger } from '$lib/log'
+} from '#lib/types/index.ts'
+import { createLogger } from '#lib/log.ts'
+import { errMessage } from '#lib/utils/error.ts'
+import { sameBranchScope, type BranchScope } from '#lib/utils/branchScope.ts'
 
 const log = createLogger('RetryService')
 
@@ -26,12 +28,16 @@ const log = createLogger('RetryService')
  */
 export interface RetryBackupData {
   storyId: string
+  /** The branch the snapshot was taken on. It may only be restored onto that branch. */
+  branchId: string | null
   timestamp: number
   entries: StoryEntry[]
   characters: Character[]
   locations: Location[]
   items: Item[]
   storyBeats: StoryBeat[]
+  /** Taken while State Tracking was on: restored by rewinding the records, not from a copy. */
+  throughRecords?: boolean
   userActionContent: string
   rawInput: string
   actionType: ActionInputType
@@ -56,6 +62,8 @@ export interface RetryBackupData {
 export interface RetryStoreCallbacks {
   // Story store operations
   restoreFromRetryBackup: (backup: {
+    storyId: string
+    branchId: string | null
     entries: StoryEntry[]
     characters: Character[]
     locations: Location[]
@@ -64,6 +72,8 @@ export interface RetryStoreCallbacks {
     timeTracker?: TimeTracker | null
     entryCountBeforeAction: number
   }) => Promise<void>
+  /** Rewinds through the records from the position before the action, for a backup that holds them. */
+  rewindThroughRecords?: (position: number) => Promise<void>
   deleteEntriesFromPosition: (position: number) => Promise<void>
   deleteEntitiesCreatedAfterBackup: (savedIds: {
     characterIds: string[]
@@ -74,6 +84,8 @@ export interface RetryStoreCallbacks {
   }) => Promise<void>
   restoreCharacterSnapshots: (snapshots?: PersistentCharacterSnapshot[]) => Promise<void>
   restoreTimeTrackerSnapshot: (snapshot: TimeTracker | null | undefined) => Promise<void>
+  /** Throws if the entries from this position on cannot be removed. */
+  assertEntriesRemovable: (position: number) => void
   lockRetryInProgress: () => void
   unlockRetryInProgress: () => void
 
@@ -83,15 +95,15 @@ export interface RetryStoreCallbacks {
   setLastLorebookRetrieval: (result: null) => void
 }
 
+/** The story and branch a restore is allowed to touch. */
+export type RestoreScope = BranchScope
+
 /**
  * Result of a restore operation
  */
 export interface RestoreResult {
   success: boolean
   error?: string
-  restoredActionType?: ActionInputType
-  restoredWasRawActionChoice?: boolean
-  restoredRawInput?: string
 }
 
 /**
@@ -103,12 +115,13 @@ export interface RestoreResult {
  */
 export class RetryService {
   /**
-   * Restore state from a backup (for stop generation).
+   * Restore state from a backup.
    * Determines restore path based on backup.hasFullState.
    */
   async restoreFromBackup(
     backup: RetryBackupData,
     callbacks: RetryStoreCallbacks,
+    active: RestoreScope,
   ): Promise<RestoreResult> {
     log('restoreFromBackup called', {
       hasFullState: backup.hasFullState,
@@ -116,8 +129,16 @@ export class RetryService {
       entryCountBeforeAction: backup.entryCountBeforeAction,
     })
 
+    // Enforced here rather than only in preflight: this method is public, and a rewind
+    // reachable without the check is a rewind without the check. Positions are reused across
+    // sibling branches, so a foreign snapshot deletes rows that merely share a number.
+    const refusedForBranch = this.refuseForeignScope(backup, active)
+    if (refusedForBranch) return refusedForBranch
+
     try {
-      if (backup.hasFullState) {
+      if (backup.throughRecords && callbacks.rewindThroughRecords) {
+        await this.rewindThroughRecords(backup, callbacks, callbacks.rewindThroughRecords)
+      } else if (backup.hasFullState) {
         // Full state restore path
         await this.restoreFullState(backup, callbacks)
       } else {
@@ -125,17 +146,52 @@ export class RetryService {
         await this.restorePersistentState(backup, callbacks)
       }
 
-      return {
-        success: true,
-        restoredActionType: backup.actionType,
-        restoredWasRawActionChoice: backup.wasRawActionChoice,
-        restoredRawInput: backup.rawInput,
-      }
+      return { success: true }
     } catch (error) {
       log('Restore failed', error)
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Unknown restore error',
+        error: errMessage(error),
+      }
+    }
+  }
+
+  private refuseForeignScope(backup: RetryBackupData, active: RestoreScope): RestoreResult | null {
+    if (sameBranchScope(backup, active)) return null
+    const sameStory = backup.storyId === active.storyId
+    log('Restore refused: snapshot belongs elsewhere', {
+      snapshot: { storyId: backup.storyId, branchId: backup.branchId },
+      active,
+    })
+    return {
+      success: false,
+      error: sameStory
+        ? 'This snapshot was taken on another branch. Switch back to it to retry, or ' +
+          'regenerate the last response on this branch instead.'
+        : 'This snapshot was taken in another story, which is no longer the open one.',
+    }
+  }
+
+  /**
+   * Both entry points run this before they touch anything: the restore paths rewind lorebook
+   * activation and clear the suggestions before they reach the entries, and a refusal that
+   * surfaced later would leave all of that applied with nothing undone.
+   */
+  private preflight(
+    backup: RetryBackupData,
+    callbacks: RetryStoreCallbacks,
+    active: RestoreScope,
+  ): RestoreResult | null {
+    const refusedForBranch = this.refuseForeignScope(backup, active)
+    if (refusedForBranch) return refusedForBranch
+    try {
+      callbacks.assertEntriesRemovable(backup.entryCountBeforeAction)
+      return null
+    } catch (error) {
+      log('Restore refused before any state was touched', error)
+      return {
+        success: false,
+        error: errMessage(error),
       }
     }
   }
@@ -154,6 +210,8 @@ export class RetryService {
 
     // Restore story state (this handles locking internally)
     await callbacks.restoreFromRetryBackup({
+      storyId: backup.storyId,
+      branchId: backup.branchId,
       entries: backup.entries,
       characters: backup.characters,
       locations: backup.locations,
@@ -164,6 +222,26 @@ export class RetryService {
     })
 
     log('Full state restore complete')
+  }
+
+  /** Rewind through the records, as a delete does; the entities and the clock follow them. */
+  private async rewindThroughRecords(
+    backup: RetryBackupData,
+    callbacks: RetryStoreCallbacks,
+    rewind: (position: number) => Promise<void>,
+  ): Promise<void> {
+    log('Rewinding through the records', { entryCountBeforeAction: backup.entryCountBeforeAction })
+    callbacks.lockRetryInProgress()
+    try {
+      if (backup.activationData && Object.keys(backup.activationData).length > 0) {
+        callbacks.restoreActivationData(backup.activationData, backup.storyPosition)
+      } else {
+        callbacks.clearActivationData()
+      }
+      await rewind(backup.entryCountBeforeAction)
+    } finally {
+      callbacks.unlockRetryInProgress()
+    }
   }
 
   /**
@@ -221,37 +299,6 @@ export class RetryService {
   }
 
   /**
-   * Prepare for stop generation - performs full restore including UI cleanup.
-   */
-  async handleStopGeneration(
-    backup: RetryBackupData,
-    callbacks: RetryStoreCallbacks,
-    uiCleanup: {
-      clearGenerationError: () => void
-      clearSuggestions: () => void
-      clearActionChoices: () => void
-    },
-  ): Promise<RestoreResult> {
-    log('handleStopGeneration called')
-
-    // Clear UI state first
-    uiCleanup.clearGenerationError()
-    uiCleanup.clearSuggestions()
-    uiCleanup.clearActionChoices()
-
-    // Restore activation data for full state path
-    if (backup.hasFullState) {
-      callbacks.restoreActivationData(backup.activationData, backup.storyPosition)
-    }
-
-    // Clear lorebook retrieval debug state
-    callbacks.setLastLorebookRetrieval(null)
-
-    // Perform restore
-    return this.restoreFromBackup(backup, callbacks)
-  }
-
-  /**
    * Prepare for retry last message - performs full restore for regeneration.
    */
   async handleRetryLastMessage(
@@ -261,25 +308,27 @@ export class RetryService {
       clearGenerationError: () => void
       clearSuggestions: () => void
       clearActionChoices: () => void
-      clearImageContext: () => void
     },
+    active: RestoreScope,
   ): Promise<RestoreResult> {
     log('handleRetryLastMessage called', {
       hasFullState: backup.hasFullState,
       entryCountBeforeAction: backup.entryCountBeforeAction,
     })
 
+    const refused = this.preflight(backup, callbacks, active)
+    if (refused) return refused
+
     // Clear UI state
     uiCleanup.clearGenerationError()
     uiCleanup.clearSuggestions()
     uiCleanup.clearActionChoices()
-    uiCleanup.clearImageContext()
 
     // Clear lorebook retrieval debug state
     callbacks.setLastLorebookRetrieval(null)
 
     // Perform restore
-    return this.restoreFromBackup(backup, callbacks)
+    return this.restoreFromBackup(backup, callbacks, active)
   }
 }
 

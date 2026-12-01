@@ -3,14 +3,31 @@ import {
   type Tense,
   type WizardData,
   scenarioService,
-} from '$lib/services/ai/wizard/ScenarioService'
-import { aiService } from '$lib/services/ai'
-import { TranslationService } from '$lib/services/ai/utils/TranslationService'
-import { settings } from '$lib/stores/settings.svelte'
-import type { StoryMode, POV, VaultLorebook } from '$lib/types'
-import type { ImportedLorebookItem } from '$lib/components/wizard/wizardTypes'
-import { selectGreetingScene } from '$lib/components/wizard/wizardTypes'
-import type { GeneratedOpening } from '$lib/services/ai/sdk'
+} from '#lib/services/ai/wizard/ScenarioService.ts'
+import { aiService } from '#lib/services/ai/index.ts'
+import { TranslationService } from '#lib/services/ai/utils/TranslationService.ts'
+import { settings } from '#lib/stores/settings.svelte.ts'
+import type {
+  TimeTracker,
+  StoryMode,
+  POV,
+  TargetLength,
+  NarratorReinforcement,
+  VaultLorebook,
+  ImageGenerationMode,
+} from '#lib/types/index.ts'
+import type { ImportedLorebookItem } from '#lib/components/wizard/wizardTypes.ts'
+import type { GeneratedOpening } from '#lib/services/ai/sdk/index.ts'
+import { ContextBuilder } from '#lib/services/context/index.ts'
+import {
+  formatStoryTime,
+  normalizeTime,
+  parseStoryTime,
+  storyStartFromText,
+  returnedStart,
+  templateReceivesStartingTime,
+  type ResultStartSource,
+} from '#lib/services/storyTime/index.ts'
 
 export class NarrativeStore {
   // Step 1: Mode
@@ -29,9 +46,11 @@ export class NarrativeStore {
   selectedTense = $state<Tense>('present')
   tone = $state('immersive and engaging')
   visualProseMode = $state(false)
-  imageGenerationMode = $state<'none' | 'agentic' | 'inline'>('none')
+  imageGenerationMode = $state<ImageGenerationMode>('none')
   backgroundImagesEnabled = $state(false)
   referenceMode = $state(false)
+  targetLength = $state<TargetLength>('dynamic')
+  narratorReinforcement = $state<NarratorReinforcement>('full')
 
   // Step 9: Opening
   storyTitle = $state('')
@@ -46,26 +65,53 @@ export class NarrativeStore {
   openingDraft = $state('')
   manualOpeningText = $state('')
 
+  /**
+   * A start per opening, not one for the step: each belongs to the opening beside it, and only
+   * the one whose opening is used seeds the story.
+   */
+  /** Beside the imported opening. Prefilled and locked where the scenario stated one. */
+  importedStartText = $state('')
+  /** Beside the opening the reader writes. Never prefilled. */
+  manualStartText = $state('')
+  /** What generation is told the opening ends at; the one the prompt warning is about. */
+  guidanceStartText = $state('')
+  /** What generation came back with, or the guidance when it returned none. */
+  resultStartText = $state('')
+  resultStartSource = $state<ResultStartSource | null>(null)
+  private startBeforeEdit = { text: '', source: null as typeof this.resultStartSource }
+  /** Whether the selected pack's opening template renders the start; null until checked. */
+  openingReceivesStart = $state<boolean | null>(null)
+
   // Derived
   importedEntries = $derived(this.importedLorebooks.flatMap((lb) => lb.entries))
 
   generatedOpeningDisplay = $derived(this.generatedOpeningTranslated ?? this.generatedOpening)
 
-  constructor() {
-    // Update default POV and tense when mode changes
-    // $effect(() => {
-    //   if (this.selectedMode === "creative-writing") {
-    //     if (this.selectedPOV === "first" || this.selectedPOV === "second") {
-    //       this.selectedTense = "past";
-    //     } else {
-    //       this.selectedPOV = "third";
-    //       this.selectedTense = "past";
-    //     }
-    //   } else {
-    //     this.selectedPOV = "first";
-    //     this.selectedTense = "present";
-    //   }
-    // });
+  importedStart = $derived(parseStoryTime(this.importedStartText))
+  manualStart = $derived(parseStoryTime(this.manualStartText))
+  resultStart = $derived(parseStoryTime(this.resultStartText))
+
+  /** The start text beside the opening that will be used. */
+  startingTimeText = $derived(
+    this.generatedOpening
+      ? this.resultStartText
+      : this.manualOpeningText.trim()
+        ? this.manualStartText
+        : this.importedStartText,
+  )
+
+  /**
+   * The start that seeds the story: the one belonging to the opening that will be used, in the
+   * order `createStory` picks an opening — generated, then written, then imported. Blank takes
+   * `DEFAULT_STARTING_TIME`; only text that is not a time leaves it null.
+   */
+  startingTime = $derived(storyStartFromText(this.startingTimeText))
+
+  /** The pack the wizard has selected; read live, since the user can change it mid-wizard. */
+  private packId: () => string | undefined
+
+  constructor(packId: () => string | undefined) {
+    this.packId = packId
   }
 
   // Genre Actions
@@ -97,25 +143,40 @@ export class NarrativeStore {
     const metadata = {
       format: baseMetadata.format,
       totalEntries: baseMetadata.totalEntries,
-      importedEntries: entries.length,
-      skippedEntries: 0,
     }
 
+    this.appendLorebook(
+      {
+        vaultId: vaultLorebook.id,
+        filename: `${vaultLorebook.name} (from Vault)`,
+        expanded: true,
+      },
+      entries,
+      metadata,
+    )
+  }
+
+  /** The lorebook of the story a template was made from. */
+  addStoryLorebook(storyTitle: string, entries: ImportedLorebookItem['entries']) {
+    this.appendLorebook({ filename: `${storyTitle} (from story)`, expanded: false }, entries, {
+      format: 'aventura',
+      totalEntries: entries.length,
+    })
+  }
+
+  private appendLorebook(
+    item: Pick<ImportedLorebookItem, 'filename' | 'vaultId' | 'expanded'>,
+    entries: ImportedLorebookItem['entries'],
+    source: Pick<ImportedLorebookItem['result']['metadata'], 'format' | 'totalEntries'>,
+  ) {
+    const metadata = { ...source, importedEntries: entries.length, skippedEntries: 0 }
     this.importedLorebooks = [
       ...this.importedLorebooks,
       {
+        ...item,
         id: crypto.randomUUID(),
-        vaultId: vaultLorebook.id,
-        filename: `${vaultLorebook.name} (from Vault)`,
-        result: {
-          success: true,
-          entries: entries,
-          errors: [],
-          warnings: [],
-          metadata: metadata,
-        },
-        entries: entries,
-        expanded: true,
+        result: { success: true, entries, errors: [], warnings: [], metadata },
+        entries,
       },
     ]
   }
@@ -138,8 +199,59 @@ export class NarrativeStore {
     this.importError = null
   }
 
+  // Starting time
+
+  /** A scenario's own start fills the field beside its opening, and locks it. */
+  setImportedStart(start: TimeTracker | null | undefined) {
+    this.importedStartText = start ? formatStoryTime(start) : ''
+  }
+
+  /**
+   * Resolve the opening template this pack will run for the mode and ask whether it renders the
+   * start, in either half. Rechecked before each generation, since the pack can change.
+   */
+  async checkOpeningReceivesStart(
+    kind: 'generation' | 'refinement' = 'generation',
+    packId: string | undefined = this.packId(),
+  ) {
+    const style =
+      this.selectedMode === 'creative-writing'
+        ? 'creative'
+        : this.selectedMode === 'card-game'
+          ? 'card-game'
+          : 'adventure'
+    const templateId = `opening-${kind}-${style}`
+    const builder = new ContextBuilder(packId)
+    const [system, user] = await Promise.all([
+      builder.resolveTemplate(templateId),
+      builder.resolveTemplate(`${templateId}-user`),
+    ])
+    const receives =
+      templateReceivesStartingTime(system?.content) || templateReceivesStartingTime(user?.content)
+    if (kind === 'generation') this.openingReceivesStart = receives
+    return receives
+  }
+
+  /**
+   * The guidance for this run, read after its template is checked: the check can change what a
+   * previous one decided, so reading it before would send one run the last run's answer.
+   */
+  private async guidanceFor(
+    kind: 'generation' | 'refinement',
+    packId: string | undefined,
+  ): Promise<TimeTracker | null> {
+    const received = await this.checkOpeningReceivesStart(kind, packId)
+    return received ? parseStoryTime(this.guidanceStartText) : null
+  }
+
+  private applyReturnedStart(opening: GeneratedOpening, guidance: TimeTracker | null) {
+    const { text, source } = returnedStart(opening.startingTime, guidance)
+    this.resultStartText = text
+    this.resultStartSource = source
+  }
+
   // Opening Actions
-  async generateOpeningScene(wizardData: WizardData, packId: string = 'default-pack') {
+  async generateOpeningScene(wizardData: WizardData) {
     if (this.isGeneratingOpening) return
 
     this.isGeneratingOpening = true
@@ -157,19 +269,25 @@ export class NarrativeStore {
         : undefined
 
     try {
+      // One pack for the whole run: the one checked must be the one that generates.
+      const packId = this.packId()
+      const guidance = await this.guidanceFor('generation', packId)
       const result = await scenarioService.generateOpening(
-        wizardData,
+        packId,
+        { ...wizardData, startingTime: guidance },
         settings.servicePresetAssignments['wizard:openingGeneration'],
         lorebookContext,
-        packId,
       )
       if (!result?.scene?.trim()) {
         throw new Error('The generated opening was empty — please try again')
       }
       this.generatedOpening = result
+      this.generatedOpeningTranslated = null
       this.manualOpeningText = ''
+      this.manualStartText = ''
+      this.applyReturnedStart(result, guidance)
 
-      await this.translateOpening()
+      await this.translateOpening(packId)
     } catch (error) {
       console.error('Failed to generate opening:', error)
       this.openingError = error instanceof Error ? error.message : 'Failed to generate opening'
@@ -178,7 +296,7 @@ export class NarrativeStore {
     }
   }
 
-  async refineOpeningScene(wizardData: WizardData, packId: string = 'default-pack') {
+  async refineOpeningScene(wizardData: WizardData) {
     if (!this.generatedOpening || this.isRefiningOpening) return
 
     this.isRefiningOpening = true
@@ -199,19 +317,28 @@ export class NarrativeStore {
         ? { ...this.generatedOpening, title: this.storyTitle.trim() }
         : this.generatedOpening
 
+      const packId = this.packId()
+      const guidance = await this.guidanceFor('refinement', packId)
       const result = await scenarioService.refineOpening(
-        wizardData,
+        packId,
+        { ...wizardData, startingTime: guidance },
         currentOpening,
         settings.servicePresetAssignments['wizard:openingRefinement'],
         lorebookContext,
-        packId,
       )
       if (!result?.scene?.trim()) {
         throw new Error('The refined opening was empty — please try again')
       }
       this.generatedOpening = result
+      this.generatedOpeningTranslated = null
+      // A refinement that returns no time keeps the start the opening already had, the reader's
+      // own edit included, rather than falling back to the guidance.
+      const returned = parseStoryTime(result.startingTime ?? '')
+      if (returned || !this.resultStart) {
+        this.applyReturnedStart(result, guidance)
+      }
       this.clearOpeningEditState()
-      await this.translateOpening()
+      await this.translateOpening(packId)
     } catch (error) {
       console.error('Failed to refine opening:', error)
       this.openingError = error instanceof Error ? error.message : 'Failed to refine opening'
@@ -220,7 +347,7 @@ export class NarrativeStore {
     }
   }
 
-  async translateOpening() {
+  async translateOpening(packId: string | undefined = this.packId()) {
     // Version guard: results from superseded translations must not publish.
     const version = ++this._openingTranslationVersion
     const translationSettings = settings.translationSettings
@@ -237,10 +364,14 @@ export class NarrativeStore {
           fields.locDesc = this.generatedOpening.initialLocation.description
         }
 
+        const source = this.generatedOpening
         const translated = await aiService.translateWizardBatch(
           fields,
           translationSettings.targetLanguage,
+          packId,
         )
+        // An opening replaced during the request keeps no translation of its predecessor.
+        if (this.generatedOpening !== source) return
 
         if (version !== this._openingTranslationVersion) return
 
@@ -278,9 +409,12 @@ export class NarrativeStore {
   }
 
   startOpeningEdit() {
+    // A run in flight replaces the opening and decides its start, so it cannot be edited under it.
     if (!this.generatedOpening || this.isEditingOpening) return
+    if (this.isRefiningOpening || this.isGeneratingOpening) return
     this.openingError = null
-    this.openingDraft = (this.generatedOpeningTranslated ?? this.generatedOpening).scene
+    this.openingDraft = this.generatedOpeningDisplay?.scene ?? this.generatedOpening.scene
+    this.startBeforeEdit = { text: this.resultStartText, source: this.resultStartSource }
     this.isEditingOpening = true
   }
 
@@ -296,21 +430,35 @@ export class NarrativeStore {
       scene: this.openingDraft,
     }
     this.generatedOpeningTranslated = null
+    if (this.resultStartText !== this.startBeforeEdit.text) {
+      this.resultStartSource = this.resultStartText.trim() ? 'edited' : null
+    }
+    if (this.resultStart) this.resultStartText = formatStoryTime(normalizeTime(this.resultStart))
     this.clearOpeningEditState()
     await this.translateOpening()
   }
 
   cancelOpeningEdit() {
     if (!this.generatedOpening) return
+    this.resultStartText = this.startBeforeEdit.text
+    this.resultStartSource = this.startBeforeEdit.source
     this.clearOpeningEditState()
   }
 
-  useCardOpening(firstMessage: string | null, alternateGreetings: string[], greetingIndex: number) {
-    const scene = selectGreetingScene(firstMessage, alternateGreetings, greetingIndex)
+  /** Takes the imported greeting as the opening, with the start that was stated beside it. */
+  useCardOpening(scene: string | null) {
+    if (this.isGeneratingOpening || this.isRefiningOpening) return
     if (!scene) {
       this.openingError = 'No opening greeting available from the imported card'
       return
     }
+    // Refused here, while the imported field can still be corrected; the result field is locked.
+    if (this.importedStartText.trim() && !this.importedStart) {
+      this.openingError =
+        'The Starting Time under the imported opening is not a time, e.g. Y1 D1 19:00.'
+      return
+    }
+    // Default location if none exists (will be populated from setting if available in orchestrator)
     this.generatedOpening = {
       title: this.storyTitle.trim() || 'Untitled Story',
       scene,
@@ -321,6 +469,8 @@ export class NarrativeStore {
     }
     this.generatedOpeningTranslated = null
     this._openingTranslationVersion++
+    this.resultStartText = this.importedStart ? formatStoryTime(this.importedStart) : ''
+    this.resultStartSource = this.importedStart ? 'imported' : null
     this.openingError = null
     this.clearOpeningEditState()
   }

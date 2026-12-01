@@ -5,7 +5,7 @@
  * used in the interactive vault assistant approval workflow.
  */
 
-import { z } from 'zod'
+import * as z from 'zod'
 import { visualDescriptorsSchema } from './classifier'
 import { vaultLorebookEntrySchema } from './lorebook'
 
@@ -53,6 +53,11 @@ export const vaultScenarioInputSchema = z.object({
   primaryCharacterName: z.string().describe('Name of the primary character / protagonist'),
   firstMessage: z.string().nullable().optional().describe('Opening message for the scenario'),
   alternateGreetings: z.array(z.string()).optional().describe('Alternative opening messages'),
+  startingTime: z
+    .object({ years: z.number(), days: z.number(), hours: z.number(), minutes: z.number() })
+    .nullable()
+    .optional()
+    .describe('When a story from the scenario begins, at the end of its first message'),
   tags: z.array(z.string()).describe('Tags for organization'),
   favorite: z.boolean().optional().describe('Whether this scenario is favorited'),
 })
@@ -86,7 +91,7 @@ const characterUpdateSchema = z.object({
   action: z.literal('update'),
   entityId: z.string().describe('ID of the character to update'),
   data: vaultCharacterInputSchema.partial().describe('Partial character updates'),
-  previous: vaultCharacterInputSchema.optional().describe('Previous character state (for undo)'),
+  previous: vaultCharacterInputSchema.describe('Previous character state (for undo)'),
 })
 
 const characterDeleteSchema = z.object({
@@ -189,7 +194,7 @@ const scenarioUpdateSchema = z.object({
   action: z.literal('update'),
   entityId: z.string().describe('ID of the scenario to update'),
   data: vaultScenarioInputSchema.partial().describe('Partial scenario updates'),
-  previous: vaultScenarioInputSchema.optional().describe('Previous scenario state (for undo)'),
+  previous: vaultScenarioInputSchema.describe('Previous scenario state (for undo)'),
 })
 
 const scenarioDeleteSchema = z.object({
@@ -224,14 +229,10 @@ export const vaultPendingChangeSchema = z.union([
 
 export type VaultPendingChange = z.infer<typeof vaultPendingChangeSchema>
 
-// ============================================================================
-// Change Result Schema (tool response shape)
-// ============================================================================
+export type PendingEntryAction = 'update' | 'delete' | 'merge'
 
-export const vaultChangeResultSchema = z.object({
-  success: z.boolean(),
-  pendingChange: vaultPendingChangeSchema.optional(),
-  message: z.string().optional(),
-})
-
-export type VaultChangeResult = z.infer<typeof vaultChangeResultSchema>
+/** What unapproved changes will do to a lorebook's entries, by index in the saved list. */
+export interface PendingEntryStatus {
+  byIndex: Map<number, PendingEntryAction>
+  creates: { name: string; type: string }[]
+}

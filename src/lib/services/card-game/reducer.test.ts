@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { CardCampaignState, CardDefinition, CardRuling } from '$lib/types'
-import { applyCardRuling, CardStateError } from './reducer'
+import type { CardCampaignState, CardDefinition, CardRuling } from '#lib/types/index.ts'
+import { applyCardRuling, CardStateError } from './reducer.ts'
 
 const monster: CardDefinition = {
   id: 'dragon',

@@ -8,15 +8,12 @@ import type {
   StoryBeat,
   Entry,
   StoryMode,
-  POV,
-  Tense,
   TranslationSettings,
-} from '$lib/types'
-import type { Suggestion, SuggestionsResult } from '$lib/services/ai/sdk/schemas/suggestions'
-import type { PromptContext } from '$lib/services/generation/phases/PostGenerationPhase'
-import type { RetrievedEntry } from '$lib/services/ai/retrieval/EntryRetrievalService'
-import { TranslationService } from '$lib/services/ai/utils/TranslationService'
-import { createLogger } from '$lib/log'
+} from '#lib/types/index.ts'
+import type { Suggestion, SuggestionsResult } from '#lib/services/ai/sdk/schemas/suggestions.ts'
+import type { RetrievedEntry } from '#lib/services/ai/retrieval/EntryRetrievalService.ts'
+import { TranslationService } from '#lib/services/ai/utils/TranslationService.ts'
+import { createLogger } from '#lib/log.ts'
 
 const log = createLogger('SuggestionsRefreshService')
 
@@ -25,13 +22,6 @@ export interface SuggestionsRefreshInput {
   entries: StoryEntry[]
   pendingQuests: StoryBeat[]
   storyMode: StoryMode
-  pov: POV
-  tense: Tense
-  protagonistName: string
-  genre?: string
-  settingDescription?: string
-  tone?: string
-  themes?: string[]
   lastLorebookRetrieval: RetrievedEntry[] | null
   translationSettings: TranslationSettings
 }
@@ -41,9 +31,14 @@ export interface SuggestionsRefreshDependencies {
     entries: StoryEntry[],
     activeThreads: StoryBeat[],
     lorebookEntries: Entry[],
-    promptContext: PromptContext,
+    latestNarrativeResponse: string | undefined,
+    storyId: string | undefined,
   ) => Promise<SuggestionsResult>
-  translateSuggestions: (suggestions: Suggestion[], targetLanguage: string) => Promise<Suggestion[]>
+  translateSuggestions: (
+    suggestions: Suggestion[],
+    targetLanguage: string,
+    storyId: string | undefined,
+  ) => Promise<{ items: Suggestion[]; failure?: string }>
 }
 
 export interface SuggestionsRefreshResult {
@@ -64,16 +59,10 @@ export class SuggestionsRefreshService {
    */
   async refresh(input: SuggestionsRefreshInput): Promise<SuggestionsRefreshResult> {
     const {
+      storyId,
       entries,
       pendingQuests,
       storyMode,
-      pov,
-      tense,
-      protagonistName,
-      genre,
-      settingDescription,
-      tone,
-      themes,
       lastLorebookRetrieval,
       translationSettings,
     } = input
@@ -91,7 +80,8 @@ export class SuggestionsRefreshService {
       entries,
       pendingQuests,
       activeLorebookEntries,
-      { mode: storyMode, pov, tense, protagonistName, genre, settingDescription, tone, themes },
+      undefined,
+      storyId,
     )
 
     // Translate if enabled
@@ -100,11 +90,13 @@ export class SuggestionsRefreshService {
 
     if (TranslationService.shouldTranslate(translationSettings)) {
       try {
-        finalSuggestions = await this.deps.translateSuggestions(
+        const translation = await this.deps.translateSuggestions(
           result.suggestions,
           translationSettings.targetLanguage,
+          storyId,
         )
-        translated = true
+        finalSuggestions = translation.items
+        translated = !translation.failure
         log('Suggestions translated')
       } catch (error) {
         log('Suggestion translation failed (non-fatal):', error)

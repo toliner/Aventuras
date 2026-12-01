@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { templateEngine } from '$lib/services/templates/engine'
+import { templateEngine } from '#lib/services/templates/engine.ts'
 import { PROMPT_TEMPLATES } from './index'
 
 const CARD_TEMPLATE_IDS = [
@@ -22,19 +22,26 @@ describe('card-game prompt templates', () => {
     }
   })
 
-  it('renders the current authoritative ruling into the editable narration user prompt', () => {
-    const template = PROMPT_TEMPLATES.find((candidate) => candidate.id === 'card-game')!
-    const rendered = templateEngine.render(template.userContent!, {
-      cardHistoryEntries: [{ type: 'narration', content: 'The rival draws.', ruling: '' }],
-      currentAction: 'I summon the impossible dragon.',
-      authoritativeCardRuling: '{"interpretation":"The summon succeeds"}',
-    })
-    expect(rendered).toContain('[NARRATIVE]')
-    expect(rendered).toContain('The rival draws.')
-    expect(rendered).toContain('I summon the impossible dragon.')
-    expect(rendered).toContain('[AUTHORITATIVE CARD RULING]')
-    expect(rendered).toContain('The summon succeeds')
-  })
+  it.each(['full', 'minimal', 'none'])(
+    'renders the current authoritative ruling with %s narrator reinforcement',
+    (narratorReinforcement) => {
+      const template = PROMPT_TEMPLATES.find((candidate) => candidate.id === 'card-game')!
+      const rendered = templateEngine.render(template.userContent!, {
+        narratorReinforcement,
+        cardHistoryEntries: [{ type: 'narration', content: 'The rival draws.', ruling: '' }],
+        currentAction: 'I summon the impossible dragon.',
+        authoritativeCardRuling: '{"interpretation":"The summon succeeds"}',
+      })
+      expect(rendered).toContain('[NARRATIVE]')
+      expect(rendered).toContain('The rival draws.')
+      expect(rendered).toContain('I summon the impossible dragon.')
+      expect(rendered).toContain('[AUTHORITATIVE CARD RULING]')
+      expect(rendered).toContain('The summon succeeds')
+      expect(rendered?.includes('You narrate an anime-inspired card duel.')).toBe(
+        narratorReinforcement !== 'none',
+      )
+    },
+  )
 
   it('keeps ruling-style behavior in the editable ruling template', () => {
     const template = PROMPT_TEMPLATES.find((candidate) => candidate.id === 'card-ruling')!

@@ -1,40 +1,49 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Character, Chapter, Story, StoryEntry, TimeTracker } from '$lib/types'
-import type { ClassificationResult } from '$lib/services/ai/sdk/schemas/classifier'
-import { classificationResultSchema } from '$lib/services/ai/sdk/schemas/classifier'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Character, Chapter, Story, StoryEntry, TimeTracker } from '#lib/types/index.ts'
+import type { ClassificationResult } from '#lib/services/ai/sdk/schemas/classifier.ts'
+import { classificationResultSchema } from '#lib/services/ai/sdk/schemas/classifier.ts'
 import {
   ChapterBatchService,
   type ChapterBatchCallbacks,
   type ChapterBatchInput,
   type ChapterBatchServiceDependencies,
-} from '$lib/services/generation/ChapterBatchService'
+} from '#lib/services/generation/ChapterBatchService.ts'
 
 const fakeDatabase = vi.hoisted(() => ({
   updateCharacter: vi.fn(async () => {}),
 }))
 
-vi.mock('$lib/services/database', () => ({ database: fakeDatabase }))
-vi.mock('$lib/stores/settings.svelte', () => ({
+vi.mock('#lib/services/database.ts', () => ({ database: fakeDatabase }))
+vi.mock('#lib/stores/settings.svelte.ts', () => ({
   settings: { experimentalFeatures: { lightweightBranches: false, stateTracking: false } },
 }))
-vi.mock('$lib/stores/ui.svelte', () => ({ ui: { showToast: vi.fn() } }))
-vi.mock('$lib/services/grammar', () => ({ grammarService: { clearEntityWords: vi.fn() } }))
-vi.mock('$lib/services/ai', () => ({ aiService: {} }))
-vi.mock('$lib/services/generation', () => ({ ChapterBatchService: class ChapterBatchService {} }))
-vi.mock('$lib/services/rollbackService', () => ({ rollbackService: {} }))
-vi.mock('$lib/services/lorebookImportExport', () => ({ LorebookImportExport: {} }))
-vi.mock('$lib/services/tokenizer', () => ({ countTokens: () => 0 }))
-vi.mock('$lib/services/ai/sdk/schemas/runtime-variables', () => ({
+vi.mock('#lib/stores/ui.svelte.ts', () => ({ ui: { showToast: vi.fn() } }))
+vi.mock('#lib/services/grammar.ts', () => ({ grammarService: { clearEntityWords: vi.fn() } }))
+vi.mock('#lib/services/ai/index.ts', async () => ({
+  aiService: {},
+  planCharacterResponse: (await import('../services/ai/generation/classifierCharacters'))
+    .planCharacterResponse,
+}))
+vi.mock('#lib/services/generation/index.ts', async () => ({
+  resolveCharacterPresence: (await import('../services/generation/characterPresence'))
+    .resolveCharacterPresence,
+  CHARACTER_TEXT_FIELDS: (await import('../services/generation/WorldStateTranslationService'))
+    .CHARACTER_TEXT_FIELDS,
+}))
+vi.mock('#lib/services/rollbackService.ts', () => ({ rollbackService: {} }))
+vi.mock('#lib/services/lorebookImportExport/index.ts', () => ({ LorebookImportExport: {} }))
+vi.mock('#lib/services/tokenizer.ts', () => ({ countTokens: () => 0 }))
+vi.mock('#lib/services/ai/sdk/schemas/runtime-variables.ts', () => ({
   extractInlineCustomVars: () => ({}),
 }))
-vi.mock('$lib/services/events', () => ({
+vi.mock('#lib/services/events.ts', () => ({
   eventBus: {},
   emitStoryLoaded: vi.fn(),
   emitModeChanged: vi.fn(),
   emitStateUpdated: vi.fn(),
   emitChapterCreated: vi.fn(),
 }))
-vi.mock('$lib/log', () => ({ createLogger: () => vi.fn() }))
+vi.mock('#lib/log.ts', () => ({ createLogger: () => vi.fn() }))
 
 import { story } from './story.svelte'
 
@@ -141,7 +150,7 @@ function makeBatchInput(entries: StoryEntry[]): ChapterBatchInput {
     includeClassification: true,
     storyId: 'story-1',
     currentBranchId: null,
-    lorebookEntries: [],
+    getLorebookEntries: () => [],
     mode: 'adventure',
     pov: 'second',
     tense: 'present',
@@ -152,12 +161,7 @@ function makeBatchCallbacks(): ChapterBatchCallbacks {
   return {
     isCancelled: () => false,
     onChapterProgress: vi.fn(),
-    loreCallbacks: {
-      onCreateEntry: vi.fn(async () => {}),
-      onUpdateEntry: vi.fn(async () => {}),
-      onDeleteEntry: vi.fn(async () => {}),
-      onMergeEntries: vi.fn(async () => {}),
-    },
+    loreCallbacks: { onSaveSession: vi.fn(async () => {}) },
   }
 }
 
@@ -190,6 +194,8 @@ beforeEach(() => {
   story.currentStory = makeStory()
   story.characters = []
 })
+
+afterEach(() => vi.useRealTimers())
 
 describe('StoryStore classifier npc_state handling', () => {
   it('persists an innerState-only classifier delta', async () => {

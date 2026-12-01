@@ -5,7 +5,7 @@ import {
   SENTINEL_CONTENT,
   type NonActionKind,
 } from './sentinelActions'
-import type { EntryMetadata, StoryEntry } from '$lib/types'
+import type { EntryMetadata, StoryEntry } from '#lib/types/index.ts'
 
 type EntryShape = Pick<StoryEntry, 'type' | 'metadata'>
 

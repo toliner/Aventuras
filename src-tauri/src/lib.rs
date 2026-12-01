@@ -3,23 +3,39 @@ use tauri_plugin_sql::{Migration, MigrationKind};
 
 mod avt_import;
 mod backup;
+#[cfg(test)]
+mod comfy_workflow_paths;
+mod db;
+mod db_tx;
+mod image_profiles;
 mod migration_patch;
+#[cfg(test)]
+mod reasoning_effort;
 mod sync;
+#[cfg(test)]
+mod test_db;
+mod time_anchors;
+#[cfg(test)]
+mod world_state_delta_migration;
+#[cfg(test)]
+mod world_state_marks_migration;
 
 use backup::{
-    backup_database, export_images_zip, export_single_image, export_story_avt, import_saf_to_temp,
-    restore_database,
+    backup_database, embedded_image_extension, export_images_zip, export_single_image,
+    export_story_avt, restore_database,
 };
 use sync::commands::{
-    clear_received_stories, get_received_stories, start_sync_server, stop_sync_server,
-    sync_connect, sync_pull_story, sync_push_story,
+    start_sync_server, stop_sync_server, sync_request, sync_respond, take_received_items,
 };
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+#[tauri::command]
+fn is_ios() -> bool {
+    cfg!(target_os = "ios")
+}
 
-    let migrations = vec![
+/// Every migration, in order. The SQL plugin runs pending migrations on the first database load.
+pub(crate) fn migrations() -> Vec<Migration> {
+    vec![
         Migration {
             version: 1,
             description: "create_initial_tables",
@@ -232,17 +248,95 @@ pub fn run() {
         },
         Migration {
             version: 36,
-            description: "npc_state",
-            sql: include_str!("../migrations/036_npc_state.sql"),
+            description: "pack_template_baseline",
+            sql: include_str!("../migrations/036_pack_template_baseline.sql"),
             kind: MigrationKind::Up,
         },
         Migration {
             version: 37,
-            description: "card_game_mode",
-            sql: include_str!("../migrations/037_card_game_mode.sql"),
+            description: "kept_separate",
+            sql: include_str!("../migrations/037_kept_separate.sql"),
             kind: MigrationKind::Up,
         },
-    ];
+        Migration {
+            version: 38,
+            description: "time_anchors",
+            sql: include_str!("../migrations/038_time_anchors.sql"),
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 39,
+            description: "scenario_starting_time",
+            sql: include_str!("../migrations/039_scenario_starting_time.sql"),
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 40,
+            description: "world_state_changes",
+            sql: include_str!("../migrations/040_world_state_changes.sql"),
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 41,
+            description: "retire_world_state_delta",
+            sql: include_str!("../migrations/041_retire_world_state_delta.sql"),
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 42,
+            description: "image_profiles",
+            sql: include_str!("../migrations/042_image_profiles.sql"),
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 43,
+            description: "reasoning_effort",
+            sql: include_str!("../migrations/043_reasoning_effort.sql"),
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 44,
+            description: "explanation_fold_keys",
+            sql: include_str!("../migrations/044_explanation_fold_keys.sql"),
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 45,
+            description: "sync_identity",
+            sql: include_str!("../migrations/045_sync_identity.sql"),
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 46,
+            description: "comfy_workflow_paths",
+            sql: include_str!("../migrations/046_comfy_workflow_paths.sql"),
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 47,
+            description: "embedded_images_in_progress_index",
+            sql: include_str!("../migrations/047_embedded_images_in_progress_index.sql"),
+            kind: MigrationKind::Up,
+        },
+        // Reserve versions starting at 100000 for fork migrations.
+        Migration {
+            version: migration_patch::NPC_STATE_VERSION,
+            description: "npc_state",
+            sql: include_str!("../migrations/100036_npc_state.sql"),
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: migration_patch::CARD_GAME_VERSION,
+            description: "card_game_mode",
+            sql: include_str!("../migrations/100037_card_game_mode.sql"),
+            kind: MigrationKind::Up,
+        },
+    ]
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     #[cfg_attr(not(all(debug_assertions, feature = "devtools")), allow(unused_mut))]
     let mut builder = tauri::Builder::default();
@@ -258,18 +352,21 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_sql::Builder::default()
-                .add_migrations("sqlite:aventura.db", migrations)
+                .add_migrations("sqlite:aventura.db", migrations())
                 .build(),
         )
         .setup(|app| {
-            let db_path = app
-                .path()
-                .app_data_dir()
-                .expect("failed to get app data dir")
-                .join("aventura.db");
+            let db_path = db::db_path(app.handle()).map_err(std::io::Error::other)?;
+            if db_path.try_exists()? {
+                // The SQL plugin loads aventura.db on the frontend's first request.
+                tauri::async_runtime::block_on(migration_patch::prepare_existing_database(
+                    &db_path,
+                ))?;
+            }
 
-            if db_path.try_exists().expect("failed to check db path") {
-                tauri::async_runtime::block_on(migration_patch::apply_checksum_patch(&db_path));
+            // The HTTP plugin's cookie jar is off; drop the file an older build left behind.
+            if let Ok(dir) = app.path().app_cache_dir() {
+                let _ = std::fs::remove_file(dir.join(".cookies"));
             }
 
             Ok(())
@@ -280,22 +377,23 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_generation::init())
         .invoke_handler(tauri::generate_handler![
             start_sync_server,
             stop_sync_server,
-            get_received_stories,
-            clear_received_stories,
-            sync_connect,
-            sync_pull_story,
-            sync_push_story,
+            take_received_items,
+            sync_request,
+            sync_respond,
+            is_ios,
             backup_database,
             restore_database,
+            embedded_image_extension,
             export_images_zip,
             export_single_image,
             export_story_avt,
-            import_saf_to_temp,
             avt_import::avt_read_light,
             avt_import::avt_import_images,
+            db_tx::db_transaction,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -6,8 +6,8 @@ import type {
   CardRuling,
   CardStateOperation,
   CardZone,
-} from '$lib/types'
-import { cloneCardData } from './clone'
+} from '#lib/types/index.ts'
+import { cloneCardData } from './clone.ts'
 
 const FIELD_SIZE = 5
 

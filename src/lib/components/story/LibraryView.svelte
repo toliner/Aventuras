@@ -1,31 +1,66 @@
 <script lang="ts">
-  import { story } from '$lib/stores/story.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { exportService } from '$lib/services/export'
-  import { errMessage } from '$lib/utils/error'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { exportService } from '#lib/services/export.ts'
+  import { errMessage } from '#lib/utils/error.ts'
   import { ask } from '@tauri-apps/plugin-dialog'
-  import { BookOpen, Upload, RefreshCw, Archive, Plus, MessageSquareShare } from 'lucide-svelte'
+  import { BookOpen, Download, RefreshCw, Archive, Plus, MessageSquareShare } from '@lucide/svelte'
   import SetupWizard from '../wizard/SetupWizard.svelte'
   import STImportWizard from '../wizard/STImportWizard.svelte'
+  import PackMappingDialog from './PackMappingDialog.svelte'
+  import { loadStoryTemplate, type StoryTemplate } from '#lib/services/storyTemplate/index.ts'
+  import type { PresetPack } from '#lib/services/packs/index.ts'
+  import { planPackBinding } from '#lib/services/import/index.ts'
+  import type { PackBindingContext, PackBindingResolution } from '#lib/services/import/index.ts'
 
-  import { Button } from '$lib/components/ui/button'
-  import EmptyState from '$lib/components/ui/empty-state/empty-state.svelte'
-  import StoryCard from '$lib/components/story/StoryCard.svelte'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import EmptyState from '#lib/components/ui/empty-state/empty-state.svelte'
+  import StoryCard from '#lib/components/story/StoryCard.svelte'
+  import StoryEditDialog from '#lib/components/story/StoryEditDialog.svelte'
+  import type { Story, StoryDetails } from '#lib/types/index.ts'
 
   let isImporting = $state(false)
+  /** Non-null only while the import is waiting on the user's pack choice. */
+  let packMapping = $state<{
+    context: PackBindingContext
+    lockedPack?: PresetPack | null
+    onlyVariables?: string[]
+    resolve: (resolution: PackBindingResolution | null) => void
+  } | null>(null)
   let showSetupWizard = $state(false)
   let setupWizardKey = $state(0)
+  /** What the open setup wizard started from; raw, since it is only ever replaced. */
+  let setupTemplate = $state.raw<StoryTemplate | null>(null)
+  let isLoadingTemplate = false
   let showSTImportWizard = $state(false)
   let stImportWizardKey = $state(0)
+  /** The story whose edit dialog is open, as it was when opened. */
+  let editingStory = $state<Story | null>(null)
 
   // Load stories on mount
   $effect(() => {
     story.loadAllStories()
   })
 
-  function openSetupWizard() {
+  function openSetupWizard(template: StoryTemplate | null = null) {
+    setupTemplate = template
     setupWizardKey += 1
     showSetupWizard = true
+  }
+
+  async function useAsTemplate(storyId: string) {
+    if (isLoadingTemplate) return
+    isLoadingTemplate = true
+    const wizardsOpened = setupWizardKey + stImportWizardKey
+    try {
+      const template = await loadStoryTemplate(storyId)
+      // A wizard opened meanwhile holds what the reader has entered since.
+      if (setupWizardKey + stImportWizardKey === wizardsOpened) openSetupWizard(template)
+    } catch (error) {
+      ui.showToast(errMessage(error), 'error')
+    } finally {
+      isLoadingTemplate = false
+    }
   }
 
   function openSTImportWizard() {
@@ -33,10 +68,16 @@
     showSTImportWizard = true
   }
 
+  // Switch before loading so the story view mounts with its sidebars in one pass.
   async function openStory(storyId: string) {
     ui.resetScrollBreak()
-    await story.loadStory(storyId)
     ui.setActivePanel('story')
+    try {
+      await story.loadStory(storyId)
+    } catch (error) {
+      ui.setActivePanel('library')
+      ui.showToast(errMessage(error), 'error')
+    }
   }
 
   async function deleteStory(storyId: string, event: MouseEvent) {
@@ -53,6 +94,40 @@
     }
   }
 
+  async function saveStoryDetails(storyId: string, details: StoryDetails) {
+    try {
+      await story.updateStoryDetails(storyId, details)
+    } catch (error) {
+      ui.showToast(errMessage(error), 'error')
+      throw error
+    }
+  }
+
+  /**
+   * Which local pack the story being imported binds to.
+   *
+   * Called by the import pipeline once the file is parsed and before anything is written, so the
+   * dialog this may open costs nothing to dismiss.
+   */
+  async function resolvePackBinding(
+    context: PackBindingContext,
+  ): Promise<PackBindingResolution | null> {
+    const plan = await planPackBinding(context)
+    if (!plan.ask) return plan.resolution
+
+    return new Promise((resolve) => {
+      packMapping = {
+        context,
+        lockedPack: plan.lockedPack,
+        onlyVariables: plan.onlyVariables,
+        resolve: (resolution) => {
+          packMapping = null
+          resolve(resolution)
+        },
+      }
+    })
+  }
+
   // Imports through the native picker, NOT an <input type="file">. Reading the file in JS means
   // materialising it as a string, and a .avt larger than V8's max string length (2^29-24 bytes,
   // ~512 MiB) cannot be one — a 546 MB export failed with a bogus "not valid JSON" error, because
@@ -61,19 +136,23 @@
     if (isImporting) return
     isImporting = true
     try {
-      const result = await exportService.importFromAventura()
+      const result = await exportService.importFromAventura({ resolvePackBinding })
 
       if (result.success && result.storyId) {
         await story.loadAllStories()
-        await story.loadStory(result.storyId)
         ui.setActivePanel('story')
+        await story.loadStory(result.storyId)
       } else if (result.error) {
         ui.showToast(result.error, 'error')
       }
     } catch (error) {
+      ui.setActivePanel('library')
       ui.showToast(errMessage(error), 'error')
     } finally {
       isImporting = false
+      // A throw while the dialog is open would otherwise leave it on screen, and leave
+      // resolvePackBinding suspended forever.
+      packMapping?.resolve(null)
     }
   }
 </script>
@@ -106,7 +185,7 @@
           onclick={() => ui.setActivePanel('vault')}
         />
         <Button
-          icon={Upload}
+          icon={Download}
           label="Import"
           variant="outline"
           title="Import Story"
@@ -124,7 +203,7 @@
           icon={Plus}
           label="New Story"
           title="New Story"
-          onclick={openSetupWizard}
+          onclick={() => openSetupWizard()}
         />
       </div>
     </div>
@@ -136,13 +215,19 @@
         title="No stories yet"
         description="Create your first adventure to get started."
         actionLabel="Create Story"
-        onAction={openSetupWizard}
+        onAction={() => openSetupWizard()}
         class="pb-20"
       />
     {:else}
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:pb-20 lg:grid-cols-3 xl:grid-cols-4">
         {#each story.allStories as s (s.id)}
-          <StoryCard story={s} onOpen={openStory} onDelete={deleteStory} />
+          <StoryCard
+            story={s}
+            onOpen={openStory}
+            onUseAsTemplate={useAsTemplate}
+            onDelete={deleteStory}
+            onEdit={(s) => (editingStory = s)}
+          />
         {/each}
       </div>
     {/if}
@@ -168,7 +253,7 @@
 <!-- Setup Wizard -->
 {#if showSetupWizard}
   {#key setupWizardKey}
-    <SetupWizard onClose={() => (showSetupWizard = false)} />
+    <SetupWizard template={setupTemplate} onClose={() => (showSetupWizard = false)} />
   {/key}
 {/if}
 
@@ -176,5 +261,26 @@
 {#if showSTImportWizard}
   {#key stImportWizardKey}
     <STImportWizard onClose={() => (showSTImportWizard = false)} />
+  {/key}
+{/if}
+
+<!-- Pack mapping step of an in-flight import -->
+{#if packMapping}
+  <PackMappingDialog
+    context={packMapping.context}
+    lockedPack={packMapping.lockedPack}
+    onlyVariables={packMapping.onlyVariables}
+    onResolve={packMapping.resolve}
+  />
+{/if}
+
+<!-- One edit dialog for the whole library, mounted fresh per edit -->
+{#if editingStory}
+  {#key editingStory.id}
+    <StoryEditDialog
+      story={editingStory}
+      onSave={(details) => saveStoryDetails(editingStory!.id, details)}
+      onClose={() => (editingStory = null)}
+    />
   {/key}
 {/if}

@@ -1,17 +1,16 @@
 <script lang="ts">
-  import { ui } from '$lib/stores/ui.svelte'
-  import { story } from '$lib/stores/story.svelte'
-  import { database } from '$lib/services/database'
-  import { LorebookImportExport } from '$lib/services/lorebookImportExport'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { LorebookImportExport } from '#lib/services/lorebookImportExport/index.ts'
   import { open } from '@tauri-apps/plugin-dialog'
   import { readTextFile } from '@tauri-apps/plugin-fs'
-  import { Check, FileJson, Loader2, Upload } from 'lucide-svelte'
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
-  import { Button } from '$lib/components/ui/button'
-  import { Progress } from '$lib/components/ui/progress'
-  import { Checkbox } from '$lib/components/ui/checkbox'
-  import { Label } from '$lib/components/ui/label'
-  import { cn } from '$lib/utils/cn'
+  import { Check, FileJson, Loader2, Download } from '@lucide/svelte'
+  import * as ResponsiveModal from '#lib/components/ui/responsive-modal/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Progress } from '#lib/components/ui/progress/index.ts'
+  import { Checkbox } from '#lib/components/ui/checkbox/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
 
   let dragOver = $state(false)
   let parseResult = $state<LorebookImportExport.LorebookImportResult | null>(null)
@@ -20,6 +19,7 @@
   let importProgress = $state<LorebookImportExport.ImportProgress | null>(null)
 
   const previewCount = $derived(parseResult?.entries.length ?? 0)
+  const isAventuraExport = $derived(parseResult?.metadata.format === 'aventura')
 
   // Type counts for preview
   const typeCounts = $derived.by(() => {
@@ -91,8 +91,7 @@
     try {
       const filePath = await open({
         filters: [
-          { name: 'Aventura Lorebook', extensions: ['json', 'avt'] },
-          { name: 'JSON', extensions: ['json'] },
+          { name: 'Lorebook', extensions: ['json'] },
           { name: 'All Files', extensions: ['*'] },
         ],
       })
@@ -108,14 +107,16 @@
   }
 
   async function handleImport() {
-    if (!parseResult || !story.currentStory) return
+    const scope = story.currentScope
+    if (!parseResult || !story.currentStory || !scope) return
 
+    const aventura = isAventuraExport
     importing = true
     importProgress = null
 
     try {
       const result = await LorebookImportExport.importEntries(parseResult, {
-        storyId: story.currentStory.id,
+        scope,
         useAIClassification,
         storyMode: story.currentStory.mode ?? 'adventure',
         onProgress: (progress) => {
@@ -124,10 +125,12 @@
       })
 
       if (result.success) {
-        // Reload entries into store
-        story.lorebookEntries = await database.getEntries(story.currentStory.id)
+        await story.appendImportedLorebookEntries(result.entries, scope)
 
         ui.showToast(`Successfully imported ${result.entriesImported} entries`, 'info')
+        if (aventura) {
+          for (const warning of result.warnings) ui.showToast(warning, 'warning', 8000)
+        }
         ui.closeLorebookImport()
       } else {
         const errorMsg = result.errors.length > 0 ? result.errors.join(', ') : 'Import failed'
@@ -146,11 +149,19 @@
   }
 </script>
 
-<ResponsiveModal.Root open={true} onOpenChange={(open) => !open && close()}>
-  <ResponsiveModal.Content class="flex max-h-[90vh] max-w-lg flex-col gap-0 p-0">
+<ResponsiveModal.Root
+  open={true}
+  dismissible={!importing}
+  onOpenChange={(open) => !open && !importing && close()}
+>
+  <ResponsiveModal.Content
+    class="flex max-h-[90vh] max-w-lg flex-col gap-0 p-0"
+    interactOutsideBehavior={importing ? 'ignore' : 'close'}
+    escapeKeydownBehavior={importing ? 'ignore' : 'close'}
+  >
     <ResponsiveModal.Header class="border-b px-6 py-4">
       <div class="flex items-center gap-2">
-        <Upload class="text-primary h-5 w-5" />
+        <Download class="text-primary h-5 w-5" />
         <ResponsiveModal.Title>Import Lorebook</ResponsiveModal.Title>
       </div>
       <ResponsiveModal.Description>
@@ -182,7 +193,7 @@
         </div>
 
         <p class="text-muted-foreground text-center text-xs">
-          Supports Aventuras (.avt, .json) and SillyTavern lorebook formats
+          Supports Aventuras lorebook exports and SillyTavern lorebooks (.json)
         </p>
       {:else}
         <!-- Preview -->
@@ -203,21 +214,33 @@
           </div>
         </div>
 
-        <!-- AI Classification toggle -->
-        <div class="flex items-start space-x-2 rounded-lg border p-3">
-          <Checkbox id="ai-classification" bind:checked={useAIClassification} class="mt-1" />
-          <div class="grid gap-1.5 leading-none">
-            <Label
-              for="ai-classification"
-              class="text-sm leading-none font-medium peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
-            >
-              AI-powered classification
-            </Label>
+        {#if isAventuraExport}
+          <div class="bg-muted/30 rounded-lg border p-3">
+            <p class="text-foreground text-sm font-medium">
+              Aventuras export{parseResult.lorebook?.name ? `: ${parseResult.lorebook.name}` : ''}
+            </p>
             <p class="text-muted-foreground text-xs">
-              Use AI to better categorize entry types based on their content
+              Entries are imported exactly as saved, with their own types and fields. No AI is
+              involved.
             </p>
           </div>
-        </div>
+        {:else}
+          <!-- AI Classification toggle -->
+          <div class="flex items-start space-x-2 rounded-lg border p-3">
+            <Checkbox id="ai-classification" bind:checked={useAIClassification} class="mt-1" />
+            <div class="grid gap-1.5 leading-none">
+              <Label
+                for="ai-classification"
+                class="text-sm leading-none font-medium peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
+              >
+                AI-powered classification
+              </Label>
+              <p class="text-muted-foreground text-xs">
+                Use AI to better categorize entry types based on their content
+              </p>
+            </div>
+          </div>
+        {/if}
 
         {#if importing && importProgress}
           <div class="bg-muted/30 space-y-2 rounded-lg border p-3">
@@ -233,6 +256,7 @@
         <Button
           variant="link"
           class="h-auto p-0 text-xs"
+          disabled={importing}
           onclick={() => {
             parseResult = null
           }}

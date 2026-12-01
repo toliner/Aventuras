@@ -8,11 +8,7 @@
  */
 
 // Main inline image service
-export {
-  InlineImageGenerationService,
-  inlineImageService,
-  type InlineImageContext,
-} from './InlineImageService'
+export { inlineImageService, type InlineImageContext } from './InlineImageService'
 
 // Inline image tracker for streaming
 export { InlineImageTracker } from './InlineImageTracker'
@@ -23,30 +19,97 @@ export { ImageAnalysisService, type ImageAnalysisContext } from './ImageAnalysis
 // Provider registry (replaces modelListing.ts)
 export {
   generateImage,
+  supportsReferenceImages,
+  toRawBase64,
   listImageModels,
-  listImageModelsByProvider,
+  evictReplacedModelList,
   getProviderSamplerInfo,
   listLoras,
-  clearModelsCache,
-  supportsImageGeneration,
+  getProviderClipTypes,
+  isLocalServer,
+  referenceLimit,
+  providerNeedsModel,
+  referenceBlocker,
+  takesCapabilityOverride,
+  IMAGE_PROVIDER_LABELS,
+  IMAGE_PROVIDER_OPTIONS,
   type ImageModelInfo,
 } from './providers/registry'
+
+export { resolveBaseUrl } from './providers/baseUrls'
+
+export {
+  baseUrlMode,
+  imageConnectionFor,
+  keyProvider,
+  modelListKey,
+  requiresApiKey,
+} from './providers/connection'
+
+export {
+  applyCapabilityOverride,
+  canonicalModelId,
+  findListedModel,
+  overriddenFields,
+  overrideConflicts,
+} from './providers/modelCapabilities'
+
+export {
+  LOADED_LIST_LABELS,
+  groupLoadFailures,
+  sortLoadFailures,
+  type LoadFailure,
+  type LoadedList,
+} from './loadFailures'
 
 // Image generation utilities
 export {
   isImageGenerationEnabled,
   hasRequiredCredentials,
+  missingCredential,
+  warmSlotCapabilities,
+  portraitCredentialError,
+  imageSetupMessage,
+  MISSING_CREDENTIAL_REASONS,
+  type MissingCredential,
+  type ImageProfileSlot,
   getProviderDisplayName,
   retryImageGeneration,
   generatePortrait,
+  runImageGeneration,
+  beginImageAttempt,
+  cancelImageGeneration,
 } from './imageUtils'
 
-// Constants
+// Portrait lookups for reference-mode scenes
 export {
-  DEFAULT_FALLBACK_STYLE_PROMPT,
-  POLLINATIONS_DEFAULT_MODEL_ID,
-  POLLINATIONS_REFERENCE_MODEL_ID,
-  IMAGE_STUCK_THRESHOLD_MS,
-} from './constants'
+  PendingPortraits,
+  refreshCharacter,
+  referencePortraitSources,
+  resolveReferenceUrls,
+  resolveScenes,
+  type PortraitSource,
+  type ResolvedScene,
+} from './portraitReferences'
+
+// Style template resolution
+export { resolveStylePrompt, resolveStylePromptForPack } from './stylePrompt'
+
+// Constants
+export { DEFAULT_FALLBACK_STYLE_PROMPT } from './constants'
 // Provider types
-export { ComfyMode } from './providers/comfy'
+export {
+  ComfyMode,
+  detectWorkflowFields,
+  isWorkflowComplete,
+  listNodes,
+  loadImageInputs,
+  pickInputs,
+  referenceInputsOf,
+  suggestReferenceInputs,
+  validateApiWorkflow,
+  workflowInputs,
+  workflowProblems,
+  type WorkflowInput,
+} from './providers/comfy'
+export type { ComfyCustomWorkflow } from './providers/types'

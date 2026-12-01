@@ -5,11 +5,13 @@
  * using the Vercel AI SDK.
  */
 
-import type { TranslationSettings } from '$lib/types'
+import type { TranslationSettings } from '#lib/types/index.ts'
+import type { ServiceId } from '#lib/stores/settings.svelte.ts'
 import { BaseAIService } from '../BaseAIService'
-import { createLogger } from '$lib/log'
+import { createLogger } from '#lib/log.ts'
 import { generatePlainText } from '../sdk/generate'
-import { ContextBuilder } from '$lib/services/context'
+import { ContextBuilder } from '#lib/services/context/index.ts'
+import { describeActivityError, isAbortError } from '#lib/services/activity/index.ts'
 import {
   translatedUIResultSchema,
   translatedSuggestionsResultSchema,
@@ -66,9 +68,17 @@ const SUPPORTED_LANGUAGE_CODES = [
   'te',
 ]
 
+/** Translated items, or the originals with the reason the translation failed. */
+export interface Translated<T> {
+  items: T[]
+  failure?: string
+}
+
 export interface TranslationResult {
   translatedContent: string
   detectedLanguage?: string
+  /** Why the translation failed, when `translatedContent` is the untranslated original. */
+  failure?: string
 }
 
 export interface UITranslationItem {
@@ -81,7 +91,7 @@ export interface UITranslationItem {
  * Service that handles translation of narrative and UI content.
  */
 export class TranslationService extends BaseAIService {
-  constructor(serviceId: string) {
+  constructor(serviceId: ServiceId) {
     super(serviceId)
   }
 
@@ -104,7 +114,9 @@ export class TranslationService extends BaseAIService {
   async translateNarration(
     content: string,
     targetLanguage: string,
-    _isVisualProse: boolean = false,
+    _isVisualProse: boolean,
+    storyId: string | undefined,
+    activityParentId?: string,
   ): Promise<TranslationResult> {
     // Skip if target is English or content is empty
     if (targetLanguage === 'en' || !content.trim()) {
@@ -112,7 +124,7 @@ export class TranslationService extends BaseAIService {
     }
 
     try {
-      const ctx = new ContextBuilder()
+      const ctx = await ContextBuilder.forPack(storyId)
       ctx.add({ targetLanguage: this.getLanguageName(targetLanguage), content })
       const { system, user: prompt } = await ctx.render('translate-narration')
 
@@ -121,6 +133,7 @@ export class TranslationService extends BaseAIService {
           presetId: this.presetId,
           system,
           prompt,
+          activityParentId,
         },
         'translate-narration',
       )
@@ -129,21 +142,27 @@ export class TranslationService extends BaseAIService {
       return { translatedContent: translatedContent.trim() }
     } catch (error) {
       log('Translation failed:', error)
-      return { translatedContent: content } // Return original on failure
+      if (isAbortError(error)) throw error
+      // The original back, as before; the caller closes the step it opened with the reason.
+      return { translatedContent: content, failure: describeActivityError(error) }
     }
   }
 
   /**
    * Translate user input to English.
    */
-  async translateInput(content: string, sourceLanguage: string): Promise<TranslationResult> {
+  async translateInput(
+    content: string,
+    sourceLanguage: string,
+    storyId: string | undefined,
+  ): Promise<TranslationResult> {
     // Skip if source is English or content is empty
     if (sourceLanguage === 'en' || !content.trim()) {
       return { translatedContent: content }
     }
 
     try {
-      const ctx = new ContextBuilder()
+      const ctx = await ContextBuilder.forPack(storyId)
       ctx.add({ sourceLanguage: this.getLanguageName(sourceLanguage), content })
       const { system, user: prompt } = await ctx.render('translate-input')
 
@@ -160,16 +179,19 @@ export class TranslationService extends BaseAIService {
       return { translatedContent: translatedContent.trim(), detectedLanguage: sourceLanguage }
     } catch (error) {
       log('Input translation failed:', error)
-      return { translatedContent: content }
+      if (isAbortError(error)) throw error
+      return { translatedContent: content, failure: describeActivityError(error) }
     }
   }
 
   /**
-   * Batch translate UI elements.
+   * Batch translate UI elements. Returns only the items the model translated, matched by id:
+   * none on failure, so the caller never mistakes a source text for its translation.
    */
   async translateUIElements(
     items: UITranslationItem[],
     targetLanguage: string,
+    storyId: string | undefined,
   ): Promise<UITranslationItem[]> {
     if (items.length === 0) return []
     if (targetLanguage === 'en') return items
@@ -182,21 +204,21 @@ export class TranslationService extends BaseAIService {
           type: item.type,
         })),
       )
-      const ctx = new ContextBuilder()
+      const ctx = await ContextBuilder.forPack(storyId)
       ctx.add({ targetLanguage: this.getLanguageName(targetLanguage), elementsJson })
       const { system, user: prompt } = await ctx.render('translate-ui')
 
       const result = await this.generate(translatedUIResultSchema, system, prompt, 'translate-ui')
 
-      // Merge translated text back into original items
       log('Translated', result.items.length, 'UI elements to', targetLanguage)
-      return items.map((original, index) => ({
-        ...original,
-        text: result.items[index]?.text ?? original.text,
-      }))
+      const translated = new Map(result.items.map((item) => [item.id, item.text]))
+      return items.flatMap((original) => {
+        const text = translated.get(original.id)
+        return text === undefined ? [] : [{ ...original, text }]
+      })
     } catch (error) {
       log('UI translation failed:', error)
-      return items // Return original on failure
+      return []
     }
   }
 
@@ -207,9 +229,11 @@ export class TranslationService extends BaseAIService {
   async translateSuggestions<T extends { text: string; type?: string }>(
     suggestions: T[],
     targetLanguage: string,
-  ): Promise<T[]> {
-    if (suggestions.length === 0) return []
-    if (targetLanguage === 'en') return suggestions
+    storyId: string | undefined,
+    activityParentId?: string,
+  ): Promise<Translated<T>> {
+    if (suggestions.length === 0) return { items: [] }
+    if (targetLanguage === 'en') return { items: suggestions }
 
     try {
       const suggestionsJson = JSON.stringify(
@@ -218,7 +242,7 @@ export class TranslationService extends BaseAIService {
           type: s.type,
         })),
       )
-      const ctx = new ContextBuilder()
+      const ctx = await ContextBuilder.forPack(storyId)
       ctx.add({ targetLanguage: this.getLanguageName(targetLanguage), suggestionsJson })
       const { system, user: prompt } = await ctx.render('translate-suggestions')
 
@@ -227,17 +251,21 @@ export class TranslationService extends BaseAIService {
         system,
         prompt,
         'translate-suggestions',
+        activityParentId,
       )
 
       // Merge translated text back into original objects (preserves extra fields)
       log('Translated', result.suggestions.length, 'suggestions to', targetLanguage)
-      return suggestions.map((original, index) => ({
-        ...original,
-        text: result.suggestions[index]?.text ?? original.text,
-      }))
+      return {
+        items: suggestions.map((original, index) => ({
+          ...original,
+          text: result.suggestions[index]?.text ?? original.text,
+        })),
+      }
     } catch (error) {
       log('Suggestions translation failed:', error)
-      return suggestions
+      if (isAbortError(error)) throw error
+      return { items: suggestions, failure: describeActivityError(error) }
     }
   }
 
@@ -248,9 +276,11 @@ export class TranslationService extends BaseAIService {
   async translateActionChoices<T extends { text: string; type?: string }>(
     choices: T[],
     targetLanguage: string,
-  ): Promise<T[]> {
-    if (choices.length === 0) return []
-    if (targetLanguage === 'en') return choices
+    storyId: string | undefined,
+    activityParentId?: string,
+  ): Promise<Translated<T>> {
+    if (choices.length === 0) return { items: [] }
+    if (targetLanguage === 'en') return { items: choices }
 
     try {
       const choicesJson = JSON.stringify(
@@ -259,7 +289,7 @@ export class TranslationService extends BaseAIService {
           type: c.type,
         })),
       )
-      const ctx = new ContextBuilder()
+      const ctx = await ContextBuilder.forPack(storyId)
       ctx.add({ targetLanguage: this.getLanguageName(targetLanguage), choicesJson })
       const { system, user: prompt } = await ctx.render('translate-action-choices')
 
@@ -268,17 +298,21 @@ export class TranslationService extends BaseAIService {
         system,
         prompt,
         'translate-action-choices',
+        activityParentId,
       )
 
       // Merge translated text back into original objects (preserves extra fields)
       log('Translated', result.choices.length, 'action choices to', targetLanguage)
-      return choices.map((original, index) => ({
-        ...original,
-        text: result.choices[index]?.text ?? original.text,
-      }))
+      return {
+        items: choices.map((original, index) => ({
+          ...original,
+          text: result.choices[index]?.text ?? original.text,
+        })),
+      }
     } catch (error) {
       log('Action choices translation failed:', error)
-      return choices
+      if (isAbortError(error)) throw error
+      return { items: choices, failure: describeActivityError(error) }
     }
   }
 
@@ -288,13 +322,14 @@ export class TranslationService extends BaseAIService {
   async translateWizardContent(
     content: string,
     targetLanguage: string,
+    packId: string | undefined,
   ): Promise<TranslationResult> {
     if (targetLanguage === 'en' || !content.trim()) {
       return { translatedContent: content }
     }
 
     try {
-      const ctx = new ContextBuilder()
+      const ctx = await ContextBuilder.forPackId(packId)
       ctx.add({ targetLanguage: this.getLanguageName(targetLanguage), content })
       const { system, user: prompt } = await ctx.render('translate-wizard-content')
 
@@ -321,6 +356,7 @@ export class TranslationService extends BaseAIService {
   async translateWizardBatch(
     fields: Record<string, string>,
     targetLanguage: string,
+    packId: string | undefined,
   ): Promise<Record<string, string>> {
     if (targetLanguage === 'en') {
       return fields
@@ -334,7 +370,7 @@ export class TranslationService extends BaseAIService {
     try {
       // Format as JSON object with field keys
       const fieldsJson = JSON.stringify(fields)
-      const ctx = new ContextBuilder()
+      const ctx = await ContextBuilder.forPackId(packId)
       ctx.add({ targetLanguage: this.getLanguageName(targetLanguage), content: fieldsJson })
       const { system } = await ctx.render('translate-wizard-content')
 
@@ -410,16 +446,4 @@ export function getSupportedLanguages(): { code: string; name: string }[] {
       return { code, name: code }
     }
   }).sort((a, b) => a.name.localeCompare(b.name))
-}
-
-/**
- * Get language name for display using Intl API
- */
-export function getLanguageDisplayName(code: string): string {
-  if (code === 'auto') return 'Auto-detect'
-  try {
-    return languageDisplayNames.of(code) || code
-  } catch {
-    return code
-  }
 }

@@ -12,62 +12,48 @@ import {
   type ToolSet,
   type StepResult,
   type PrepareStepFunction,
+  type ToolLoopAgentSettings,
 } from 'ai'
-import type { LanguageModelV3 } from '@ai-sdk/provider'
-import type { ProviderOptions } from '@ai-sdk/provider-utils'
-import { settings } from '$lib/stores/settings.svelte'
-import { createProviderFromProfile } from '../providers'
-import { buildProviderOptions } from '../generate'
+import { settings } from '#lib/stores/settings.svelte.ts'
+import { resolvePresetModel, type ResolvedPreset } from '../presetResolution'
 import { uniqueToolCallIdMiddleware } from '../middleware'
-import type { GenerationPreset, APIProfile, ProviderType } from '$lib/types'
-import { createLogger } from '$lib/log'
+import { createLogger } from '#lib/log.ts'
 
 const log = createLogger('AgentFactory')
 
 /**
  * Resolved configuration for creating an agent.
+ *
+ * The same thing `generate.ts` resolves -- it was declared separately while the resolution
+ * was duplicated, and listed fewer fields than the function actually returned.
  */
-export interface ResolvedAgentConfig {
-  preset: GenerationPreset
-  profile: APIProfile
-  providerType: ProviderType
-  model: LanguageModelV3
-  providerOptions: ProviderOptions | undefined
-}
+export type ResolvedAgentConfig = ResolvedPreset
 
 /**
  * Resolve preset → profile → model for agent creation.
- * This follows the same pattern as resolveConfig in generate.ts
+ *
+ * Shares `resolvePresetModel` with `generate.ts`; all this adds is the tool-call middleware.
  *
  * @param presetId - The preset ID (e.g., 'agentic', 'loreManagement')
+ * @param serviceId - The Service ID
+ * @param debugId - Request ID for debug logging
  */
-export function resolveAgentConfig(
+function resolveAgentConfig(
   presetId: string,
   serviceId: string,
   debugId?: string,
 ): ResolvedAgentConfig {
-  const preset = settings.getPresetConfig(presetId)
-  const profileId = preset.profileId ?? settings.apiSettings.mainNarrativeProfileId
-  const profile = settings.getProfile(profileId)
+  const resolved = resolvePresetModel({ presetId, serviceId, debugId })
 
-  if (!profile) {
-    throw new Error(`Profile not found: ${profileId}`)
-  }
-
-  const provider = createProviderFromProfile({
-    profile,
-    presetId: serviceId,
-    debugId,
-    manualBody: preset.manualBody ?? '',
-  })
-  // Call provider directly - all providers support provider(modelId) syntax
-  const baseModel = provider(preset.model) as LanguageModelV3
   // Wrap with uniqueToolCallIdMiddleware so providers that reuse IDs across steps
   // (e.g. Google's `functions.tool:0` scheme) get globally unique tool call IDs.
-  const model = wrapLanguageModel({ model: baseModel, middleware: [uniqueToolCallIdMiddleware()] })
-  const providerOptions = buildProviderOptions(preset, profile.providerType)
-
-  return { preset, profile, providerType: profile.providerType, model, providerOptions }
+  return {
+    ...resolved,
+    model: wrapLanguageModel({
+      model: resolved.model,
+      middleware: [uniqueToolCallIdMiddleware()],
+    }),
+  }
 }
 
 /**
@@ -84,6 +70,8 @@ export interface CreateAgentOptions<TTools extends ToolSet> {
   stopWhen: StopCondition<TTools>
   /** Optional abort signal for cancellation - passed to generate() calls */
   signal?: AbortSignal
+  /** Optional per-step hook to narrow the tools available on the next step. */
+  prepareStep?: PrepareStepFunction<TTools>
 }
 
 /**
@@ -117,8 +105,11 @@ export function createAgentFromPreset<TTools extends ToolSet>(
   options: CreateAgentOptions<TTools>,
   serviceId: string,
 ): AgentWithSignal<TTools> {
-  const { presetId, instructions, tools, stopWhen, signal } = options
-  const { preset, providerType, model, providerOptions } = resolveAgentConfig(presetId, serviceId)
+  const { presetId, instructions, tools, stopWhen, signal, prepareStep } = options
+  const { preset, providerType, model, providerOptions, reasoning } = resolveAgentConfig(
+    presetId,
+    serviceId,
+  )
 
   log('createAgentFromPreset', {
     presetId,
@@ -132,10 +123,14 @@ export function createAgentFromPreset<TTools extends ToolSet>(
     instructions,
     tools,
     stopWhen,
+    prepareStep,
     temperature: !settings.advancedRequestSettings.manualMode ? preset.temperature : undefined,
     maxOutputTokens: !settings.advancedRequestSettings.manualMode ? preset.maxTokens : undefined,
+    reasoning,
     providerOptions,
-  })
+    // Cast: TS can't resolve ToolsContextParameter's conditional type for a
+    // generic TTools, so no object literal is assignable without it.
+  } as unknown as ToolLoopAgentSettings<never, TTools>)
 
   return {
     agent,
@@ -180,7 +175,10 @@ export function createStreamingAgenticAssistant<TTools extends ToolSet>(
   serviceId: string,
 ): AssistantWithSignal<TTools> {
   const { presetId, instructions, tools, stopWhen, signal, prepareStep } = options
-  const { preset, providerType, model, providerOptions } = resolveAgentConfig(presetId, serviceId)
+  const { preset, providerType, model, providerOptions, reasoning } = resolveAgentConfig(
+    presetId,
+    serviceId,
+  )
 
   log('createStreamingAgenticAssistant', {
     presetId,
@@ -188,7 +186,6 @@ export function createStreamingAgenticAssistant<TTools extends ToolSet>(
     providerType,
     toolCount: Object.keys(tools).length,
   })
-  console.log('manual mode:', settings.advancedRequestSettings.manualMode)
   const agent = new ToolLoopAgent<never, TTools>({
     model,
     instructions,
@@ -197,8 +194,11 @@ export function createStreamingAgenticAssistant<TTools extends ToolSet>(
     prepareStep,
     temperature: !settings.advancedRequestSettings.manualMode ? preset.temperature : undefined,
     maxOutputTokens: !settings.advancedRequestSettings.manualMode ? preset.maxTokens : undefined,
+    reasoning,
     providerOptions,
-  })
+    // Cast: TS can't resolve ToolsContextParameter's conditional type for a
+    // generic TTools, so no object literal is assignable without it.
+  } as unknown as ToolLoopAgentSettings<never, TTools>)
 
   return {
     agent,
@@ -208,7 +208,7 @@ export function createStreamingAgenticAssistant<TTools extends ToolSet>(
         ...params,
         abortSignal: signal,
       }),
-  }
+  } as AssistantWithSignal<TTools>
 }
 /**
  * Agent result type helper.

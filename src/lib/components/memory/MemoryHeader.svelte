@@ -1,13 +1,14 @@
 <script lang="ts">
-  import { story } from '$lib/stores/story.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { Plus, Settings } from 'lucide-svelte'
-  import { Button } from '$lib/components/ui/button'
-  import { Card, CardContent } from '$lib/components/ui/card'
-  import { Progress } from '$lib/components/ui/progress'
-  import { Switch } from '$lib/components/ui/switch'
-  import { Label } from '$lib/components/ui/label'
-  import { cn } from '$lib/utils/cn'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { chapterCards } from '#lib/stores/chapterCards.svelte.ts'
+  import { Plus, Settings } from '@lucide/svelte'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Card, CardContent } from '#lib/components/ui/card/index.ts'
+  import { Progress } from '#lib/components/ui/progress/index.ts'
+  import { Switch } from '#lib/components/ui/switch/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
 
   interface Props {
     onCreateChapter?: () => void
@@ -19,6 +20,16 @@
   const threshold = $derived(story.memoryConfig.tokenThreshold)
   const autoSummarize = $derived(story.memoryConfig.autoSummarize)
   const messagesSinceLastChapter = $derived(story.messagesSinceLastChapter)
+  // Why a chapter cannot be made by hand now.
+  const unavailableReason = $derived.by(() => {
+    // The lore run set is not reactive; this flag starts and ends with every run.
+    void ui.loreManagementActive
+    void chapterCards.version
+    const blocked = story.manualChapterBlock()
+    if (blocked) return blocked
+    if (messagesSinceLastChapter === 0) return 'No new entries since the last chapter.'
+    return null
+  })
   const bufferSize = $derived(story.memoryConfig.chapterBuffer)
 
   const percentage = $derived(
@@ -102,7 +113,8 @@
       <Button
         class="flex-1 gap-2"
         onclick={handleCreateChapter}
-        disabled={ui.memoryLoading || messagesSinceLastChapter === 0}
+        disabled={ui.memoryLoading || unavailableReason !== null}
+        title={unavailableReason ?? undefined}
       >
         <Plus class="h-4 w-4" />
         <span>Create Chapter Now</span>
@@ -118,5 +130,9 @@
         <Settings class="h-5 w-5" />
       </Button>
     </div>
+    <!-- Shown as well as the title: a touch screen never shows a tooltip. -->
+    {#if unavailableReason && !ui.memoryLoading}
+      <p class="text-muted-foreground text-xs">{unavailableReason}</p>
+    {/if}
   </CardContent>
 </Card>

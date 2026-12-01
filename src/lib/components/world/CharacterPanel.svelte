@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { story } from '$lib/stores/story.svelte'
-  import { settings } from '$lib/stores/settings.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { characterVault } from '$lib/stores/characterVault.svelte'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { settings } from '#lib/stores/settings.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { characterVault } from '#lib/stores/characterVault.svelte.ts'
   import {
     Plus,
     User,
@@ -18,31 +18,32 @@
     Archive,
     UserPlus,
     Save,
-  } from 'lucide-svelte'
-  import type { Character } from '$lib/types'
-  import type { RuntimeVariable, RuntimeVarsMap } from '$lib/services/packs/types'
+  } from '@lucide/svelte'
+  import type { Character } from '#lib/types/index.ts'
+  import type { RuntimeVariable, RuntimeVarsMap } from '#lib/services/packs/types.ts'
   import {
-    hasRequiredCredentials,
+    missingCredential,
+    portraitCredentialError,
     getProviderDisplayName,
     generatePortrait as sdkGeneratePortrait,
-  } from '$lib/services/ai/image'
-  import { database } from '$lib/services/database'
+  } from '#lib/services/ai/image/index.ts'
+  import { database } from '#lib/services/database.ts'
   import RuntimeVariableDisplay from './RuntimeVariableDisplay.svelte'
-  import { ContextBuilder } from '$lib/services/context'
-  import { normalizeImageDataUrl } from '$lib/utils/image'
-  import { createLogger } from '$lib/log'
+  import { ContextBuilder } from '#lib/services/context/index.ts'
+  import { normalizeImageDataUrl } from '#lib/utils/image.ts'
+  import { createLogger } from '#lib/log.ts'
 
   const log = createLogger('CharacterPortrait')
-  import { Button, buttonVariants } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Badge } from '$lib/components/ui/badge'
-  import * as Avatar from '$lib/components/ui/avatar'
-  import * as ToggleGroup from '$lib/components/ui/toggle-group'
-  import { Label } from '$lib/components/ui/label'
-  import { cn } from '$lib/utils/cn'
-  import IconRow from '$lib/components/ui/icon-row.svelte'
-  import { DEFAULT_FALLBACK_STYLE_PROMPT } from '$lib/services/ai/image/constants'
+  import { Button, buttonVariants } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import * as Avatar from '#lib/components/ui/avatar/index.ts'
+  import * as ToggleGroup from '#lib/components/ui/toggle-group/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
+  import IconRow from '#lib/components/ui/icon-row.svelte'
+  import { resolveStylePrompt } from '#lib/services/ai/image/index.ts'
 
   let showAddForm = $state(false)
   let newName = $state('')
@@ -53,7 +54,7 @@
   let editDescription = $state('')
   let editRelationship = $state('')
   let editStatus = $state<Character['status']>('active')
-  let editTraits = $state('')
+  let editTraits = $state<string[]>([])
   let editVisualDescriptors = $state('')
   let pendingProtagonistId = $state<string | null>(null)
   let previousRelationshipLabel = $state('')
@@ -117,13 +118,14 @@
     () => story.characters.find((c) => c.relationship === 'self')?.name ?? 'current',
   )
 
-  import type { VisualDescriptors } from '$lib/types'
+  import type { VisualDescriptors } from '#lib/types/index.ts'
   import {
     descriptorsToString,
     stringToDescriptors,
     hasDescriptors as hasVisualDescriptors,
-  } from '$lib/utils/visualDescriptors'
+  } from '#lib/utils/visualDescriptors.ts'
   import { SvelteSet } from 'svelte/reactivity'
+  import TermsInput from '#lib/components/shared/TermsInput.svelte'
 
   // Color palette for descriptor categories
   const CATEGORY_COLORS: Record<keyof VisualDescriptors, string> = {
@@ -209,7 +211,7 @@
     editDescription = character.description ?? ''
     editRelationship = character.relationship ?? ''
     editStatus = character.status
-    editTraits = character.traits.join(', ')
+    editTraits = [...character.traits]
     editVisualDescriptors = descriptorsToString(character.visualDescriptors)
     editPortrait = character.portrait
     portraitError = null
@@ -223,7 +225,7 @@
     editName = ''
     editDescription = ''
     editRelationship = ''
-    editTraits = ''
+    editTraits = []
     editVisualDescriptors = ''
     editStatus = 'active'
     editPortrait = null
@@ -236,10 +238,6 @@
     if (!name) return
 
     const relationship = editRelationship.trim()
-    const traits = editTraits
-      .split(',')
-      .map((trait) => trait.trim())
-      .filter(Boolean)
     const visualDescriptors = stringToDescriptors(editVisualDescriptors)
 
     // Merge runtime vars into metadata
@@ -260,7 +258,7 @@
       description: editDescription.trim() || null,
       relationship: character.relationship === 'self' ? 'self' : relationship || null,
       status: editStatus,
-      traits,
+      traits: editTraits,
       visualDescriptors,
       portrait: editPortrait,
       metadata: updatedMetadata,
@@ -382,10 +380,11 @@
     })
 
     // Validate credentials
-    if (!hasRequiredCredentials()) {
+    const missing = missingCredential()
+    if (missing) {
       const providerName = getProviderDisplayName()
-      log('Missing credentials for provider', { provider: providerName })
-      portraitError = `${providerName} API key required for portrait generation`
+      log('Missing credentials for provider', { provider: providerName, missing })
+      portraitError = portraitCredentialError(providerName, missing)
       return
     }
 
@@ -404,20 +403,16 @@
     generatingPortraitId = character.id
     portraitError = null
 
+    // Captured before the awaits below: the style and the template have to come from the
+    // same story's pack even if the user switches stories mid-generation.
+    const storyId = story.currentStory?.id
+
     try {
       // Get the style prompt from database (external template)
-      const styleId = imageSettings.portraitStyleId
-
-      let stylePrompt = ''
-      try {
-        const template = await database.getPackTemplate('default-pack', styleId)
-        stylePrompt = template?.content || ''
-      } catch {
-        stylePrompt = DEFAULT_FALLBACK_STYLE_PROMPT
-      }
+      const stylePrompt = await resolveStylePrompt(storyId, imageSettings.portraitStyleId)
 
       // Build the portrait generation prompt using ContextBuilder
-      const ctx = new ContextBuilder()
+      const ctx = await ContextBuilder.forPack(storyId)
       ctx.add({
         mode: 'adventure',
         pov: 'second',
@@ -441,7 +436,7 @@
         characterName: character.name,
       })
 
-      editPortrait = `data:image/png;base64,${base64}`
+      editPortrait = normalizeImageDataUrl(base64)
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Failed to generate portrait'
       log('Portrait generation failed', {
@@ -558,9 +553,15 @@
                 <h4 class="text-muted-foreground text-xs font-semibold tracking-wider uppercase">
                   Editing {character.name}
                 </h4>
-                <Button variant="text" size="icon" class="h-6 w-6" onclick={cancelEdit}
-                  ><X class="h-4 w-4" /></Button
+                <Button
+                  variant="text"
+                  size="icon"
+                  class="h-6 w-6"
+                  onclick={cancelEdit}
+                  title="Cancel edit"
                 >
+                  <X class="h-4 w-4" />
+                </Button>
               </div>
 
               <div class="grid grid-cols-2 gap-3">
@@ -616,9 +617,9 @@
 
               <div class="space-y-1">
                 <Label class="text-xs">Traits & Appearance</Label>
-                <Input
-                  type="text"
-                  bind:value={editTraits}
+                <TermsInput
+                  value={editTraits}
+                  onChange={(terms) => (editTraits = terms)}
                   placeholder="Traits (comma separated)"
                   class="mb-2 h-8 text-xs"
                 />
@@ -756,6 +757,7 @@
               {#if character.portrait}
                 <button
                   class="relative shrink-0 focus:outline-none"
+                  title="View full portrait"
                   onclick={() =>
                     (expandedPortrait = {
                       src: normalizeImageDataUrl(character.portrait) ?? '',
@@ -825,7 +827,11 @@
                 {:else if character.relationship || character.translatedRelationship}
                   <Badge
                     variant="secondary"
-                    class="text-muted-foreground w-fit px-2 py-0.5 text-[10px] font-normal"
+                    class="text-muted-foreground max-h-12 max-w-full overflow-y-auto px-2 py-0.5 text-[10px] font-normal break-words whitespace-normal"
+                    title={character.translatedRelationship ?? character.relationship}
+                    tabindex={0}
+                    role="region"
+                    aria-label="Character relationship"
                   >
                     {character.translatedRelationship ?? character.relationship}
                   </Badge>
@@ -877,10 +883,10 @@
                 ? getVisualDescriptorsList(displayDescriptors)
                 : []}
               {@const descriptorsExpanded = expandedDescriptors.has(character.id)}
-              <div class="mt-2 flex flex-col gap-1.5">
+              <div class="mt-2 flex max-h-48 flex-col gap-1.5 overflow-y-auto pr-0.5">
                 {#if hasTraits}
                   <div class="flex flex-wrap gap-1">
-                    {#each character.translatedTraits ?? character.traits as trait (trait)}
+                    {#each character.translatedTraits ?? character.traits as trait, i (i)}
                       <span
                         class="bg-muted text-muted-foreground inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10px] font-medium"
                       >
@@ -982,7 +988,7 @@
                     size="icon"
                     class="text-muted-foreground h-6 w-6 hover:text-amber-500"
                     onclick={() => beginSwap(character)}
-                    title="Make protagonist"
+                    title="Make protagonist (Impersonate)"
                   >
                     <Star class="h-3.5 w-3.5" />
                   </Button>
@@ -992,7 +998,7 @@
                   size="icon"
                   class="text-muted-foreground hover:text-foreground h-6 w-6"
                   onclick={() => startEdit(character)}
-                  title="Edit"
+                  title="Edit character"
                 >
                   <Pencil class="h-3.5 w-3.5" />
                 </Button>
@@ -1006,7 +1012,9 @@
                       : 'text-muted-foreground hover:text-primary',
                   )}
                   onclick={() => saveCharacterToVault(character)}
-                  title="Save to vault"
+                  title={savedToVaultId === character.id
+                    ? 'Saved to vault'
+                    : 'Save character to vault'}
                 >
                   <Archive class="h-3.5 w-3.5" />
                 </Button>

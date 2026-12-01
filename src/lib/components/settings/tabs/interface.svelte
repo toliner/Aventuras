@@ -1,22 +1,82 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { settings, STORY_WIDTH_OPTIONS } from '$lib/stores/settings.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { database } from '$lib/services/database'
-  import { grammarService } from '$lib/services/grammar'
+  import { settings, STORY_WIDTH_OPTIONS } from '#lib/stores/settings.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { database } from '#lib/services/database.ts'
+  import { grammarService } from '#lib/services/grammar.ts'
   import { THEMES } from '../../../../themes/themes'
-  import { Switch } from '$lib/components/ui/switch'
-  import { Slider } from '$lib/components/ui/slider'
-  import { Label } from '$lib/components/ui/label'
-  import * as Select from '$lib/components/ui/select'
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Badge } from '$lib/components/ui/badge'
-  import { ScrollArea } from '$lib/components/ui/scroll-area'
-  import { Separator } from '$lib/components/ui/separator'
-  import { getSupportedLanguages } from '$lib/services/ai/utils/TranslationService'
-  import { updaterService } from '$lib/services/updater'
-  import { RefreshCw, Loader2, Languages, Plus, X, Trash2 } from 'lucide-svelte'
+  import { CUSTOM_THEME_ID } from '../../../../themes/customTheme'
+  import CustomColorsModal from '#lib/components/settings/CustomColorsModal.svelte'
+  import { open } from '@tauri-apps/plugin-dialog'
+  import { readTextFile, writeTextFile } from '@tauri-apps/plugin-fs'
+  import { resolveSaveTarget } from '#lib/services/exportTarget.ts'
+  import { openFilters } from '#lib/utils/dialogFilters.ts'
+  import { errMessage } from '#lib/utils/error.ts'
+  import { Switch } from '#lib/components/ui/switch/index.ts'
+  import { Slider } from '#lib/components/ui/slider/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import * as Select from '#lib/components/ui/select/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import { ScrollArea } from '#lib/components/ui/scroll-area/index.ts'
+  import ColorPicker from '#lib/components/shared/ColorPicker.svelte'
+  import { Separator } from '#lib/components/ui/separator/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
+  import { getSupportedLanguages } from '#lib/services/ai/utils/TranslationService.ts'
+  import { updaterService, UpdateError } from '#lib/services/updater.ts'
+  import { updateNotifier } from '#lib/stores/updateNotifier.svelte.ts'
+  import { isAndroid } from '#lib/utils/platform.ts'
+  import { RefreshCw, Loader2, Languages, Plus, X, Trash2 } from '@lucide/svelte'
+
+  const showIncognitoKeyboard = isAndroid()
+
+  /**
+   * What the swatch and the preview should show. An empty stored colour means "the
+   * theme's accent", so resolve it from CSS rather than showing an empty swatch.
+   * Reading `theme` and the custom sheet keeps this in step with a theme or Primary change.
+   */
+  const effectiveDialogueColor = $derived.by(() => {
+    const stored = settings.uiSettings.dialogueColor
+    if (stored) return stored
+    void settings.uiSettings.theme
+    void settings.uiSettings.customThemeCss
+    if (typeof document === 'undefined') return '#888888'
+    const accent = getComputedStyle(document.documentElement)
+      .getPropertyValue('--text-accent')
+      .trim()
+    return accent || '#888888'
+  })
+
+  let editingColors = $state(false)
+
+  const CSS_FILTER = [{ name: 'CSS', extensions: ['css'] }]
+
+  async function exportTheme() {
+    try {
+      const target = await resolveSaveTarget(
+        `aventura-theme-${settings.uiSettings.theme}.css`,
+        CSS_FILTER,
+      )
+      if (!target) return
+      await writeTextFile(target.destPath, await settings.exportThemeCss())
+      ui.showToast('Theme exported')
+    } catch (err) {
+      ui.showToast(`Export failed: ${errMessage(err)}`, 'error')
+    }
+  }
+
+  async function importTheme() {
+    try {
+      const path = await open({ filters: openFilters(CSS_FILTER) })
+      if (typeof path !== 'string') return
+      if (await settings.importCustomTheme(await readTextFile(path))) {
+        ui.showToast('Theme imported')
+      }
+    } catch (err) {
+      ui.showToast(`Import failed: ${errMessage(err)}`, 'error')
+    }
+  }
 
   const storyWidthIndex = $derived(
     Math.max(
@@ -129,24 +189,45 @@
     updateMessage = null
     try {
       const info = await updaterService.checkForUpdates()
+      await settings.setLastChecked(Date.now())
       if (info.available) {
-        updateMessage = `Update available: v${info.version}`
+        // Hand off to the dialog, which is the only place that can actually act on it.
+        updateNotifier.show(info)
+        updateMessage = null
       } else {
         updateMessage = "You're up to date!"
       }
     } catch (error) {
-      updateMessage = 'Failed to check for updates'
+      // Report the reason rather than a flat "failed": "no published release" and
+      // "cannot reach the server" call for completely different responses from the user.
+      updateMessage = error instanceof UpdateError ? error.message : 'Failed to check for updates.'
       console.error('[Interface] Update check failed:', error)
     } finally {
       isCheckingUpdates = false
     }
   }
 
+  import type { FontSizeOption } from '#lib/types/index.ts'
+
   const fontSizes = [
     { value: 'small', label: 'Small' },
     { value: 'medium', label: 'Medium' },
     { value: 'large', label: 'Large' },
+    { value: 'xlarge', label: 'X-Large' },
+    { value: 'xxlarge', label: 'XX-Large' },
   ] as const
+
+  const ACTIVITY_REPORTING_OPTIONS = [
+    { key: 'off', label: 'Off', hint: 'Show the usual waiting animation' },
+    { key: 'line', label: 'Status line', hint: 'Name the step running now, expandable' },
+    { key: 'tree', label: 'Full timeline', hint: 'Open the whole turn timeline by default' },
+  ] as const
+
+  const activitySegment =
+    'flex flex-col items-center justify-center gap-1 rounded-md border px-1.5 py-2 transition-colors'
+  const activitySegmentOn = 'border-primary/60 bg-primary/10 text-foreground font-semibold'
+  const activitySegmentOff =
+    'border-border/40 bg-background/60 text-muted-foreground hover:bg-accent/40'
 </script>
 
 <div class="space-y-4">
@@ -156,7 +237,10 @@
     <Select.Root
       type="single"
       value={settings.uiSettings.theme}
-      onValueChange={(v) => settings.setTheme(v)}
+      onValueChange={(v) =>
+        settings
+          .setTheme(v)
+          .catch((err) => ui.showToast(`Changing the theme failed: ${errMessage(err)}`, 'error'))}
     >
       <Select.Trigger class="h-10 w-full">
         {THEMES.find((t) => t.id === settings.uiSettings.theme)?.label ?? 'Select theme'}
@@ -172,6 +256,18 @@
     <p class="text-muted-foreground mt-1 text-xs">
       {THEMES.find((t) => t.id === settings.uiSettings.theme)?.description ?? ''}
     </p>
+    <div class="mt-2 flex gap-2">
+      <Button variant="outline" size="sm" onclick={exportTheme}>Export CSS</Button>
+      <Button variant="outline" size="sm" onclick={importTheme}>Import CSS</Button>
+      {#if settings.uiSettings.theme === CUSTOM_THEME_ID}
+        <Button variant="outline" size="sm" onclick={() => (editingColors = true)}>
+          Edit colours
+        </Button>
+      {/if}
+    </div>
+    {#if editingColors}
+      <CustomColorsModal onClosed={() => (editingColors = false)} />
+    {/if}
   </div>
 
   <!-- Font Size -->
@@ -180,7 +276,7 @@
     <Select.Root
       type="single"
       value={settings.uiSettings.fontSize}
-      onValueChange={(v) => settings.setFontSize(v as 'small' | 'medium' | 'large')}
+      onValueChange={(v) => settings.setFontSize(v as FontSizeOption)}
     >
       <Select.Trigger class="h-10 w-full">
         {fontSizes.find((s) => s.value === settings.uiSettings.fontSize)?.label ?? 'Select size'}
@@ -235,6 +331,82 @@
         database.setSetting('show_word_count', v.toString())
       }}
     />
+  </div>
+
+  <!-- Entry Number and Time -->
+  <div class="flex items-center justify-between">
+    <div>
+      <Label>Show Entry Number and Time</Label>
+      <p class="text-muted-foreground text-xs">
+        Show each entry's number and in-story time in the story
+      </p>
+    </div>
+    <Switch
+      checked={settings.uiSettings.showEntryNumberAndTime}
+      onCheckedChange={(v) => settings.setShowEntryNumberAndTime(v)}
+    />
+  </div>
+
+  <!-- Chapter Banners -->
+  <div class="flex items-center justify-between">
+    <div>
+      <Label>Show Chapter Banners</Label>
+      <p class="text-muted-foreground text-xs">
+        Mark where each chapter begins in the story, with its title and summary
+      </p>
+    </div>
+    <Switch
+      checked={settings.uiSettings.showChapterBanners}
+      onCheckedChange={(v) => settings.setShowChapterBanners(v)}
+    />
+  </div>
+
+  <!-- Dialogue Highlighting -->
+  <div class="space-y-3">
+    <div class="flex items-center justify-between">
+      <div>
+        <Label>Highlight Dialogue</Label>
+        <p class="text-muted-foreground text-xs">
+          Colour quoted speech in the story text. No effect on stories using Visual Prose Styling.
+        </p>
+      </div>
+      <Switch
+        checked={settings.uiSettings.highlightDialogue}
+        onCheckedChange={(v) => settings.setHighlightDialogue(v)}
+      />
+    </div>
+
+    {#if settings.uiSettings.highlightDialogue}
+      <div class="flex items-center justify-between gap-3 pl-1">
+        <div>
+          <Label class="text-sm">Dialogue Colour</Label>
+          <p class="text-muted-foreground text-xs">
+            {settings.uiSettings.dialogueColor
+              ? 'Custom colour'
+              : "Following the current theme's accent"}
+          </p>
+        </div>
+        <div class="flex shrink-0 items-center gap-2">
+          {#if settings.uiSettings.dialogueColor}
+            <Button variant="ghost" size="sm" onclick={() => settings.setDialogueColor('')}>
+              Use theme accent
+            </Button>
+          {/if}
+          <ColorPicker
+            label="Dialogue colour"
+            value={effectiveDialogueColor}
+            onChange={(c) => settings.setDialogueColor(c)}
+          />
+        </div>
+      </div>
+
+      <p class="prose-content border-border text-muted-foreground rounded-md border p-3 text-sm">
+        The captain leaned closer.
+        <span class="dialogue-line" style:color={effectiveDialogueColor}>
+          "We sail before dawn."
+        </span>
+      </p>
+    {/if}
   </div>
 
   <!-- Spellcheck Toggle -->
@@ -293,7 +465,7 @@
     {:else}
       <ScrollArea class="h-24 w-full rounded-md border">
         <div class="flex flex-wrap gap-1 p-2">
-          {#each customDictionaryWords as word (word)}
+          {#each customDictionaryWords as word, i (i)}
             <Badge variant="secondary" class="gap-1 pr-1">
               <span class="max-w-36 truncate">{word}</span>
               <button
@@ -349,6 +521,35 @@
     />
   </div>
 
+  <!-- Generation Activity -->
+  <div class="space-y-2">
+    <div>
+      <Label>Generation Activity</Label>
+      <p class="text-muted-foreground text-xs">
+        Report what a turn is doing while it generates, and how long each step took. Separate from
+        Debug Mode.
+      </p>
+    </div>
+    <div class="grid grid-cols-3 gap-1.5">
+      {#each ACTIVITY_REPORTING_OPTIONS as option (option.key)}
+        <button
+          type="button"
+          class={cn(
+            activitySegment,
+            settings.uiSettings.activityReporting === option.key
+              ? activitySegmentOn
+              : activitySegmentOff,
+          )}
+          aria-pressed={settings.uiSettings.activityReporting === option.key}
+          title={option.hint}
+          onclick={() => settings.setActivityReporting(option.key)}
+        >
+          <span class="text-xs">{option.label}</span>
+        </button>
+      {/each}
+    </div>
+  </div>
+
   <!-- Auto Scroll Toggle -->
   <div class="flex items-center justify-between">
     <div>
@@ -390,6 +591,22 @@
       onCheckedChange={(v) => settings.setShowScrollToBottom(v)}
     />
   </div>
+
+  {#if showIncognitoKeyboard}
+    <!-- Incognito Keyboard Toggle -->
+    <div class="flex items-center justify-between">
+      <div>
+        <Label>Incognito Keyboard</Label>
+        <p class="text-muted-foreground text-xs">
+          Ask the keyboard not to learn from what you type. Not all keyboards honour this.
+        </p>
+      </div>
+      <Switch
+        checked={settings.uiSettings.incognitoKeyboard}
+        onCheckedChange={(v) => settings.setIncognitoKeyboard(v)}
+      />
+    </div>
+  {/if}
 
   <!-- Translation Section -->
   <div class="space-y-3">
@@ -528,26 +745,12 @@
       <div>
         <Label>Check on Startup</Label>
         <p class="text-muted-foreground text-xs">
-          Automatically check for updates when the app starts
+          Look for a new version when the app starts, and offer it if one is found
         </p>
       </div>
       <Switch
         checked={settings.updateSettings.autoCheck}
         onCheckedChange={(v) => settings.setAutoCheck(v)}
-      />
-    </div>
-
-    <!-- Auto-download Updates Toggle -->
-    <div class="flex items-center justify-between">
-      <div>
-        <Label>Auto-download Updates</Label>
-        <p class="text-muted-foreground text-xs">
-          Automatically download updates in the background
-        </p>
-      </div>
-      <Switch
-        checked={settings.updateSettings.autoDownload}
-        onCheckedChange={(v) => settings.setAutoDownload(v)}
       />
     </div>
   </div>

@@ -2,10 +2,11 @@ import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { writeTextFile } from '@tauri-apps/plugin-fs'
 import { resolveSaveTarget } from './exportTarget'
-import { errMessage } from '$lib/utils/error'
-import { openFilters } from '$lib/utils/dialogFilters'
+import { errMessage } from '#lib/utils/error.ts'
+import { openFilters } from '#lib/utils/dialogFilters.ts'
 import { importFromJson, importFromFile, EXPORT_FORMAT_VERSION } from './import'
-import type { AventuraExport, ImportResult } from './import'
+import type { AventuraExport, ImportResult, RunImportOptions } from './import'
+import type { PackBindingExport } from './import'
 
 // Re-exported for the modules that imported these from here before the import logic moved.
 export type { AventuraExport } from './import'
@@ -19,10 +20,13 @@ import type {
   StoryBeat,
   Chapter,
   Entry,
-  Checkpoint,
+  CheckpointRecord,
   Branch,
   EmbeddedImageMeta,
-} from '$lib/types'
+  TimeAnchor,
+  WorldStateMark,
+  WorldStateRecord,
+} from '#lib/types/index.ts'
 
 class ExportService {
   // Export to Aventura format (.avt - JSON)
@@ -35,10 +39,16 @@ class ExportService {
     storyBeats: StoryBeat[],
     lorebookEntries: Entry[] = [],
     embeddedImages: EmbeddedImageMeta[] = [],
-    checkpoints: Checkpoint[] = [],
+    checkpoints: CheckpointRecord[] = [],
     branches: Branch[] = [],
     chapters: Chapter[] = [],
     currentBgImage: string | null = null,
+    // Identity and variable *shape* only — never the pack's templates, which stay owned by the
+    // pack as installed on whichever device generates. Null for a story with no pack row.
+    packBinding: PackBindingExport | null = null,
+    timeAnchors: TimeAnchor[] = [],
+    worldStateRecords: WorldStateRecord[] = [],
+    worldStateMarks: WorldStateMark[] = [],
   ): Promise<boolean> {
     // embeddedImages is metadata only (no base64). The native exporter fills in each image's
     // imageData from SQLite, so the heavy bytes never sit in the JS heap (their only home would
@@ -61,6 +71,13 @@ class ExportService {
       branches,
       chapters,
       currentBgImage,
+      // Omitted rather than written as null, so a story with no pack produces a file that is
+      // byte-for-byte the legacy shape and takes the legacy import path.
+      ...(packBinding ? { packBinding } : {}),
+      ...(timeAnchors.length > 0 ? { timeAnchors } : {}),
+      ...(worldStateRecords.length > 0 ? { worldStateRecords } : {}),
+      // Always written, empty included: import reads an absent field as a file from before marks.
+      worldStateMarks,
     }
 
     const target = await resolveSaveTarget(`${this.sanitizeFilename(story.title)}.avt`, [
@@ -189,7 +206,11 @@ class ExportService {
   }
 
   // Import a story through the native file dialog.
-  async importFromAventura(): Promise<ImportResult> {
+  // `resolvePackBinding` is how the caller puts a pack mapping step in front of the import; when
+  // omitted, the headless auto-matcher decides.
+  async importFromAventura(
+    options: Pick<RunImportOptions, 'resolvePackBinding'> = {},
+  ): Promise<ImportResult> {
     // openFilters drops these on Android, where a .avt is not selectable with them. See there.
     const filePath = await open({
       filters: openFilters([
@@ -207,7 +228,7 @@ class ExportService {
       // Read natively: the file's image payloads never enter the JS heap, so a large story
       // imports without hitting Android's WebView heap cap. `filePath` may be a SAF
       // content:// URI there, which the native side opens via the fs plugin.
-      return await importFromFile(filePath)
+      return await importFromFile(filePath, options)
     } catch (error) {
       console.error('Import failed:', error)
       return {
@@ -219,13 +240,19 @@ class ExportService {
 
   // Import from a JSON string (HTML file input, and sync which receives a story over the network).
   // Set skipImportedSuffix to true for sync operations to keep the original title.
+  //
+  // Sync resolves the pack itself, before it deletes the story it is replacing, and passes the
+  // answer here through `options.resolvePackBinding` — so by the time this runs the decision is
+  // already made and simply replayed.
   async importFromContent(
     content: string,
     skipImportedSuffix: boolean = false,
+    options: Pick<RunImportOptions, 'resolvePackBinding'> = {},
   ): Promise<ImportResult> {
-    return importFromJson(content, { skipImportedSuffix })
+    return importFromJson(content, { ...options, skipImportedSuffix })
   }
 
+  /** What a payload says about its pack, so a caller can settle it before importing. */
   private sanitizeFilename(name: string): string {
     return name
       .replace(/[<>:"/\\|?*]/g, '')
@@ -237,4 +264,10 @@ class ExportService {
 export const exportService = new ExportService()
 
 // Re-export coordination service
-export { gatherStoryData, type StoryExportData } from './export/ExportCoordinationService'
+export {
+  gatherPackBinding,
+  gatherStoryData,
+  NOT_VOUCHED,
+  type ExportTracking,
+  type StoryExportData,
+} from './export/ExportCoordinationService'

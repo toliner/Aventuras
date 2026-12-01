@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('$lib/services/ai/wizard/ScenarioService', () => ({
+vi.mock('#lib/services/ai/wizard/ScenarioService.ts', () => ({
   scenarioService: {
     generateOpening: vi.fn(),
     refineOpening: vi.fn(),
@@ -15,41 +15,50 @@ vi.mock('$lib/services/ai/wizard/ScenarioService', () => ({
     ),
   },
 }))
-vi.mock('$lib/services/ai', () => ({
+vi.mock('#lib/services/context/index.ts', () => ({
+  ContextBuilder: class {
+    async resolveTemplate() {
+      return null
+    }
+  },
+}))
+vi.mock('#lib/services/ai/index.ts', () => ({
   aiService: { translateWizardBatch: vi.fn(async () => ({})) },
 }))
-vi.mock('$lib/services/ai/utils/TranslationService', () => ({
+vi.mock('#lib/services/ai/utils/TranslationService.ts', () => ({
   TranslationService: { shouldTranslate: vi.fn(() => false) },
 }))
-vi.mock('$lib/stores/settings.svelte', () => ({
+vi.mock('#lib/stores/settings.svelte.ts', () => ({
   settings: {
     servicePresetAssignments: {},
     translationSettings: { enabled: false, targetLanguage: 'es' },
   },
 }))
-vi.mock('$lib/stores/story.svelte', () => ({
+vi.mock('#lib/stores/story.svelte.ts', () => ({
   story: { createStoryFromWizard: vi.fn(async () => ({ id: 'story-1' })), loadStory: vi.fn() },
 }))
-vi.mock('$lib/stores/ui.svelte', () => ({ ui: { setActivePanel: vi.fn(), showToast: vi.fn() } }))
-vi.mock('$lib/stores/lorebookVault.svelte', () => ({
+vi.mock('#lib/stores/ui.svelte.ts', () => ({ ui: { setActivePanel: vi.fn(), showToast: vi.fn() } }))
+vi.mock('#lib/stores/lorebookVault.svelte.ts', () => ({
   lorebookVault: { items: [], getById: vi.fn() },
 }))
-vi.mock('$lib/services/database', () => ({
+vi.mock('#lib/services/database.ts', () => ({
   database: {
     getPackVariables: vi.fn(async () => []),
     setStoryPack: vi.fn(),
     setStoryCustomVariables: vi.fn(),
   },
 }))
-vi.mock('$lib/services/packs/pack-service', () => ({
+vi.mock('#lib/services/packs/pack-service.ts', () => ({
   packService: { getAllPacks: vi.fn(async () => []) },
 }))
-vi.mock('$lib/services/characterCardImport', () => ({ CharacterCardImport: class {} }))
+vi.mock('#lib/stores/characterVault.svelte.ts', () => ({ characterVault: {} }))
+vi.mock('#lib/services/card-game/CardDeckService.ts', () => ({ CardDeckService: class {} }))
+vi.mock('#lib/services/characterCardImport/index.ts', () => ({ CharacterCardImport: class {} }))
 
-const { WizardStore } = await import('./wizard.svelte')
-const { scenarioService } = await import('$lib/services/ai/wizard/ScenarioService')
-const { story } = await import('$lib/stores/story.svelte')
-const { ui } = await import('$lib/stores/ui.svelte')
+const { WizardStore } = await import('./wizard.svelte.ts')
+const { scenarioService } = await import('#lib/services/ai/wizard/ScenarioService.ts')
+const { story } = await import('#lib/stores/story.svelte.ts')
+const { ui } = await import('#lib/stores/ui.svelte.ts')
 
 describe('WizardStore.createStory', () => {
   beforeEach(() => {

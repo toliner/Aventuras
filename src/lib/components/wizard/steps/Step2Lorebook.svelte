@@ -1,18 +1,26 @@
 <script lang="ts">
-  import { Archive, Loader2, FileJson, ChevronRight, AlertCircle, X, BookOpen } from 'lucide-svelte'
-  import UniversalVaultBrowser from '$lib/components/vault/UniversalVaultBrowser.svelte'
-  import type { EntryType, VaultLorebook } from '$lib/types'
+  import {
+    Archive,
+    Loader2,
+    FileJson,
+    ChevronRight,
+    AlertCircle,
+    X,
+    BookOpen,
+  } from '@lucide/svelte'
+  import UniversalVaultBrowser from '#lib/components/vault/UniversalVaultBrowser.svelte'
+  import type { EntryType, VaultLorebook } from '#lib/types/index.ts'
   import type { ImportedLorebookItem } from '../wizardTypes'
   import { getTypeCounts, getTypeColor } from '../wizardTypes'
 
-  import * as Card from '$lib/components/ui/card'
-  import * as Alert from '$lib/components/ui/alert'
-  import * as Collapsible from '$lib/components/ui/collapsible'
-  import { Button, buttonVariants } from '$lib/components/ui/button'
-  import { Badge } from '$lib/components/ui/badge'
-  import { Progress } from '$lib/components/ui/progress'
-  import { ScrollArea } from '$lib/components/ui/scroll-area'
-  import { cn } from '$lib/utils/cn'
+  import * as Card from '#lib/components/ui/card/index.ts'
+  import * as Alert from '#lib/components/ui/alert/index.ts'
+  import * as Collapsible from '#lib/components/ui/collapsible/index.ts'
+  import { Button, buttonVariants } from '#lib/components/ui/button/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import { Progress } from '#lib/components/ui/progress/index.ts'
+  import { ScrollArea } from '#lib/components/ui/scroll-area/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
 
   interface Props {
     importedLorebooks: ImportedLorebookItem[]
@@ -222,7 +230,7 @@
                 <Button
                   variant="ghost"
                   size="icon"
-                  class="text-muted-foreground hover:text-destructive h-8 w-8 opacity-0 transition-opacity group-hover:opacity-100"
+                  class="text-muted-foreground hover:text-destructive can-hover:opacity-0 h-8 w-8 transition-opacity group-hover:opacity-100"
                   onclick={() => onRemoveLorebook(lorebook.id)}
                   title="Remove"
                 >
@@ -255,7 +263,7 @@
 
                 <ScrollArea class="bg-background h-45 w-full rounded-md border">
                   <div class="space-y-1 p-2">
-                    {#each lorebook.entries.slice(0, 10) as entry (entry.name)}
+                    {#each lorebook.entries.slice(0, 10) as entry, i (i)}
                       <div
                         class="hover:bg-muted/50 flex items-center gap-2 rounded-sm p-2 text-sm transition-colors"
                       >
@@ -289,7 +297,7 @@
                     <Alert.Description class="text-xs">
                       {lorebook.result.warnings.length} warning(s) occurred during import.
                       <ul class="mt-1 list-inside list-disc">
-                        {#each lorebook.result.warnings.slice(0, 3) as warning (warning)}
+                        {#each lorebook.result.warnings.slice(0, 3) as warning, i (i)}
                           <li>{warning}</li>
                         {/each}
                       </ul>

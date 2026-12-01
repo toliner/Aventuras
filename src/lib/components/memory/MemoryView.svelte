@@ -1,16 +1,19 @@
 <script lang="ts">
-  import type { Chapter } from '$lib/types'
-  import { story } from '$lib/stores/story.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { aiService } from '$lib/services/ai'
+  import type { Chapter } from '#lib/types/index.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { aiService } from '#lib/services/ai/index.ts'
+  import { runManualLoreManagement } from '#lib/services/generation/index.ts'
+  import { isAbortError } from '#lib/services/activity/index.ts'
   import MemoryHeader from './MemoryHeader.svelte'
   import MemorySettings from './MemorySettings.svelte'
   import ChapterCard from './ChapterCard.svelte'
   import ManualChapterModal from './ManualChapterModal.svelte'
+  import DeleteChapterModal from './DeleteChapterModal.svelte'
   import ResummarizeModal from './ResummarizeModal.svelte'
-  import { BookOpen, ArrowLeft } from 'lucide-svelte'
-  import { Button } from '$lib/components/ui/button'
-  import { EmptyState } from '$lib/components/ui/empty-state'
+  import { BookOpen, ArrowLeft } from '@lucide/svelte'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { EmptyState } from '#lib/components/ui/empty-state/index.ts'
 
   // Get chapters sorted by number (descending - newest first)
 
@@ -21,119 +24,32 @@
     return story.getChapterEntries(chapter)
   }
 
-  /**
-   * Run lore management after manual chapter creation.
-   * Same as ActionInput's lore management, triggered per design doc section 3.4.
-   */
-  async function runLoreManagement() {
-    if (!story.currentStory) return
+  /** The summary being written for a manual chapter, so leaving the modal can stop it. */
+  let manualChapterRun: AbortController | null = null
 
-    console.log('[MemoryView] Starting lore management...')
-    ui.startLoreManagement()
-
-    let changeCount = 0
-    const bumpChanges = (delta = 1) => {
-      changeCount += delta
-      return changeCount
-    }
-
+  // Handle manual chapter creation
+  async function handleCreateManualChapter(endEntryIndex: number, readAfter: boolean) {
+    const run = new AbortController()
+    manualChapterRun = run
+    ui.setMemoryLoading(true)
     try {
-      const result = await aiService.runLoreManagement(
-        story.currentStory.id,
-        story.currentStory.currentBranchId,
-        [...story.lorebookEntries],
-        [],
-        story.chapters,
-        {
-          onCreateEntry: async (entry) => {
-            await story.addLorebookEntry({
-              name: entry.name,
-              type: entry.type,
-              description: entry.description,
-              hiddenInfo: entry.hiddenInfo,
-              aliases: entry.aliases,
-              state: entry.state,
-              adventureState: entry.adventureState,
-              creativeState: entry.creativeState,
-              injection: entry.injection,
-              firstMentioned: entry.firstMentioned,
-              lastMentioned: entry.lastMentioned,
-              mentionCount: entry.mentionCount,
-              createdBy: entry.createdBy,
-              loreManagementBlacklisted: entry.loreManagementBlacklisted,
-            })
-            ui.updateLoreManagementProgress('Creating entries...', bumpChanges())
-          },
-          onUpdateEntry: async (id, updates) => {
-            await story.updateLorebookEntry(id, updates)
-            ui.updateLoreManagementProgress('Updating entries...', bumpChanges())
-          },
-          onDeleteEntry: async (id) => {
-            await story.deleteLorebookEntry(id)
-            ui.updateLoreManagementProgress('Cleaning up entries...', bumpChanges())
-          },
-          onMergeEntries: async (entryIds, mergedEntry) => {
-            await story.deleteLorebookEntries(entryIds)
-            await story.addLorebookEntry({
-              name: mergedEntry.name,
-              type: mergedEntry.type,
-              description: mergedEntry.description,
-              hiddenInfo: mergedEntry.hiddenInfo,
-              aliases: mergedEntry.aliases,
-              state: mergedEntry.state,
-              adventureState: mergedEntry.adventureState,
-              creativeState: mergedEntry.creativeState,
-              injection: mergedEntry.injection,
-              firstMentioned: mergedEntry.firstMentioned,
-              lastMentioned: mergedEntry.lastMentioned,
-              mentionCount: mergedEntry.mentionCount,
-              createdBy: mergedEntry.createdBy,
-              loreManagementBlacklisted: mergedEntry.loreManagementBlacklisted,
-            })
-            ui.updateLoreManagementProgress('Merging entries...', bumpChanges())
-          },
-          onQueryChapter: async (chapterNumber, question) => {
-            return aiService.answerChapterQuestion(
-              chapterNumber,
-              question,
-              story.currentBranchChapters,
-              story.getChapterEntries.bind(story),
-            )
-          },
-        },
-        story.currentStory?.mode ?? 'adventure',
-        story.pov,
-        story.tense,
-      )
+      const chapter = await story.createManualChapter(endEntryIndex, run.signal)
+      ui.closeManualChapterModal()
 
-      console.log('[MemoryView] Lore management complete', {
-        changesCount: result.changes.length,
-        summary: result.summary,
-      })
-
-      ui.updateLoreManagementProgress(`Complete: ${result.summary}`, result.changes.length)
+      // A refused creation leaves nothing new to read: the pass would be a wasted call.
+      if (chapter) void runManualLoreManagement(chapter, undefined, { readAfterChapter: readAfter })
+    } catch (error) {
+      if (!isAbortError(error)) throw error
+      ui.showToast('Chapter creation stopped', 'info')
     } finally {
-      setTimeout(() => {
-        ui.finishLoreManagement()
-      }, 2000)
+      if (manualChapterRun === run) manualChapterRun = null
+      ui.setMemoryLoading(false)
     }
   }
 
-  // Handle manual chapter creation
-  async function handleCreateManualChapter(endEntryIndex: number) {
-    ui.setMemoryLoading(true)
-    try {
-      await story.createManualChapter(endEntryIndex)
-      ui.closeManualChapterModal()
-
-      // Trigger lore management after successful chapter creation
-      runLoreManagement().catch((err) => {
-        console.error('[MemoryView] Lore management failed:', err)
-        ui.finishLoreManagement()
-      })
-    } finally {
-      ui.setMemoryLoading(false)
-    }
+  function closeManualChapter() {
+    manualChapterRun?.abort()
+    ui.closeManualChapterModal()
   }
 
   // Handle resummarization
@@ -152,6 +68,7 @@
     try {
       const entries = getChapterEntries(chapter)
       const newSummary = await aiService.resummarizeChapter(
+        story.currentStory?.id,
         chapter,
         entries,
         story.chapters,
@@ -227,11 +144,10 @@
 
   <!-- Modals -->
   {#if ui.manualChapterModalOpen}
-    <ManualChapterModal
-      onConfirm={handleCreateManualChapter}
-      onClose={() => ui.closeManualChapterModal()}
-    />
+    <ManualChapterModal onConfirm={handleCreateManualChapter} onClose={closeManualChapter} />
   {/if}
+
+  <DeleteChapterModal />
 
   {#if ui.resummarizeModalOpen}
     <ResummarizeModal

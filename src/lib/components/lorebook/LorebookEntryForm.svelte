@@ -6,26 +6,32 @@
     EntryState,
     AdventureEntryState,
     CreativeEntryState,
-  } from '$lib/types'
-  import { story } from '$lib/stores/story.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { ChevronDown, ChevronUp, Plus, X } from 'lucide-svelte'
+  } from '#lib/types/index.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { ChevronDown, ChevronUp, Plus, X } from '@lucide/svelte'
 
-  import { Input } from '$lib/components/ui/input'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Button } from '$lib/components/ui/button'
-  import { Label } from '$lib/components/ui/label'
-  import { Slider } from '$lib/components/ui/slider'
-  import { Switch } from '$lib/components/ui/switch'
-  import { Badge } from '$lib/components/ui/badge'
-  import { Select, SelectContent, SelectItem, SelectTrigger } from '$lib/components/ui/select'
-  import { RadioGroup, RadioGroupItem } from '$lib/components/ui/radio-group'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { Slider } from '#lib/components/ui/slider/index.ts'
+  import { Switch } from '#lib/components/ui/switch/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import {
+    Select,
+    SelectContent,
+    SelectItem,
+    SelectTrigger,
+  } from '#lib/components/ui/select/index.ts'
+  import { RadioGroup, RadioGroupItem } from '#lib/components/ui/radio-group/index.ts'
   import {
     Collapsible,
     CollapsibleContent,
     CollapsibleTrigger,
-  } from '$lib/components/ui/collapsible'
-  import { cn } from '$lib/utils/cn'
+  } from '#lib/components/ui/collapsible/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
+  import { uniqueTerms } from '#lib/utils/text.ts'
 
   interface Props {
     entry?: Entry | null
@@ -131,27 +137,21 @@
   }
 
   function addAlias() {
-    const trimmed = newAlias.trim()
-    if (trimmed && !aliases.includes(trimmed)) {
-      aliases = [...aliases, trimmed]
-    }
+    aliases = uniqueTerms([...aliases, newAlias])
     newAlias = ''
   }
 
-  function removeAlias(alias: string) {
-    aliases = aliases.filter((a) => a !== alias)
+  function removeAlias(index: number) {
+    aliases = aliases.filter((_, j) => j !== index)
   }
 
   function addKeyword() {
-    const trimmed = newKeyword.trim()
-    if (trimmed && !keywords.includes(trimmed)) {
-      keywords = [...keywords, trimmed]
-    }
+    keywords = uniqueTerms([...keywords, newKeyword])
     newKeyword = ''
   }
 
-  function removeKeyword(keyword: string) {
-    keywords = keywords.filter((k) => k !== keyword)
+  function removeKeyword(index: number) {
+    keywords = keywords.filter((_, j) => j !== index)
   }
 
   function handleAliasKeydown(e: KeyboardEvent) {
@@ -194,9 +194,6 @@
           keywords,
           priority,
         },
-        firstMentioned: entry?.firstMentioned ?? null,
-        lastMentioned: entry?.lastMentioned ?? null,
-        mentionCount: entry?.mentionCount ?? 0,
         createdBy: entry?.createdBy ?? 'user',
         createdAt: entry?.createdAt ?? now,
         updatedAt: now,
@@ -258,10 +255,10 @@
       </span>
     </Label>
     <div class="mb-2 flex flex-wrap gap-2">
-      {#each aliases as alias (alias)}
+      {#each aliases as alias, i (i)}
         <Badge variant="secondary" class="gap-1 pr-1">
           {alias}
-          <button class="hover:bg-muted rounded-full p-0.5" onclick={() => removeAlias(alias)}>
+          <button class="hover:bg-muted rounded-full p-0.5" onclick={() => removeAlias(i)}>
             <X class="h-3 w-3" />
           </button>
         </Badge>
@@ -290,7 +287,7 @@
       </span>
     </Label>
     <div class="mb-2 flex flex-wrap gap-2">
-      {#each keywords as keyword (keyword)}
+      {#each keywords as keyword, i (i)}
         <Badge
           variant="default"
           class="bg-primary/20 text-primary hover:bg-primary/30 gap-1 border-transparent pr-1"
@@ -298,7 +295,7 @@
           {keyword}
           <button
             class="hover:bg-primary/20 text-primary rounded-full p-0.5"
-            onclick={() => removeKeyword(keyword)}
+            onclick={() => removeKeyword(i)}
           >
             <X class="h-3 w-3" />
           </button>

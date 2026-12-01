@@ -1,5 +1,5 @@
-import type { CardCampaignState, CardDuelState } from '$lib/types'
-import { cloneCardData } from './clone'
+import type { CardCampaignState, CardDuelState } from '#lib/types/index.ts'
+import { cloneCardData } from './clone.ts'
 
 /** A serialization safe for narration, debug output, and player-facing UI. */
 export function publicCardState(state: CardCampaignState): unknown {

@@ -1,10 +1,14 @@
 <script lang="ts">
   import '../app.css'
   import { onMount } from 'svelte'
-  import Toast from '$lib/components/Toast.svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { story } from '$lib/stores/story.svelte'
-  import { isAndroid } from '$lib/utils/platform'
+  import Toast from '#lib/components/Toast.svelte'
+  import RestoreCompleteDialog from '#lib/components/RestoreCompleteDialog.svelte'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { isAndroid, isIos } from '#lib/utils/platform.ts'
+  import { trackIosKeyboard } from '#lib/utils/iosKeyboard.ts'
+  import { dispatchBackPress } from '#lib/utils/backPress.ts'
+  import { errMessage } from '#lib/utils/error.ts'
 
   let { children } = $props()
 
@@ -13,16 +17,24 @@
   onMount(() => {
     // Start tracking visibility changes for background generation detection
     ui.initVisibilityTracking()
+    // Image progress counters: bus-level bookkeeping, so it must outlive any one component
+    ui.initImageTracking()
 
     if (!isAndroid()) {
+      const stopKeyboard = isIos() ? trackIosKeyboard() : undefined
       return () => {
+        stopKeyboard?.()
         ui.destroyVisibilityTracking()
+        ui.destroyImageTracking()
       }
     }
 
     let lastBackAttemptAt = 0
 
     ;(window as any).__aventuraBackHandler = () => {
+      // An action modal decides the press itself, as Escape: it asks before discarding edits.
+      if (dispatchBackPress()) return
+
       // Close open dialog/drawer via Escape key so vaul-svelte/bits-ui
       // run their proper close sequence (animations, body style cleanup)
       const openDialog = document.querySelector('[data-state="open"][role="dialog"]')
@@ -45,7 +57,16 @@
         ) {
           ui.setActivePanel('story')
         } else {
-          if (story.currentStory) story.closeStory()
+          if (story.currentStory) {
+            try {
+              story.closeStory()
+            } catch (error) {
+              // A generation is still writing to this story. Back out of the navigation
+              // rather than the story, and say so — otherwise the press looks ignored.
+              ui.showToast(errMessage(error), 'error')
+              return
+            }
+          }
           ui.setActivePanel('library')
         }
         return
@@ -66,13 +87,15 @@
 
     return () => {
       ui.destroyVisibilityTracking()
+      ui.destroyImageTracking()
       delete (window as any).__aventuraBackHandler
     }
   })
 </script>
 
-<div class="h-screen w-screen overflow-hidden">
+<div class="h-(--app-height) w-screen overflow-hidden">
   {@render children()}
 </div>
 
 <Toast />
+<RestoreCompleteDialog />

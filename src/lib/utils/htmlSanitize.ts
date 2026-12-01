@@ -8,7 +8,7 @@
 
 import { scopeCssSelectors } from './cssScope'
 
-interface TTSSanitizeOptions {
+export interface TTSSanitizeOptions {
   removeTags: boolean
   removeAllTagContent: boolean
   htmlTagsToRemoveContent?: string[]
@@ -194,19 +194,6 @@ function sanitizeInlineStyle(css: string): string {
   })
 
   return sanitized
-}
-
-/**
- * Extract raw content from a scoped Visual Prose wrapper.
-
- * Useful for editing - returns the inner HTML without the wrapper.
- */
-export function extractVisualProseContent(html: string): string {
-  const match = html.match(/<div class="vp-[a-f0-9]+ visual-prose-entry">([\s\S]*)<\/div>$/)
-  if (match) {
-    return match[1]
-  }
-  return html
 }
 
 /**

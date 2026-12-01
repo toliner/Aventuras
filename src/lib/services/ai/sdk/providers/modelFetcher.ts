@@ -4,21 +4,20 @@
  * Fetches available models from AI providers.
  */
 
-import type { ProviderType, TextModel } from '$lib/types'
-import { dedupeTextModels } from '$lib/utils/dedupeTextModels'
+import type { ProviderType, TextModel } from '#lib/types/index.ts'
+import { dedupeTextModels } from '#lib/utils/dedupeTextModels.ts'
+import { normalizeBaseUrl } from '#lib/utils/url.ts'
+import { createLogger } from '#lib/log.ts'
+import { getBaseUrl, PROVIDERS } from './config'
 import { createTimeoutFetch } from './fetch'
-import { PROVIDERS, getBaseUrl } from './config'
+
+const log = createLogger('ModelFetcher')
 
 /** URLs that don't require authentication for model fetching */
 const NO_AUTH_PATTERNS = ['nano-gpt.com', 'gen.pollinations.ai', '127.0.0.1', 'localhost']
 
-function normalizeBaseUrl(baseUrl?: string): string | undefined {
-  const trimmed = baseUrl?.trim()
-  return trimmed ? trimmed.replace(/\/$/, '') : undefined
-}
-
 function buildOpenRouterModelsUrl(baseUrl?: string): string {
-  const effectiveBase = normalizeBaseUrl(baseUrl) || 'https://openrouter.ai/api/v1'
+  const effectiveBase = baseUrl || 'https://openrouter.ai/api/v1'
   if (effectiveBase.endsWith('/api')) {
     return `${effectiveBase}/v1/models`
   }
@@ -30,11 +29,13 @@ function buildOpenRouterModelsUrl(baseUrl?: string): string {
  */
 export async function fetchModelsFromProvider(
   providerType: ProviderType,
-  baseUrl?: string,
+  configuredBaseUrl?: string,
   apiKey?: string,
 ): Promise<TextModel[]> {
+  const baseUrl = normalizeBaseUrl(configuredBaseUrl) || undefined
+
   // Provider-specific fetch logic
-  if (providerType === 'nanogpt') return fetchNanogptModels(baseUrl)
+  if (providerType === 'nanogpt') return fetchNanoGptModels(baseUrl, apiKey)
   if (providerType === 'openrouter') return fetchOpenRouterModels(baseUrl)
   if (providerType === 'google') return fetchGoogleModels(baseUrl, apiKey)
   if (providerType === 'anthropic') return wrap(fetchAnthropicModels(baseUrl, apiKey))
@@ -47,14 +48,14 @@ export async function fetchModelsFromProvider(
   if (providerType === 'nvidia-nim') return fetchNimModels(baseUrl, apiKey)
 
   // Standard OpenAI-compatible endpoint
-  const effectiveBaseUrl = normalizeBaseUrl(baseUrl) || getBaseUrl(providerType)
+  const effectiveBaseUrl = baseUrl || getBaseUrl(providerType)
   if (!effectiveBaseUrl) {
     throw new Error(`No base URL available for provider: ${providerType}`)
   }
 
   const requiresAuth = !NO_AUTH_PATTERNS.some((p) => effectiveBaseUrl.toLowerCase().includes(p))
   const fetch = createTimeoutFetch(30000, 'model-fetch')
-  const modelsUrl = effectiveBaseUrl.replace(/\/$/, '') + '/models'
+  const modelsUrl = effectiveBaseUrl + '/models'
 
   const response = await fetch(modelsUrl, {
     method: 'GET',
@@ -148,7 +149,7 @@ function isNimTextGenModel(modelId: string): boolean {
 }
 
 async function fetchNimModels(baseUrl?: string, apiKey?: string): Promise<TextModel[]> {
-  const effectiveBaseUrl = normalizeBaseUrl(baseUrl) || 'https://integrate.api.nvidia.com/v1'
+  const effectiveBaseUrl = baseUrl || 'https://integrate.api.nvidia.com/v1'
   const fetch = createTimeoutFetch(30000, 'model-fetch')
   const response = await fetch(`${effectiveBaseUrl}/models`, {
     method: 'GET',
@@ -164,35 +165,55 @@ async function fetchNimModels(baseUrl?: string, apiKey?: string): Promise<TextMo
   return dedupeTextModels(raw.filter((m) => isNimTextGenModel(m.id)).map((m) => ({ id: m.id })))
 }
 
-interface NanogptModelEntry {
-  model: string
-  name?: string
-  capabilities?: string[]
+interface NanoGptCapabilities {
+  reasoning?: boolean
+  tool_calling?: boolean
+  parallel_tool_calls?: boolean
+  structured_output?: boolean
 }
 
-async function fetchNanogptModels(baseUrl?: string): Promise<TextModel[]> {
+interface NanoGptSubscriptionDetails {
+  included: boolean
+  inputTokenMultiplier?: number
+  note?: string
+}
+
+interface NanoGptModelEntry {
+  id: string
+  name?: string
+  capabilities?: NanoGptCapabilities
+  reasoning_efforts?: string[]
+  subscription: NanoGptSubscriptionDetails
+}
+
+async function fetchNanoGptModels(baseUrl?: string, apiKey?: string): Promise<TextModel[]> {
   // Use the detailed API to get capabilities including reasoning
-  const effectiveBase = baseUrl?.replace(/\/v1\/?$/, '') || 'https://nano-gpt.com/api'
-  const modelsUrl = effectiveBase.replace(/\/$/, '') + '/models?detailed=true'
+  const effectiveBase = baseUrl || 'https://nano-gpt.com/api/v1'
+  const modelsUrl = effectiveBase + '/models?detailed=true'
 
   const fetchFn = createTimeoutFetch(30000, 'model-fetch')
-  const response = await fetchFn(modelsUrl, { method: 'GET' })
+  const response = await fetchFn(modelsUrl, {
+    method: 'GET',
+    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+  })
 
   if (!response.ok) {
     throw new Error(`Failed to fetch NanoGPT models: ${response.status} ${response.statusText}`)
   }
 
   const data = await response.json()
-  const textModels: Record<string, NanogptModelEntry> = data?.models?.text ?? {}
-
+  const textModels: NanoGptModelEntry[] = data?.data ?? []
   const models: TextModel[] = []
 
-  for (const [key, entry] of Object.entries(textModels)) {
-    const modelId = entry.model || key
+  for (const entry of textModels) {
+    if (!entry.id) {
+      log('dropping NanoGPT model entry with no id', entry)
+      continue
+    }
     models.push({
-      id: modelId,
-      reasoning: entry.capabilities?.includes('reasoning'),
-      structuredOutput: entry.capabilities?.includes('structured-output'),
+      id: entry.id,
+      reasoning: entry.capabilities?.reasoning,
+      structuredOutput: entry.capabilities?.structured_output,
     })
   }
 
@@ -211,14 +232,18 @@ async function fetchOpenRouterModels(baseUrl?: string): Promise<TextModel[]> {
   }
 
   const data = await response.json()
-  const textModels: { id: string; supported_parameters: string[] }[] = data?.data ?? []
+  const textModels: { id: string; name?: string; supported_parameters: string[] }[] =
+    data?.data ?? []
 
   const models: TextModel[] = []
 
   for (const entry of textModels) {
-    const modelId = entry.id
+    if (!entry.id) {
+      log('dropping OpenRouter model entry with no id', entry)
+      continue
+    }
     models.push({
-      id: modelId,
+      id: entry.id,
       reasoning: entry.supported_parameters?.includes('reasoning'),
       structuredOutput: entry.supported_parameters?.includes('structured_outputs'),
     })
@@ -229,32 +254,29 @@ async function fetchOpenRouterModels(baseUrl?: string): Promise<TextModel[]> {
 
 async function fetchAnthropicModels(baseUrl?: string, apiKey?: string): Promise<string[]> {
   const effectiveBaseUrl = baseUrl || 'https://api.anthropic.com/v1'
-  const modelsUrl = effectiveBaseUrl.replace(/\/$/, '') + '/models'
+  const modelsUrl = effectiveBaseUrl + '/models'
+
+  const fetchFn = createTimeoutFetch(30000, 'model-fetch')
+  const headers: Record<string, string> = { 'anthropic-version': '2023-06-01' }
+  if (apiKey) headers['x-api-key'] = apiKey
+
+  const response = await fetchFn(modelsUrl, { method: 'GET', headers })
+
+  if (!response.ok) {
+    throw new Error(`Anthropic API returned ${response.status} ${response.statusText}`)
+  }
 
   try {
-    const fetchFn = createTimeoutFetch(30000, 'model-fetch')
-    const headers: Record<string, string> = { 'anthropic-version': '2023-06-01' }
-    if (apiKey) headers['x-api-key'] = apiKey
-
-    const response = await fetchFn(modelsUrl, { method: 'GET', headers })
-
-    if (!response.ok) {
-      console.warn(
-        `[ModelFetcher] Anthropic API returned ${response.status}, using fallback models`,
-      )
-      return PROVIDERS.anthropic.fallbackModels
-    }
-
     const data = await response.json()
     if (data.data && Array.isArray(data.data)) {
       const models = data.data.map((m: { id: string }) => m.id).filter(Boolean)
       if (models.length > 0) return models
     }
 
-    return PROVIDERS.anthropic.fallbackModels
+    return []
   } catch (error) {
-    console.warn('[ModelFetcher] Failed to fetch Anthropic models:', error)
-    return PROVIDERS.anthropic.fallbackModels
+    log('Failed to fetch Anthropic models:', error)
+    return []
   }
 }
 
@@ -271,63 +293,48 @@ interface GoogleModelEntry {
 
 /**
  * Fetches models from Google AI Studio.
- *
- * Example API response for a reasoning model (Gemini 3.1):
- * {
- *   "name": "models/gemini-3.1-pro-preview",
- *   "version": "3.1-pro-preview-01-2026",
- *   "displayName": "Gemini 3.1 Pro Preview",
- *   "supportedGenerationMethods": ["generateContent", ...],
- *   "thinking": true
- * }
  */
 async function fetchGoogleModels(baseUrl?: string, apiKey?: string): Promise<TextModel[]> {
   const effectiveBaseUrl = baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
 
   if (!apiKey) {
-    console.warn('[ModelFetcher] Google API key required, using fallback models')
-    return getGoogleFallback()
+    return []
   }
 
-  const modelsUrl =
-    effectiveBaseUrl.replace(/\/$/, '') +
-    '/models?key=' +
-    encodeURIComponent(apiKey) +
-    '&pageSize=200'
+  const modelsUrl = effectiveBaseUrl + '/models?key=' + encodeURIComponent(apiKey) + '&pageSize=200'
+
+  const fetchFn = createTimeoutFetch(30000, 'model-fetch')
+  const response = await fetchFn(modelsUrl, { method: 'GET' })
+
+  if (!response.ok) {
+    throw new Error(`Google API returned ${response.status} ${response.statusText}`)
+  }
 
   try {
-    const fetchFn = createTimeoutFetch(30000, 'model-fetch')
-    const response = await fetchFn(modelsUrl, { method: 'GET' })
-
-    if (!response.ok) {
-      console.warn(`[ModelFetcher] Google API returned ${response.status}, using fallback models`)
-      return getGoogleFallback()
-    }
-
     const data = await response.json()
     if (data.models && Array.isArray(data.models)) {
       const models = (data.models as GoogleModelEntry[])
-        .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+        .filter(
+          (m) =>
+            m.supportedGenerationMethods == null ||
+            m.supportedGenerationMethods.includes('generateContent'),
+        )
         .filter((m) => !isGoogleImageModel(m.name.replace(/^models\//, '')))
         .map((m) => {
           const id = m.name.replace(/^models\//, '')
-          // Gemini 2.5 uses thinkingBudget (token count), Gemini 3.x uses thinkingLevel
-          // Gemini 2.0 has no thinking support (API returns thinking: undefined)
-          const isGemini25 = id.includes('gemini-2.5')
           return {
             id,
-            reasoning: m.thinking ?? false,
-            isBudgetReasoning: isGemini25,
+            reasoning: m.thinking,
           }
         })
         .filter((m) => !!m.id)
       if (models.length > 0) return dedupeTextModels(models)
     }
 
-    return getGoogleFallback()
+    return []
   } catch (error) {
-    console.warn('[ModelFetcher] Failed to fetch Google models:', error)
-    return getGoogleFallback()
+    log('Failed to fetch Google models:', error)
+    return []
   }
 }
 
@@ -337,7 +344,7 @@ async function fetchChutesModels(baseUrl?: string, apiKey?: string): Promise<str
   }
 
   const effectiveBaseUrl = 'https://api.chutes.ai'
-  const chutesUrl = effectiveBaseUrl.replace(/\/$/, '') + '/chutes/?include_public=true&limit=200'
+  const chutesUrl = effectiveBaseUrl + '/chutes/?include_public=true&limit=200'
 
   const fetchFn = createTimeoutFetch(30000, 'model-fetch')
   const response = await fetchFn(chutesUrl, {
@@ -365,17 +372,17 @@ async function fetchChutesModels(baseUrl?: string, apiKey?: string): Promise<str
 
 async function fetchOllamaModels(baseUrl?: string): Promise<string[]> {
   const effectiveBaseUrl = baseUrl || PROVIDERS.ollama.baseUrl
-  const tagsUrl = effectiveBaseUrl.replace(/\/$/, '').replace(/\/api$/, '') + '/api/tags'
+  // `/api/tags` is served at the root, while the profile's base URL ends in `/v1` or `/api`.
+  const tagsUrl = effectiveBaseUrl.replace(/\/(?:api|v1)$/, '') + '/api/tags'
+
+  const fetchFn = createTimeoutFetch(10000, 'model-fetch')
+  const response = await fetchFn(tagsUrl, { method: 'GET' })
+
+  if (!response.ok) {
+    throw new Error(`Ollama returned ${response.status} ${response.statusText}`)
+  }
 
   try {
-    const fetchFn = createTimeoutFetch(10000, 'model-fetch')
-    const response = await fetchFn(tagsUrl, { method: 'GET' })
-
-    if (!response.ok) {
-      console.warn(`[ModelFetcher] Ollama returned ${response.status}, using fallback models`)
-      return PROVIDERS.ollama.fallbackModels
-    }
-
     const data = await response.json()
     if (data.models && Array.isArray(data.models)) {
       const models = data.models
@@ -384,78 +391,74 @@ async function fetchOllamaModels(baseUrl?: string): Promise<string[]> {
       if (models.length > 0) return models
     }
 
-    return PROVIDERS.ollama.fallbackModels
+    return []
   } catch (error) {
-    console.warn('[ModelFetcher] Failed to fetch Ollama models (is Ollama running?):', error)
-    return PROVIDERS.ollama.fallbackModels
+    log('Failed to fetch Ollama models (is Ollama running?):', error)
+    return []
   }
 }
 
 async function fetchZhipuModels(baseUrl?: string, apiKey?: string): Promise<string[]> {
   if (!apiKey) {
-    console.warn('[ModelFetcher] Zhipu API key required, using fallback models')
-    return PROVIDERS.zhipu.fallbackModels
+    return []
   }
 
   const effectiveBaseUrl = baseUrl || PROVIDERS.zhipu.baseUrl
-  const modelsUrl = effectiveBaseUrl.replace(/\/$/, '') + '/models'
+  const modelsUrl = effectiveBaseUrl + '/models'
+
+  const fetchFn = createTimeoutFetch(30000, 'model-fetch')
+  const response = await fetchFn(modelsUrl, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${apiKey}` },
+  })
+
+  if (!response.ok) {
+    throw new Error(`Zhipu API returned ${response.status} ${response.statusText}`)
+  }
 
   try {
-    const fetchFn = createTimeoutFetch(30000, 'model-fetch')
-    const response = await fetchFn(modelsUrl, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${apiKey}` },
-    })
-
-    if (!response.ok) {
-      console.warn(`[ModelFetcher] Zhipu API returned ${response.status}, using fallback models`)
-      return PROVIDERS.zhipu.fallbackModels
-    }
-
     const data = await response.json()
     if (data.data && Array.isArray(data.data)) {
       const models = data.data.map((m: { id?: string }) => m.id || '').filter(Boolean)
       if (models.length > 0) return models
     }
 
-    return PROVIDERS.zhipu.fallbackModels
+    return []
   } catch (error) {
-    console.warn('[ModelFetcher] Failed to fetch Zhipu models:', error)
-    return PROVIDERS.zhipu.fallbackModels
+    log('Failed to fetch Zhipu models:', error)
+    return []
   }
 }
 
 async function fetchMistralModels(baseUrl?: string, apiKey?: string): Promise<string[]> {
   if (!apiKey) {
-    console.warn('[ModelFetcher] Mistral API key required, using fallback models')
-    return PROVIDERS.mistral.fallbackModels
+    return []
   }
 
   const effectiveBaseUrl = baseUrl || PROVIDERS.mistral.baseUrl
-  const modelsUrl = effectiveBaseUrl.replace(/\/$/, '') + '/models'
+  const modelsUrl = effectiveBaseUrl + '/models'
+
+  const fetchFn = createTimeoutFetch(30000, 'model-fetch')
+  const response = await fetchFn(modelsUrl, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${apiKey}` },
+  })
+
+  if (!response.ok) {
+    throw new Error(`Mistral API returned ${response.status} ${response.statusText}`)
+  }
 
   try {
-    const fetchFn = createTimeoutFetch(30000, 'model-fetch')
-    const response = await fetchFn(modelsUrl, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${apiKey}` },
-    })
-
-    if (!response.ok) {
-      console.warn(`[ModelFetcher] Mistral API returned ${response.status}, using fallback models`)
-      return PROVIDERS.mistral.fallbackModels
-    }
-
     const data = await response.json()
     if (data.data && Array.isArray(data.data)) {
       const models = data.data.map((m: { id?: string }) => m.id || '').filter(Boolean)
       if (models.length > 0) return models
     }
 
-    return PROVIDERS.mistral.fallbackModels
+    return []
   } catch (error) {
-    console.warn('[ModelFetcher] Failed to fetch Mistral models:', error)
-    return PROVIDERS.mistral.fallbackModels
+    log('Failed to fetch Mistral models:', error)
+    return []
   }
 }
 
@@ -471,17 +474,17 @@ async function fetchPollinationsTextModels(apiKey?: string): Promise<TextModel[]
   const url = 'https://gen.pollinations.ai/text/models'
   const fetchFn = createTimeoutFetch(30000, 'model-fetch')
 
-  try {
-    // The API filters models by tier server-side based on the key, so the list
-    // already reflects what this key can actually generate.
-    const response = await fetchFn(url, {
-      method: 'GET',
-      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
-    })
-    if (!response.ok) return getPollinationsTextFallback()
+  const response = await fetchFn(url, {
+    method: 'GET',
+    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+  })
+  if (!response.ok) {
+    throw new Error(`Pollinations API returned ${response.status} ${response.statusText}`)
+  }
 
+  try {
     const data = await response.json()
-    if (!Array.isArray(data)) return getPollinationsTextFallback()
+    if (!Array.isArray(data)) return []
 
     const models: TextModel[] = (data as PollinationsTextModelResponse[])
       .filter(
@@ -492,20 +495,12 @@ async function fetchPollinationsTextModels(apiKey?: string): Promise<TextModel[]
       )
       .map((m) => ({
         id: m.name,
-        reasoning: m.reasoning ?? false,
+        reasoning: m.reasoning,
       }))
 
-    return models.length > 0 ? dedupeTextModels(models) : getPollinationsTextFallback()
+    return models.length > 0 ? dedupeTextModels(models) : []
   } catch (error) {
-    console.warn('[ModelFetcher] Failed to fetch Pollinations text models:', error)
-    return getPollinationsTextFallback()
+    log('Failed to fetch Pollinations text models:', error)
+    return []
   }
-}
-
-function getGoogleFallback(): TextModel[] {
-  return dedupeTextModels(PROVIDERS.google.fallbackModels.map((id) => ({ id })))
-}
-
-function getPollinationsTextFallback(): TextModel[] {
-  return dedupeTextModels(PROVIDERS.pollinations.fallbackModels.map((id) => ({ id })))
 }

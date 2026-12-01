@@ -1,7 +1,13 @@
 <script lang="ts">
-  import WritingStyleFields from '$lib/components/shared/WritingStyleFields.svelte'
-  import { ScrollArea } from '$lib/components/ui/scroll-area'
-  import type { POV, Tense } from '$lib/types'
+  import WritingStyleFields from '#lib/components/shared/WritingStyleFields.svelte'
+  import { ScrollArea } from '#lib/components/ui/scroll-area/index.ts'
+  import type {
+    POV,
+    Tense,
+    TargetLength,
+    NarratorReinforcement,
+    ImageGenerationMode,
+  } from '#lib/types/index.ts'
 
   interface Props {
     selectedPOV: POV
@@ -9,16 +15,22 @@
     tone: string
     visualProseMode: boolean
     imageGenerationEnabled: boolean
-    imageGenerationMode: 'none' | 'agentic' | 'inline'
+    imageGenerationMode: ImageGenerationMode
     backgroundImagesEnabled: boolean
     referenceMode: boolean
+    targetLength?: TargetLength
+    narratorReinforcement?: NarratorReinforcement
+    targetLengthDisabledReason?: string
+    narratorReinforcementDisabledReason?: string
     onPOVChange: (v: POV) => void
     onTenseChange: (v: Tense) => void
     onToneChange: (v: string) => void
     onVisualProseModeChange: (v: boolean) => void
-    onImageGenerationModeChange: (v: 'none' | 'agentic' | 'inline') => void
+    onImageGenerationModeChange: (v: ImageGenerationMode) => void
     onBackgroundImagesEnabledChange: (v: boolean) => void
     onReferenceModeChange: (v: boolean) => void
+    onTargetLengthChange?: (v: TargetLength) => void
+    onNarratorReinforcementChange?: (v: NarratorReinforcement) => void
   }
 
   let {
@@ -30,6 +42,10 @@
     imageGenerationMode,
     backgroundImagesEnabled,
     referenceMode,
+    targetLength = 'dynamic',
+    narratorReinforcement = 'full',
+    targetLengthDisabledReason,
+    narratorReinforcementDisabledReason,
     onPOVChange,
     onTenseChange,
     onToneChange,
@@ -37,6 +53,8 @@
     onImageGenerationModeChange,
     onBackgroundImagesEnabledChange,
     onReferenceModeChange,
+    onTargetLengthChange,
+    onNarratorReinforcementChange,
   }: Props = $props()
 
   // Force "none" mode when image generation is disabled (wizard only)
@@ -57,7 +75,7 @@
     </div>
   </div>
 
-  <ScrollArea class="h-full pr-4">
+  <ScrollArea class="h-full md:pr-4">
     <WritingStyleFields
       {selectedPOV}
       {selectedTense}
@@ -67,6 +85,10 @@
       {imageGenerationMode}
       {backgroundImagesEnabled}
       {referenceMode}
+      {targetLength}
+      {narratorReinforcement}
+      {targetLengthDisabledReason}
+      {narratorReinforcementDisabledReason}
       {onPOVChange}
       {onTenseChange}
       {onToneChange}
@@ -74,6 +96,8 @@
       {onImageGenerationModeChange}
       {onBackgroundImagesEnabledChange}
       {onReferenceModeChange}
+      {onTargetLengthChange}
+      {onNarratorReinforcementChange}
     />
   </ScrollArea>
 </div>

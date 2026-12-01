@@ -6,9 +6,11 @@
  */
 
 import { tool } from 'ai'
-import { z } from 'zod'
-import type { VaultCharacter } from '$lib/types'
+import * as z from 'zod'
+import type { VaultCharacter } from '#lib/types/index.ts'
 import type { VaultPendingChange } from '../schemas/vault'
+import { withUnsaved } from '#lib/services/ai/vault/effectiveVault.ts'
+import { applyTermChanges, uniqueTerms } from '#lib/utils/text.ts'
 import { vaultCharacterInputSchema, visualDescriptorsSchema } from '../schemas'
 
 /**
@@ -17,17 +19,33 @@ import { vaultCharacterInputSchema, visualDescriptorsSchema } from '../schemas'
 export interface CharacterToolContext {
   /** Getter for current vault characters (live, not snapshot) */
   characters: () => VaultCharacter[]
+  /** Fields of a character that differ from the saved vault, when `characters` includes unsaved state */
+  unsavedFields?: (id: string) => string[]
   /** Callback to register a pending change */
   onPendingChange: (change: VaultPendingChange) => void
   /** Generate unique ID for pending changes */
   generateId: () => string
 }
 
+/** The shape `read_character` returns, and the focused-entity record the Vault sends. */
+export function toCharacterDetails(character: VaultCharacter) {
+  return {
+    id: character.id,
+    name: character.name,
+    description: character.description,
+    traits: character.traits,
+    visualDescriptors: character.visualDescriptors,
+    tags: character.tags,
+    favorite: character.favorite,
+    source: character.source,
+  }
+}
+
 /**
  * Create character CRUD tools with the given context.
  */
 export function createCharacterTools(context: CharacterToolContext) {
-  const { characters, onPendingChange, generateId } = context
+  const { characters, unsavedFields, onPendingChange, generateId } = context
 
   return {
     /**
@@ -101,19 +119,10 @@ export function createCharacterTools(context: CharacterToolContext) {
           return { found: false, error: `Character with ID "${characterId}" not found` }
         }
 
-        return {
-          found: true,
-          character: {
-            id: character.id,
-            name: character.name,
-            description: character.description,
-            traits: character.traits,
-            visualDescriptors: character.visualDescriptors,
-            tags: character.tags,
-            favorite: character.favorite,
-            source: character.source,
-          },
-        }
+        return withUnsaved(
+          { found: true, character: toCharacterDetails(character) },
+          unsavedFields?.(characterId) ?? [],
+        )
       },
     }),
 
@@ -250,13 +259,10 @@ export function createCharacterTools(context: CharacterToolContext) {
         // Resolve traits: same logic
         let resolvedTraits = character.traits
         if (updates.replaceTraits !== undefined) {
-          resolvedTraits = updates.replaceTraits
+          resolvedTraits = uniqueTerms(updates.replaceTraits)
         } else {
-          if (addTraits?.length) {
-            resolvedTraits = [...new Set([...resolvedTraits, ...addTraits])]
-          }
-          if (removeTraits?.length) {
-            resolvedTraits = resolvedTraits.filter((t) => !removeTraits.includes(t))
+          if (addTraits?.length || removeTraits?.length) {
+            resolvedTraits = applyTermChanges(resolvedTraits, addTraits, removeTraits)
           }
         }
 

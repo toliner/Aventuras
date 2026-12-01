@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { Users, Map, BookOpen, Loader2, AlertCircle, Check, RefreshCw } from 'lucide-svelte'
-  import * as Card from '$lib/components/ui/card'
-  import * as Alert from '$lib/components/ui/alert'
-  import { Switch } from '$lib/components/ui/switch'
-  import { Badge } from '$lib/components/ui/badge'
-  import { Button } from '$lib/components/ui/button'
-  import { CharacterCardImport } from '$lib/services/characterCardImport'
+  import { Users, Map, BookOpen, Loader2, AlertCircle, Check, RefreshCw } from '@lucide/svelte'
+  import * as Card from '#lib/components/ui/card/index.ts'
+  import * as Alert from '#lib/components/ui/alert/index.ts'
+  import { Switch } from '#lib/components/ui/switch/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { CharacterCardImport } from '#lib/services/characterCardImport/index.ts'
 
   interface Props {
     cardParsedData: CharacterCardImport.ParsedCard | null
@@ -148,7 +148,7 @@
                 <div class="text-muted-foreground ml-12 text-xs">
                   <span class="font-medium">Extracted NPCs:</span>
                   <ul class="mt-1 ml-4 list-disc space-y-0.5">
-                    {#each cardImportResult.npcs as npc (npc.name)}
+                    {#each cardImportResult.npcs as npc, i (i)}
                       <li>{npc.name}</li>
                     {/each}
                   </ul>

@@ -15,20 +15,20 @@
     Archive,
     ChevronDown,
     MapPin,
-  } from 'lucide-svelte'
-  import UniversalVaultBrowser from '$lib/components/vault/UniversalVaultBrowser.svelte'
-  import type { ExpandedSetting, GeneratedCharacter } from '$lib/services/ai/sdk'
-  import type { VaultScenario } from '$lib/types'
-  import { QUICK_START_SEEDS } from '$lib/services/templates'
+  } from '@lucide/svelte'
+  import UniversalVaultBrowser from '#lib/components/vault/UniversalVaultBrowser.svelte'
+  import type { ExpandedSetting, GeneratedCharacter } from '#lib/services/ai/sdk/index.ts'
+  import type { VaultScenario } from '#lib/types/index.ts'
+  import { QUICK_START_SEEDS } from '#lib/services/templates.ts'
 
   // Shadcn Components
-  import { Button } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
-  import { Label } from '$lib/components/ui/label'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Separator } from '$lib/components/ui/separator'
-  import { Badge } from '$lib/components/ui/badge'
-  import * as Collapsible from '$lib/components/ui/collapsible'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Separator } from '#lib/components/ui/separator/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import * as Collapsible from '#lib/components/ui/collapsible/index.ts'
 
   interface Props {
     settingSeed: string
@@ -39,6 +39,7 @@
     settingError: string | null
     isEditingSetting: boolean
     selectedScenarioId: string | null
+    loadedVaultScenario: { id: string; name: string } | null
     importedCardNpcs: GeneratedCharacter[]
     cardImportError: string | null
     isImportingCard: boolean
@@ -72,6 +73,7 @@
     isRefiningSetting,
     settingError,
     selectedScenarioId,
+    loadedVaultScenario,
     importedCardNpcs,
     cardImportError,
     savedScenarioToVaultConfirm,
@@ -103,14 +105,8 @@
   const hasUserPlaceholder = $derived(settingSeed.includes('{{user}}'))
 
   let showExpandOptions = $state(false)
-  let loadedVaultScenarioId = $state<string | null>(null)
   let editDescription = $state('')
   let isEditingDescription = $state(false)
-
-  function handleSelectFromVault(scenario: VaultScenario) {
-    loadedVaultScenarioId = scenario.id
-    onSelectFromVault(scenario)
-  }
 
   function handleEditDescription() {
     editDescription = expandedSetting?.description ?? ''
@@ -158,13 +154,11 @@
             </div>
             <div class="text-left">
               <div class="text-sm font-medium">
-                {selectedScenarioId && loadedVaultScenarioId
-                  ? 'Scenario Selected'
-                  : 'Select a Scenario'}
+                {loadedVaultScenario?.name || 'Select a Scenario'}
               </div>
               <div class="text-muted-foreground text-xs">
-                {selectedScenarioId && loadedVaultScenarioId
-                  ? 'Click to change selection'
+                {loadedVaultScenario
+                  ? 'Loaded from the vault. Tap to change.'
                   : 'Browse your saved worlds'}
               </div>
             </div>
@@ -183,8 +177,8 @@
         <div class="h-70 border-t p-3">
           <UniversalVaultBrowser
             type="scenario"
-            onSelect={handleSelectFromVault}
-            selectedId={loadedVaultScenarioId}
+            onSelect={onSelectFromVault}
+            selectedId={loadedVaultScenario?.id ?? null}
             {onNavigateToVault}
           />
         </div>
@@ -397,7 +391,7 @@
       {#if expandedSetting.keyLocations.length > 0}
         <div class="flex flex-wrap gap-2 text-xs">
           <span class="text-foreground py-0.5 font-medium">Locations:</span>
-          {#each expandedSetting.keyLocations as loc (loc.name)}
+          {#each expandedSetting.keyLocations as loc, i (i)}
             <Badge variant="secondary" class="font-normal">{loc.name}</Badge>
           {/each}
         </div>
@@ -406,7 +400,7 @@
       <!-- Themes -->
       {#if expandedSetting.themes.length > 0}
         <div class="flex flex-wrap gap-1.5">
-          {#each expandedSetting.themes as theme (theme)}
+          {#each expandedSetting.themes as theme, i (i)}
             <Badge variant="outline" class="text-[10px]">{theme}</Badge>
           {/each}
         </div>

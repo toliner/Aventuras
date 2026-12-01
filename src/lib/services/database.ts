@@ -1,4 +1,13 @@
 import Database from '@tauri-apps/plugin-sql'
+import { invoke } from '@tauri-apps/api/core'
+import {
+  RECORD_COLUMNS,
+  markRecord,
+  markToRow,
+  recordToRow,
+  rowToMark,
+  rowToRecord,
+} from './stateTracking'
 import type {
   Story,
   StoryEntry,
@@ -8,6 +17,7 @@ import type {
   StoryBeat,
   Chapter,
   Checkpoint,
+  CheckpointRecord,
   Branch,
   Entry,
   EntryType,
@@ -15,11 +25,13 @@ import type {
   PersistentRetryState,
   PersistentStyleReviewState,
   TimeTracker,
+  TimeAnchor,
   EmbeddedImage,
   EmbeddedImageMeta,
   EmbeddedImageStatus,
   VaultCharacter,
   VaultLorebook,
+  VaultLorebookEntry,
   VaultScenario,
   VaultTag,
   VaultType,
@@ -27,7 +39,9 @@ import type {
   VisualDescriptors,
   WorldStateSnapshot,
   NpcInnerState,
-} from '$lib/types'
+  WorldStateMark,
+  WorldStateRecord,
+} from '#lib/types/index.ts'
 import type {
   PresetPack,
   PackTemplate,
@@ -36,8 +50,104 @@ import type {
   RuntimeVariableType,
   RuntimeEntityType,
   EnumOption,
-} from '$lib/services/packs/types'
-import { hashContent } from '$lib/services/packs/hash'
+} from '#lib/services/packs/types.ts'
+import { hashContent, packTemplateHashes } from '#lib/services/packs/hash.ts'
+import { timeAnchorUpsert } from '#lib/services/storyTime/index.ts'
+import {
+  packReplacementStatements,
+  shippedTemplateStatements,
+} from '#lib/services/packs/replace-statements.ts'
+import type { PackExport } from '#lib/services/packs/validation.ts'
+import type { SyncEntityType, SyncPeer, SyncSection, SyncVector } from '#lib/types/sync.ts'
+import { readStorySettings } from '#lib/utils/storySettings.ts'
+import { uniqueTerms } from '#lib/utils/text.ts'
+import { stringToDescriptors } from '#lib/utils/visualDescriptors.ts'
+import {
+  uniqueInjectionTerms,
+  withUniqueEntryTerms,
+  withUniqueVaultEntryTerms,
+} from '#lib/utils/lorebookTerms.ts'
+
+/**
+ * A runtime variable's slot in an entity's metadata JSON.
+ *
+ * The key is quoted rather than spliced bare: SQLite reads an unquoted path segment up to
+ * the next `.` or `[`, so an id carrying either would address a different slot and the
+ * UPDATE would match nothing — silently, since a path that finds no key is not an error.
+ *
+ * A quote or a backslash inside the segment has no escape at all in SQLite's path grammar,
+ * so ids carrying one are refused here. Every id is a `crypto.randomUUID()`, which cannot
+ * contain either; the check is what keeps that true if the ids ever change shape.
+ */
+function runtimeVarPath(defId: string, field?: string): string {
+  if (/["\\]/.test(defId)) {
+    throw new Error(`runtime variable id cannot be addressed in a JSON path: ${defId}`)
+  }
+  const key = `$."runtimeVars"."${defId}"`
+  return field ? `${key}."${field}"` : key
+}
+
+/** Entity tables that can carry runtime-variable values in their metadata JSON. */
+const RUNTIME_VAR_ENTITY_TABLES = ['characters', 'locations', 'items', 'story_beats'] as const
+
+/** Must match the partial index in migration 047, or SQLite scans the table instead. */
+const IN_PROGRESS_IMAGES = "status IN ('pending', 'generating')"
+
+/** SET clause for an unfinished row, with one `?` for the reason: a row still holding pixels reverts to `complete`. */
+const SETTLE_UNFINISHED_IMAGE = `status = CASE WHEN image_data <> '' THEN 'complete' ELSE 'failed' END,
+   error_message = CASE WHEN image_data <> '' THEN NULL ELSE ? END`
+
+export interface DbStatement {
+  sql: string
+  params: unknown[]
+}
+
+function statement(sql: string, params: unknown[]): DbStatement {
+  return { sql, params }
+}
+
+/** `branch_id` matching one of `branchIds`, `null` being the main branch; null for none. */
+function branchClause(branchIds: (string | null)[]): { sql: string; params: string[] } | null {
+  const named = branchIds.filter((id): id is string => id !== null)
+  const clauses = [
+    ...(branchIds.includes(null) ? ['branch_id IS NULL'] : []),
+    ...(named.length > 0 ? [`branch_id IN (${named.map(() => '?').join(', ')})`] : []),
+  ]
+  return clauses.length > 0 ? { sql: `(${clauses.join(' OR ')})`, params: named } : null
+}
+
+/** Statements over `ids` in chunks that stay under SQLite's bound-parameter limit. */
+function chunkedStatements(
+  ids: string[],
+  build: (slice: string[], placeholders: string) => DbStatement[],
+): DbStatement[] {
+  const CHUNK = 500
+  const statements: DbStatement[] = []
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const slice = ids.slice(i, i + CHUNK)
+    statements.push(...build(slice, slice.map(() => '?').join(',')))
+  }
+  return statements
+}
+
+/** `DELETE ... IN (...)`, chunked. */
+function deleteInStatements(table: string, column: string, ids: string[]): DbStatement[] {
+  return chunkedStatements(ids, (slice, list) => [
+    statement(`DELETE FROM ${table} WHERE ${column} IN (${list})`, slice),
+  ])
+}
+
+/**
+ * What `createStory` accepts: a `Story` minus its timestamps, plus the two pack columns.
+ *
+ * `packId` and `customVariableValues` are not on `Story` — they are read through
+ * `getStoryPackId` / `getStoryCustomVariables` rather than off the loaded row — so they ride
+ * here as optional extras instead.
+ */
+export type CreateStoryInput = Omit<Story, 'createdAt' | 'updatedAt'> & {
+  packId?: string | null
+  customVariableValues?: Record<string, string> | null
+}
 
 /**
  * Migrate visual descriptors from old string array format to new structured object format.
@@ -122,6 +232,85 @@ function safeParseNpcState(npcState: string | null | undefined): NpcInnerState |
   }
 }
 
+function parseInjection(raw: string | null): Entry['injection'] {
+  const stored = raw ? JSON.parse(raw) : null
+  return uniqueInjectionTerms(
+    stored && typeof stored === 'object' ? stored : { mode: 'keyword', keywords: [], priority: 0 },
+  )
+}
+
+function parseVaultEntries(raw: string | null): VaultLorebookEntry[] {
+  const stored: unknown = raw ? JSON.parse(raw) : []
+  if (!Array.isArray(stored)) return []
+  return stored.filter((e) => e && typeof e === 'object').map(withUniqueVaultEntryTerms)
+}
+
+export interface SyncRecord {
+  syncId: string
+  vector: SyncVector
+  lastSynced: Record<string, number>
+}
+
+interface SyncRecordRow {
+  local_id: string
+  sync_id: string
+  device_id: string | null
+  counter: number | null
+  last_synced_at: number | null
+}
+
+interface SqlBatchStatement {
+  sql: string
+  params?: unknown[]
+}
+
+export interface SyncListingRow {
+  localId: string
+  name: string
+  author: string | null
+  updatedAt: number
+}
+
+const SYNC_LISTINGS: Record<
+  SyncSection,
+  { table: string; name: string; author: string; where?: string }
+> = {
+  stories: { table: 'stories', name: 'title', author: 'NULL' },
+  characters: { table: 'character_vault', name: 'name', author: 'NULL' },
+  lorebooks: { table: 'lorebook_vault', name: 'name', author: 'NULL' },
+  scenarios: { table: 'scenario_vault', name: 'name', author: 'NULL' },
+  packs: { table: 'preset_packs', name: 'name', author: 'author', where: 'is_default = 0' },
+}
+
+function packContentStatements(
+  packId: string,
+  packData: PackExport,
+  hashes: Map<string, string>,
+): SqlBatchStatement[] {
+  return packReplacementStatements({
+    packId,
+    packData,
+    hashes,
+    ids: {
+      templates: packData.templates.map(() => crypto.randomUUID()),
+      variables: packData.variables.map(() => crypto.randomUUID()),
+    },
+    now: Date.now(),
+  })
+}
+
+function mapSyncRecords(rows: SyncRecordRow[]): Map<string, SyncRecord> {
+  const records = new Map<string, SyncRecord>()
+  for (const row of rows) {
+    const record = records.get(row.local_id) ?? { syncId: row.sync_id, vector: {}, lastSynced: {} }
+    records.set(row.local_id, record)
+    if (row.device_id === null) continue
+    record.vector[row.device_id] = row.counter ?? 0
+    if (row.last_synced_at !== null) record.lastSynced[row.device_id] = row.last_synced_at
+  }
+  return records
+}
+
 class DatabaseService {
   private db: Database | null = null
   /** Pending open promise — prevents concurrent callers from opening the DB twice. */
@@ -166,21 +355,37 @@ class DatabaseService {
     return this.db!
   }
 
-  /**
-   * Run a callback inside a BEGIN/COMMIT transaction.
-   * Automatically rolls back on error.
-   */
-  async withTransaction<T>(fn: () => Promise<T>): Promise<T> {
+  async runStatement(stmt: DbStatement | null): Promise<void> {
+    if (!stmt) return
     const db = await this.getDb()
-    await db.execute('BEGIN')
-    try {
-      const result = await fn()
-      await db.execute('COMMIT')
-      return result
-    } catch (error) {
-      await db.execute('ROLLBACK')
-      throw error
-    }
+    await db.execute(stmt.sql, stmt.params)
+  }
+
+  /**
+   * Run statements atomically, on one connection, through the Rust side.
+   *
+   * Returns the rows affected by each, in order. The whole batch rolls back on the first
+   * error, and the rejection carries the failing statement's message.
+   */
+  async transaction(statements: { sql: string; params?: unknown[] }[]): Promise<number[]> {
+    if (statements.length === 0) return []
+    // The command opens the file itself with `create_if_missing(false)`, so the plugin has
+    // to have been through load and migrations first.
+    await this.getDb()
+    return invoke<number[]>('db_transaction', {
+      statements: statements.map(({ sql, params }) => ({
+        sql,
+        // `undefined` and `NaN` both serialize to JSON null on the way over, where the
+        // command can no longer tell them from a deliberate NULL and writes one. Caught
+        // here, while the caller's mistake is still visible as one.
+        params: (params ?? []).map((param) => {
+          if (param === undefined || (typeof param === 'number' && Number.isNaN(param))) {
+            throw new Error(`transaction parameter is ${String(param)}: ${sql}`)
+          }
+          return param
+        }),
+      })),
+    })
   }
 
   /**
@@ -223,6 +428,27 @@ class DatabaseService {
   async setSetting(key: string, value: string): Promise<void> {
     const db = await this.getDb()
     await db.execute('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [key, value])
+  }
+
+  /** Writes every setting or, on an error, none. */
+  async setSettings(entries: [key: string, value: string][]): Promise<void> {
+    await this.transaction(
+      entries.map(([key, value]) => ({
+        sql: 'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+        params: [key, value],
+      })),
+    )
+  }
+
+  /** Every setting whose key starts with `prefix`, keyed by the rest of the key. */
+  async getSettingsWithPrefix(prefix: string): Promise<Map<string, string>> {
+    const db = await this.getDb()
+    // `substr` rather than LIKE, whose `_` and `%` a prefix may contain.
+    const rows = await db.select<{ key: string; value: string }[]>(
+      'SELECT key, value FROM settings WHERE substr(key, 1, ?) = ?',
+      [prefix.length, prefix],
+    )
+    return new Map(rows.map((row) => [row.key.slice(prefix.length), row.value]))
   }
 
   async deleteSetting(key: string): Promise<void> {
@@ -352,7 +578,14 @@ class DatabaseService {
     return results.length > 0 ? this.mapStory(results[0]) : null
   }
 
-  async createStory(story: Omit<Story, 'createdAt' | 'updatedAt'>): Promise<Story> {
+  /**
+   * A new story row, plus the two pack columns that are not part of `Story`.
+   *
+   * Both are optional. The setup wizard leaves them out and writes them a moment later through
+   * `setStoryPack` / `setStoryCustomVariables`, which is unaffected by this; import supplies them
+   * up front so the story never exists bound to a pack its author did not choose.
+   */
+  async createStory(story: CreateStoryInput): Promise<Story> {
     const db = await this.getDb()
     const now = Date.now()
     await db.execute(
@@ -369,9 +602,11 @@ class DatabaseService {
         memory_config,
         retry_state,
         style_review_state,
-        time_tracker
+        time_tracker,
+        pack_id,
+        custom_variable_values
       )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         story.id,
         story.title,
@@ -386,6 +621,8 @@ class DatabaseService {
         story.retryState ? JSON.stringify(story.retryState) : null,
         story.styleReviewState ? JSON.stringify(story.styleReviewState) : null,
         story.timeTracker ? JSON.stringify(story.timeTracker) : null,
+        story.packId ?? null,
+        story.customVariableValues ? JSON.stringify(story.customVariableValues) : null,
       ],
     )
     return { ...story, createdAt: now, updatedAt: now }
@@ -496,20 +733,26 @@ class DatabaseService {
   /**
    * Save time tracker for a story.
    */
-  async saveTimeTracker(storyId: string, timeTracker: TimeTracker): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('UPDATE stories SET time_tracker = ? WHERE id = ?', [
+  saveTimeTrackerStatement(storyId: string, timeTracker: TimeTracker): DbStatement {
+    return statement('UPDATE stories SET time_tracker = ? WHERE id = ?', [
       JSON.stringify(timeTracker),
       storyId,
     ])
   }
 
+  async saveTimeTracker(storyId: string, timeTracker: TimeTracker): Promise<void> {
+    await this.runStatement(this.saveTimeTrackerStatement(storyId, timeTracker))
+  }
+
   /**
    * Clear time tracker for a story.
    */
+  clearTimeTrackerStatement(storyId: string): DbStatement {
+    return statement('UPDATE stories SET time_tracker = NULL WHERE id = ?', [storyId])
+  }
+
   async clearTimeTracker(storyId: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('UPDATE stories SET time_tracker = NULL WHERE id = ?', [storyId])
+    await this.runStatement(this.clearTimeTrackerStatement(storyId))
   }
 
   async deleteStory(id: string): Promise<void> {
@@ -623,8 +866,8 @@ class DatabaseService {
     const db = await this.getDb()
     const now = Date.now()
     await db.execute(
-      `INSERT INTO story_entries (id, story_id, type, content, parent_id, position, created_at, metadata, branch_id, reasoning, translated_content, translation_language, original_input, world_state_delta, suggested_actions, card_game_state, card_ruling)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO story_entries (id, story_id, type, content, parent_id, position, created_at, metadata, branch_id, reasoning, translated_content, translation_language, original_input, suggested_actions, card_game_state, card_ruling)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         entry.id,
         entry.storyId,
@@ -639,7 +882,6 @@ class DatabaseService {
         entry.translatedContent || null,
         entry.translationLanguage || null,
         entry.originalInput || null,
-        entry.worldStateDelta ? JSON.stringify(entry.worldStateDelta) : null,
         entry.suggestedActions || null,
         entry.cardGameState ? JSON.stringify(entry.cardGameState) : null,
         entry.cardRuling ? JSON.stringify(entry.cardRuling) : null,
@@ -731,10 +973,6 @@ class DatabaseService {
       setClauses.push('original_input = ?')
       values.push(updates.originalInput || null)
     }
-    if (updates.worldStateDelta !== undefined) {
-      setClauses.push('world_state_delta = ?')
-      values.push(updates.worldStateDelta ? JSON.stringify(updates.worldStateDelta) : null)
-    }
     if (updates.suggestedActions !== undefined) {
       setClauses.push('suggested_actions = ?')
       values.push(updates.suggestedActions || null)
@@ -753,27 +991,33 @@ class DatabaseService {
     await db.execute(`UPDATE story_entries SET ${setClauses.join(', ')} WHERE id = ?`, values)
   }
 
-  async deleteStoryEntry(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('DELETE FROM story_entries WHERE id = ?', [id])
-  }
-
   /**
    * Delete all main-branch entries for a story (branch_id IS NULL).
-   * Also clears related world_state_snapshots so stale snapshots don't
-   * reference non-existent entry positions after the import, and clears
+   * Also clears related world_state_snapshots and world_state_changes, which describe a story
+   * that no longer exists, and clears
    * main-branch chapters so none are left pointing at deleted entries
    * (chapters have no ON DELETE behavior tying them to story_entries).
    * Used by the SillyTavern chat import to overwrite story content.
    */
-  async clearStoryEntries(storyId: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('DELETE FROM chapters WHERE story_id = ? AND branch_id IS NULL', [storyId])
-    await db.execute('DELETE FROM world_state_snapshots WHERE story_id = ? AND branch_id IS NULL', [
-      storyId,
-    ])
-    await db.execute('DELETE FROM story_entries WHERE story_id = ? AND branch_id IS NULL', [
-      storyId,
+  async clearStoryEntries(storyId: string, checkpointIds: string[] = []): Promise<void> {
+    await this.transaction([
+      {
+        sql: 'DELETE FROM chapters WHERE story_id = ? AND branch_id IS NULL',
+        params: [storyId],
+      },
+      ...deleteInStatements('checkpoints', 'id', checkpointIds),
+      {
+        sql: 'DELETE FROM world_state_snapshots WHERE story_id = ? AND branch_id IS NULL',
+        params: [storyId],
+      },
+      {
+        sql: 'DELETE FROM world_state_changes WHERE story_id = ? AND branch_id IS NULL',
+        params: [storyId],
+      },
+      {
+        sql: 'DELETE FROM story_entries WHERE story_id = ? AND branch_id IS NULL',
+        params: [storyId],
+      },
     ])
   }
 
@@ -796,7 +1040,7 @@ class DatabaseService {
   /**
    * Bulk-insert story entries in batched multi-row INSERTs.
    * Reduces IPC round-trips from O(n) to O(n/BATCH_SIZE).
-   * 17 parameters per row × BATCH_SIZE 50 = 850 params/batch,
+   * 16 parameters per row × BATCH_SIZE 50 = 800 params/batch,
    * safely under SQLite's 999-variable limit.
    * All entries share a single createdAt timestamp.
    */
@@ -808,7 +1052,7 @@ class DatabaseService {
 
     for (let batchStart = 0; batchStart < entries.length; batchStart += BATCH_SIZE) {
       const batch = entries.slice(batchStart, batchStart + BATCH_SIZE)
-      const valuePlaceholders = batch.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').join(',')
+      const valuePlaceholders = batch.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').join(',')
       const values: unknown[] = []
 
       for (const entry of batch) {
@@ -826,7 +1070,6 @@ class DatabaseService {
           entry.translatedContent || null,
           entry.translationLanguage || null,
           entry.originalInput || null,
-          entry.worldStateDelta ? JSON.stringify(entry.worldStateDelta) : null,
           entry.suggestedActions || null,
           entry.cardGameState ? JSON.stringify(entry.cardGameState) : null,
           entry.cardRuling ? JSON.stringify(entry.cardRuling) : null,
@@ -834,21 +1077,11 @@ class DatabaseService {
       }
 
       await db.execute(
-        `INSERT INTO story_entries (id, story_id, type, content, parent_id, position, created_at, metadata, branch_id, reasoning, translated_content, translation_language, original_input, world_state_delta, suggested_actions, card_game_state, card_ruling)
+        `INSERT INTO story_entries (id, story_id, type, content, parent_id, position, created_at, metadata, branch_id, reasoning, translated_content, translation_language, original_input, suggested_actions, card_game_state, card_ruling)
          VALUES ${valuePlaceholders}`,
         values,
       )
     }
-  }
-
-  /**
-   * Delete multiple story entries by ID.
-   */
-  async deleteStoryEntries(ids: string[]): Promise<void> {
-    if (ids.length === 0) return
-    const db = await this.getDb()
-    const placeholders = ids.map(() => '?').join(',')
-    await db.execute(`DELETE FROM story_entries WHERE id IN (${placeholders})`, ids)
   }
 
   // Character operations
@@ -873,10 +1106,9 @@ class DatabaseService {
     return results.map(this.mapCharacter)
   }
 
-  async addCharacter(character: Character): Promise<void> {
-    const db = await this.getDb()
-    await db.execute(
-      `INSERT INTO characters (id, story_id, name, description, relationship, traits, visual_descriptors, portrait, status, metadata, branch_id, overrides_id, deleted, translated_name, translated_description, translated_relationship, translated_traits, translated_visual_descriptors, translation_language, npc_state)
+  addCharacterStatement(character: Character, replace = false): DbStatement {
+    return statement(
+      `INSERT ${replace ? 'OR REPLACE ' : ''}INTO characters (id, story_id, name, description, relationship, traits, visual_descriptors, portrait, status, metadata, branch_id, overrides_id, deleted, translated_name, translated_description, translated_relationship, translated_traits, translated_visual_descriptors, translation_language, npc_state)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         character.id,
@@ -884,7 +1116,7 @@ class DatabaseService {
         character.name,
         character.description,
         character.relationship,
-        JSON.stringify(character.traits),
+        JSON.stringify(uniqueTerms(character.traits)),
         JSON.stringify(character.visualDescriptors || {}),
         character.portrait || null,
         character.status,
@@ -895,7 +1127,9 @@ class DatabaseService {
         character.translatedName || null,
         character.translatedDescription || null,
         character.translatedRelationship || null,
-        character.translatedTraits ? JSON.stringify(character.translatedTraits) : null,
+        Array.isArray(character.translatedTraits)
+          ? JSON.stringify(uniqueTerms(character.translatedTraits))
+          : null,
         character.translatedVisualDescriptors
           ? JSON.stringify(character.translatedVisualDescriptors)
           : null,
@@ -905,8 +1139,11 @@ class DatabaseService {
     )
   }
 
-  async updateCharacter(id: string, updates: Partial<Character>): Promise<void> {
-    const db = await this.getDb()
+  async addCharacter(character: Character): Promise<void> {
+    await this.runStatement(this.addCharacterStatement(character))
+  }
+
+  updateCharacterStatement(id: string, updates: Partial<Character>): DbStatement | null {
     const setClauses: string[] = []
     const values: any[] = []
 
@@ -924,7 +1161,7 @@ class DatabaseService {
     }
     if (updates.traits !== undefined) {
       setClauses.push('traits = ?')
-      values.push(JSON.stringify(updates.traits))
+      values.push(JSON.stringify(uniqueTerms(updates.traits)))
     }
     if (updates.visualDescriptors !== undefined) {
       setClauses.push('visual_descriptors = ?')
@@ -957,7 +1194,11 @@ class DatabaseService {
     }
     if (updates.translatedTraits !== undefined) {
       setClauses.push('translated_traits = ?')
-      values.push(updates.translatedTraits ? JSON.stringify(updates.translatedTraits) : null)
+      values.push(
+        Array.isArray(updates.translatedTraits)
+          ? JSON.stringify(uniqueTerms(updates.translatedTraits))
+          : null,
+      )
     }
     if (updates.translatedVisualDescriptors !== undefined) {
       setClauses.push('translated_visual_descriptors = ?')
@@ -976,14 +1217,21 @@ class DatabaseService {
       values.push(updates.npcState ? JSON.stringify(updates.npcState) : null)
     }
 
-    if (setClauses.length === 0) return
+    if (setClauses.length === 0) return null
     values.push(id)
-    await db.execute(`UPDATE characters SET ${setClauses.join(', ')} WHERE id = ?`, values)
+    return statement(`UPDATE characters SET ${setClauses.join(', ')} WHERE id = ?`, values)
+  }
+
+  async updateCharacter(id: string, updates: Partial<Character>): Promise<void> {
+    await this.runStatement(this.updateCharacterStatement(id, updates))
+  }
+
+  deleteCharacterStatement(id: string): DbStatement {
+    return statement('DELETE FROM characters WHERE id = ?', [id])
   }
 
   async deleteCharacter(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('DELETE FROM characters WHERE id = ?', [id])
+    await this.runStatement(this.deleteCharacterStatement(id))
   }
 
   // Location operations
@@ -1008,10 +1256,9 @@ class DatabaseService {
     return results.map(this.mapLocation)
   }
 
-  async addLocation(location: Location): Promise<void> {
-    const db = await this.getDb()
-    await db.execute(
-      `INSERT INTO locations (id, story_id, name, description, visited, current, connections, metadata, branch_id, overrides_id, deleted, translated_name, translated_description, translation_language)
+  addLocationStatement(location: Location, replace = false): DbStatement {
+    return statement(
+      `INSERT ${replace ? 'OR REPLACE ' : ''}INTO locations (id, story_id, name, description, visited, current, connections, metadata, branch_id, overrides_id, deleted, translated_name, translated_description, translation_language)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         location.id,
@@ -1032,14 +1279,24 @@ class DatabaseService {
     )
   }
 
-  async setCurrentLocation(storyId: string, locationId: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('UPDATE locations SET current = 0 WHERE story_id = ?', [storyId])
-    await db.execute('UPDATE locations SET current = 1, visited = 1 WHERE id = ?', [locationId])
+  async addLocation(location: Location): Promise<void> {
+    await this.runStatement(this.addLocationStatement(location))
   }
 
-  async updateLocation(id: string, updates: Partial<Location>): Promise<void> {
-    const db = await this.getDb()
+  setCurrentLocationStatements(storyId: string, locationId: string): DbStatement[] {
+    return [
+      statement('UPDATE locations SET current = 0 WHERE story_id = ?', [storyId]),
+      statement('UPDATE locations SET current = 1, visited = 1 WHERE id = ?', [locationId]),
+    ]
+  }
+
+  async setCurrentLocation(storyId: string, locationId: string): Promise<void> {
+    for (const write of this.setCurrentLocationStatements(storyId, locationId)) {
+      await this.runStatement(write)
+    }
+  }
+
+  updateLocationStatement(id: string, updates: Partial<Location>): DbStatement | null {
     const setClauses: string[] = []
     const values: any[] = []
 
@@ -1081,14 +1338,21 @@ class DatabaseService {
       values.push(updates.translationLanguage || null)
     }
 
-    if (setClauses.length === 0) return
+    if (setClauses.length === 0) return null
     values.push(id)
-    await db.execute(`UPDATE locations SET ${setClauses.join(', ')} WHERE id = ?`, values)
+    return statement(`UPDATE locations SET ${setClauses.join(', ')} WHERE id = ?`, values)
+  }
+
+  async updateLocation(id: string, updates: Partial<Location>): Promise<void> {
+    await this.runStatement(this.updateLocationStatement(id, updates))
+  }
+
+  deleteLocationStatement(id: string): DbStatement {
+    return statement('DELETE FROM locations WHERE id = ?', [id])
   }
 
   async deleteLocation(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('DELETE FROM locations WHERE id = ?', [id])
+    await this.runStatement(this.deleteLocationStatement(id))
   }
 
   // Item operations
@@ -1113,10 +1377,9 @@ class DatabaseService {
     return results.map(this.mapItem)
   }
 
-  async addItem(item: Item): Promise<void> {
-    const db = await this.getDb()
-    await db.execute(
-      `INSERT INTO items (id, story_id, name, description, quantity, equipped, location, metadata, branch_id, overrides_id, deleted)
+  addItemStatement(item: Item, replace = false): DbStatement {
+    return statement(
+      `INSERT ${replace ? 'OR REPLACE ' : ''}INTO items (id, story_id, name, description, quantity, equipped, location, metadata, branch_id, overrides_id, deleted)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         item.id,
@@ -1134,8 +1397,11 @@ class DatabaseService {
     )
   }
 
-  async updateItem(id: string, updates: Partial<Item>): Promise<void> {
-    const db = await this.getDb()
+  async addItem(item: Item): Promise<void> {
+    await this.runStatement(this.addItemStatement(item))
+  }
+
+  updateItemStatement(id: string, updates: Partial<Item>): DbStatement | null {
     const setClauses: string[] = []
     const values: any[] = []
 
@@ -1177,18 +1443,24 @@ class DatabaseService {
       values.push(updates.translationLanguage || null)
     }
 
-    if (setClauses.length === 0) return
+    if (setClauses.length === 0) return null
     values.push(id)
-    await db.execute(`UPDATE items SET ${setClauses.join(', ')} WHERE id = ?`, values)
+    return statement(`UPDATE items SET ${setClauses.join(', ')} WHERE id = ?`, values)
+  }
+
+  async updateItem(id: string, updates: Partial<Item>): Promise<void> {
+    await this.runStatement(this.updateItemStatement(id, updates))
+  }
+
+  deleteItemStatement(id: string): DbStatement {
+    return statement('DELETE FROM items WHERE id = ?', [id])
   }
 
   async deleteItem(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('DELETE FROM items WHERE id = ?', [id])
+    await this.runStatement(this.deleteItemStatement(id))
   }
 
-  async updateStoryBeat(id: string, updates: Partial<StoryBeat>): Promise<void> {
-    const db = await this.getDb()
+  updateStoryBeatStatement(id: string, updates: Partial<StoryBeat>): DbStatement | null {
     const setClauses: string[] = []
     const values: any[] = []
 
@@ -1234,9 +1506,13 @@ class DatabaseService {
       values.push(updates.translationLanguage || null)
     }
 
-    if (setClauses.length === 0) return
+    if (setClauses.length === 0) return null
     values.push(id)
-    await db.execute(`UPDATE story_beats SET ${setClauses.join(', ')} WHERE id = ?`, values)
+    return statement(`UPDATE story_beats SET ${setClauses.join(', ')} WHERE id = ?`, values)
+  }
+
+  async updateStoryBeat(id: string, updates: Partial<StoryBeat>): Promise<void> {
+    await this.runStatement(this.updateStoryBeatStatement(id, updates))
   }
 
   // Story beats operations
@@ -1263,10 +1539,9 @@ class DatabaseService {
     return results.map(this.mapStoryBeat)
   }
 
-  async addStoryBeat(beat: StoryBeat): Promise<void> {
-    const db = await this.getDb()
-    await db.execute(
-      `INSERT INTO story_beats (id, story_id, title, description, type, status, triggered_at, resolved_at, metadata, branch_id, overrides_id, deleted)
+  addStoryBeatStatement(beat: StoryBeat, replace = false): DbStatement {
+    return statement(
+      `INSERT ${replace ? 'OR REPLACE ' : ''}INTO story_beats (id, story_id, title, description, type, status, triggered_at, resolved_at, metadata, branch_id, overrides_id, deleted)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         beat.id,
@@ -1285,9 +1560,16 @@ class DatabaseService {
     )
   }
 
+  async addStoryBeat(beat: StoryBeat): Promise<void> {
+    await this.runStatement(this.addStoryBeatStatement(beat))
+  }
+
+  deleteStoryBeatStatement(id: string): DbStatement {
+    return statement('DELETE FROM story_beats WHERE id = ?', [id])
+  }
+
   async deleteStoryBeat(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('DELETE FROM story_beats WHERE id = ?', [id])
+    await this.runStatement(this.deleteStoryBeatStatement(id))
   }
 
   // Chapter operations
@@ -1331,9 +1613,9 @@ class DatabaseService {
     return (result[0]?.maxNum ?? 0) + 1
   }
 
-  async addChapter(chapter: Chapter): Promise<void> {
-    const db = await this.getDb()
-    await db.execute(
+  /** `mark: false` leaves its mark to the caller, as an import placing the file's does. */
+  async addChapter(chapter: Chapter, opts: { mark?: boolean } = {}): Promise<void> {
+    const insert = statement(
       `INSERT INTO chapters (
         id, story_id, number, title, start_entry_id, end_entry_id, entry_count,
         summary, start_time, end_time, keywords, characters, locations, plot_threads, emotional_tone,
@@ -1359,6 +1641,19 @@ class DatabaseService {
         chapter.createdAt,
       ],
     )
+    const scope = { storyId: chapter.storyId, branchId: chapter.branchId || null }
+    await this.insertMarked(
+      insert,
+      opts.mark === false
+        ? null
+        : markRecord({ ...scope, entryId: chapter.endEntryId }, 'chapter', chapter.id),
+    )
+  }
+
+  /** An insert and, unless `mark` is null, the mark placing it in the write order, together. */
+  private async insertMarked(insert: DbStatement, mark: WorldStateMark | null): Promise<void> {
+    if (!mark) return this.runStatement(insert)
+    await this.transaction([insert, this.worldStateMarkStatement(mark)])
   }
 
   async updateChapter(id: string, updates: Partial<Chapter>): Promise<void> {
@@ -1408,16 +1703,34 @@ class DatabaseService {
     await db.execute(`UPDATE chapters SET ${setClauses.join(', ')} WHERE id = ?`, values)
   }
 
+  deleteChapterStatement(id: string): DbStatement {
+    return statement('DELETE FROM chapters WHERE id = ?', [id])
+  }
+
   async deleteChapter(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('DELETE FROM chapters WHERE id = ?', [id])
+    await this.runStatement(this.deleteChapterStatement(id))
   }
 
   // Checkpoint operations
+
+  /**
+   * A checkpoint is owned by the branch of the entry it is anchored to, which lives in
+   * `story_entries`, not on the checkpoint row. The join must be a LEFT one: an inner join
+   * silently drops a checkpoint whose entry is gone, and those are exactly the orphans the
+   * landmark list has to surface.
+   */
+  private static readonly CHECKPOINT_SELECT = `
+    SELECT c.id, c.story_id, c.name, c.last_entry_id, c.last_entry_preview, c.entry_count,
+           c.characters_snapshot, c.locations_snapshot, c.items_snapshot, c.story_beats_snapshot,
+           c.chapters_snapshot, c.time_tracker_snapshot, c.lorebook_entries_snapshot,
+           c.created_at, e.branch_id AS anchor_branch_id, e.id IS NOT NULL AS anchored
+    FROM checkpoints c
+    LEFT JOIN story_entries e ON e.id = c.last_entry_id`
+
   async getCheckpoints(storyId: string): Promise<Checkpoint[]> {
     const db = await this.getDb()
     const results = await db.select<any[]>(
-      'SELECT * FROM checkpoints WHERE story_id = ? ORDER BY created_at DESC',
+      `${DatabaseService.CHECKPOINT_SELECT} WHERE c.story_id = ? ORDER BY c.created_at DESC`,
       [storyId],
     )
     return results.map(this.mapCheckpoint)
@@ -1425,13 +1738,31 @@ class DatabaseService {
 
   async getCheckpoint(id: string): Promise<Checkpoint | null> {
     const db = await this.getDb()
-    const results = await db.select<any[]>('SELECT * FROM checkpoints WHERE id = ?', [id])
+    const results = await db.select<any[]>(`${DatabaseService.CHECKPOINT_SELECT} WHERE c.id = ?`, [
+      id,
+    ])
     return results.length > 0 ? this.mapCheckpoint(results[0]) : null
   }
 
-  async createCheckpoint(checkpoint: Checkpoint): Promise<void> {
+  /** The whole row, snapshots included — for export, sync and backup, never for the store. */
+  async getCheckpointRecords(storyId: string): Promise<CheckpointRecord[]> {
     const db = await this.getDb()
-    await db.execute(
+    const results = await db.select<any[]>(
+      'SELECT * FROM checkpoints WHERE story_id = ? ORDER BY created_at DESC',
+      [storyId],
+    )
+    return results.map(this.mapCheckpointRecord)
+  }
+
+  /**
+   * `mark` places a checkpoint of the live state in the write order, on the branch whose state it
+   * holds. One rebuilt from the records gets none: it holds no state the records lack.
+   */
+  async createCheckpoint(
+    checkpoint: CheckpointRecord,
+    mark?: { branchId: string | null },
+  ): Promise<void> {
+    const insert = statement(
       `INSERT INTO checkpoints (
         id, story_id, name, last_entry_id, last_entry_preview, entry_count,
         entries_snapshot, characters_snapshot, locations_snapshot,
@@ -1458,108 +1789,186 @@ class DatabaseService {
         checkpoint.createdAt,
       ],
     )
+    const scope = { storyId: checkpoint.storyId, entryId: checkpoint.lastEntryId }
+    await this.insertMarked(
+      insert,
+      mark ? markRecord({ ...scope, branchId: mark.branchId }, 'checkpoint', checkpoint.id) : null,
+    )
+  }
+
+  async renameCheckpoint(id: string, name: string): Promise<void> {
+    const db = await this.getDb()
+    await db.execute('UPDATE checkpoints SET name = ? WHERE id = ?', [name, id])
   }
 
   async deleteCheckpoint(id: string): Promise<void> {
     const db = await this.getDb()
-    await db.execute('DELETE FROM checkpoints WHERE id = ?', [id])
+    const result = await db.execute(
+      `DELETE FROM checkpoints
+       WHERE id = ?
+         AND NOT EXISTS (SELECT 1 FROM branches WHERE checkpoint_id = ?)`,
+      [id, id],
+    )
+    if ((result.rowsAffected ?? 0) !== 1) {
+      throw new Error(
+        'Checkpoint could not be deleted because it does not exist or was used to create a branch',
+      )
+    }
   }
 
-  /**
-   * @deprecated This method is no longer used. Checkpoint restoration has been
-   * replaced with branching to prevent data loss issues. Use createBranchFromCheckpoint
-   * in the story store instead.
-   */
-  async restoreCheckpoint(checkpoint: Checkpoint, branchId: string | null): Promise<void> {
+  // ===== World State Change Records =====
+
+  /** Appends a row; `seq` continues the story's write order inside the same statement. */
+  private worldStateRowStatement(storyId: string, row: unknown[]): DbStatement {
+    return statement(
+      `INSERT INTO world_state_changes (${RECORD_COLUMNS.join(', ')}, seq)
+       VALUES (${RECORD_COLUMNS.map(() => '?').join(', ')},
+         (SELECT COALESCE(MAX(seq), 0) + 1 FROM world_state_changes WHERE story_id = ?))`,
+      [...row, storyId],
+    )
+  }
+
+  worldStateRecordStatement(record: WorldStateRecord): DbStatement {
+    return this.worldStateRowStatement(record.storyId, recordToRow(record))
+  }
+
+  worldStateMarkStatement(mark: WorldStateMark): DbStatement {
+    return this.worldStateRowStatement(mark.storyId, markToRow(mark))
+  }
+
+  /** Removes rows from the history by id, as when a live revert invalidates them. */
+  deleteWorldStateRecordsStatements(ids: string[]): DbStatement[] {
+    return deleteInStatements('world_state_changes', 'id', ids)
+  }
+
+  deleteWorldStateSnapshotsStatements(ids: string[]): DbStatement[] {
+    return deleteInStatements('world_state_snapshots', 'id', ids)
+  }
+
+  /** Records written on the given branches, in write order. */
+  async getWorldStateRecords(
+    storyId: string,
+    branchIds: (string | null)[],
+    kinds?: WorldStateRecord['kind'][],
+    /** Only records on entries at or after this position, on any branch. */
+    fromPosition?: number,
+    /** Only records written after this one. */
+    afterSeq?: number,
+  ): Promise<WorldStateRecord[]> {
     const db = await this.getDb()
-    const storyId = checkpoint.storyId
-
-    const branchClause = branchId === null ? 'branch_id IS NULL' : 'branch_id = ?'
-    const branchParams = branchId === null ? [] : [branchId]
-
-    // Delete current state
-    await db.execute(`DELETE FROM story_entries WHERE story_id = ? AND ${branchClause}`, [
-      storyId,
-      ...branchParams,
-    ])
-    await db.execute(`DELETE FROM characters WHERE story_id = ? AND ${branchClause}`, [
-      storyId,
-      ...branchParams,
-    ])
-    await db.execute(`DELETE FROM locations WHERE story_id = ? AND ${branchClause}`, [
-      storyId,
-      ...branchParams,
-    ])
-    await db.execute(`DELETE FROM items WHERE story_id = ? AND ${branchClause}`, [
-      storyId,
-      ...branchParams,
-    ])
-    await db.execute(`DELETE FROM story_beats WHERE story_id = ? AND ${branchClause}`, [
-      storyId,
-      ...branchParams,
-    ])
-    await db.execute(`DELETE FROM chapters WHERE story_id = ? AND ${branchClause}`, [
-      storyId,
-      ...branchParams,
-    ])
-    // Also delete lorebook entries if we have a snapshot to restore
-    if (checkpoint.lorebookEntriesSnapshot !== undefined) {
-      await db.execute(`DELETE FROM entries WHERE story_id = ? AND ${branchClause}`, [
+    const branches = branchClause(branchIds)
+    if (!branches) return []
+    const kindClause = kinds ? ` AND kind IN (${kinds.map(() => '?').join(', ')})` : ''
+    const positionClause =
+      fromPosition === undefined
+        ? ''
+        : ' AND entry_id IN (SELECT id FROM story_entries WHERE story_id = ? AND position >= ?)'
+    const seqClause = afterSeq === undefined ? '' : ' AND seq > ?'
+    const rows = await db.select<Record<string, unknown>[]>(
+      `SELECT * FROM world_state_changes WHERE story_id = ? AND kind <> 'mark'
+       AND ${branches.sql}${kindClause}${positionClause}${seqClause}
+       ORDER BY seq ASC`,
+      [
         storyId,
-        ...branchParams,
-      ])
-    }
+        ...branches.params,
+        ...(kinds ?? []),
+        ...(fromPosition === undefined ? [] : [storyId, fromPosition]),
+        ...(afterSeq === undefined ? [] : [afterSeq]),
+      ],
+    )
+    return rows.map(rowToRecord)
+  }
 
-    const matchesBranch = (entryBranchId: string | null | undefined) =>
-      (entryBranchId ?? null) === branchId
+  async getWorldStateRecordsForStory(storyId: string): Promise<WorldStateRecord[]> {
+    const db = await this.getDb()
+    const rows = await db.select<Record<string, unknown>[]>(
+      "SELECT * FROM world_state_changes WHERE story_id = ? AND kind <> 'mark' ORDER BY seq ASC",
+      [storyId],
+    )
+    return rows.map(rowToRecord)
+  }
 
-    // Restore entries
-    for (const entry of checkpoint.entriesSnapshot.filter((e) => matchesBranch(e.branchId))) {
-      await this.addStoryEntry(entry)
-    }
+  /** The marks on the given branches, in write order. */
+  async getWorldStateMarks(
+    storyId: string,
+    branchIds: (string | null)[],
+  ): Promise<WorldStateMark[]> {
+    const db = await this.getDb()
+    const branches = branchClause(branchIds)
+    if (!branches) return []
+    const rows = await db.select<Record<string, unknown>[]>(
+      `SELECT * FROM world_state_changes WHERE story_id = ? AND kind = 'mark'
+       AND ${branches.sql} ORDER BY seq ASC`,
+      [storyId, ...branches.params],
+    )
+    return rows.map(rowToMark)
+  }
 
-    // Restore characters
-    for (const character of checkpoint.charactersSnapshot.filter((c) =>
-      matchesBranch(c.branchId),
-    )) {
-      await this.addCharacter(character)
-    }
+  async getWorldStateMarksForStory(storyId: string): Promise<WorldStateMark[]> {
+    const db = await this.getDb()
+    const rows = await db.select<Record<string, unknown>[]>(
+      "SELECT * FROM world_state_changes WHERE story_id = ? AND kind = 'mark' ORDER BY seq ASC",
+      [storyId],
+    )
+    return rows.map(rowToMark)
+  }
 
-    // Restore locations
-    for (const location of checkpoint.locationsSnapshot.filter((l) => matchesBranch(l.branchId))) {
-      await this.addLocation(location)
-    }
+  /** Branches of any story with a record written at or after `since`. */
+  async getBranchesRecordedSince(
+    since: number,
+  ): Promise<{ storyId: string; branchId: string | null }[]> {
+    const db = await this.getDb()
+    const rows = await db.select<{ story_id: string; branch_id: string | null }[]>(
+      "SELECT DISTINCT story_id, branch_id FROM world_state_changes WHERE created_at >= ? AND kind <> 'mark'",
+      [since],
+    )
+    return rows.map((r) => ({ storyId: r.story_id, branchId: r.branch_id ?? null }))
+  }
 
-    // Restore items
-    for (const item of checkpoint.itemsSnapshot.filter((i) => matchesBranch(i.branchId))) {
-      await this.addItem(item)
-    }
+  /** When each snapshot of a branch was taken, without loading its contents. */
+  async getWorldStateSnapshotTimes(
+    storyId: string,
+    branchId: string | null,
+  ): Promise<
+    { id: string; entryId: string; entryPosition: number; createdAt: number; complete: boolean }[]
+  > {
+    const db = await this.getDb()
+    // `complete`: it holds the lorebook too, which a snapshot from the old build lacks.
+    const columns =
+      'id, entry_id, entry_position, created_at, (lorebook_entries_snapshot IS NOT NULL) AS complete'
+    const rows = await db.select<
+      {
+        id: string
+        entry_id: string
+        entry_position: number
+        created_at: number
+        complete: number
+      }[]
+    >(
+      branchId === null
+        ? `SELECT ${columns} FROM world_state_snapshots WHERE story_id = ? AND branch_id IS NULL`
+        : `SELECT ${columns} FROM world_state_snapshots WHERE story_id = ? AND branch_id = ?`,
+      branchId === null ? [storyId] : [storyId, branchId],
+    )
+    return rows.map((r) => ({
+      id: r.id,
+      entryId: r.entry_id,
+      entryPosition: r.entry_position,
+      createdAt: r.created_at,
+      complete: Boolean(r.complete),
+    }))
+  }
 
-    // Restore story beats
-    for (const beat of checkpoint.storyBeatsSnapshot.filter((b) => matchesBranch(b.branchId))) {
-      await this.addStoryBeat(beat)
-    }
-
-    // Restore chapters
-    for (const chapter of checkpoint.chaptersSnapshot.filter((ch) => matchesBranch(ch.branchId))) {
-      await this.addChapter(chapter)
-    }
-
-    // Restore lorebook entries (if snapshot exists - for backwards compatibility)
-    if (checkpoint.lorebookEntriesSnapshot) {
-      for (const entry of checkpoint.lorebookEntriesSnapshot.filter((e) =>
-        matchesBranch(e.branchId),
-      )) {
-        await this.addEntry(entry)
-      }
-    }
+  async getWorldStateSnapshot(id: string): Promise<WorldStateSnapshot | null> {
+    const db = await this.getDb()
+    const rows = await db.select<any[]>('SELECT * FROM world_state_snapshots WHERE id = ?', [id])
+    return rows.length > 0 ? this.mapWorldStateSnapshot(rows[0]) : null
   }
 
   // ===== World State Snapshots (Phase 1) =====
 
   async createWorldStateSnapshot(snapshot: WorldStateSnapshot): Promise<void> {
-    const db = await this.getDb()
-    await db.execute(
+    const insert = statement(
       `INSERT INTO world_state_snapshots (
         id, story_id, branch_id, entry_id, entry_position,
         characters_snapshot, locations_snapshot, items_snapshot,
@@ -1581,6 +1990,12 @@ class DatabaseService {
         snapshot.createdAt,
       ],
     )
+    const scope = {
+      storyId: snapshot.storyId,
+      branchId: snapshot.branchId ?? null,
+      entryId: snapshot.entryId,
+    }
+    await this.insertMarked(insert, markRecord(scope, 'snapshot', snapshot.id))
   }
 
   async getWorldStateSnapshots(
@@ -1618,17 +2033,10 @@ class DatabaseService {
     position: number,
   ): Promise<void> {
     const db = await this.getDb()
-    if (branchId === null) {
-      await db.execute(
-        'DELETE FROM world_state_snapshots WHERE story_id = ? AND branch_id IS NULL AND entry_position > ?',
-        [storyId, position],
-      )
-    } else {
-      await db.execute(
-        'DELETE FROM world_state_snapshots WHERE story_id = ? AND branch_id = ? AND entry_position > ?',
-        [storyId, branchId, position],
-      )
-    }
+    await db.execute(
+      'DELETE FROM world_state_snapshots WHERE story_id = ? AND branch_id IS ? AND entry_position > ?',
+      [storyId, branchId, position],
+    )
   }
 
   async deleteWorldStateSnapshotsForBranch(branchId: string): Promise<void> {
@@ -1643,11 +2051,9 @@ class DatabaseService {
 
   /**
    * Restore story state from a retry backup.
-   * Similar to restoreCheckpoint but designed for the "retry last message" feature.
    * Does NOT touch chapters or lorebook entries (those are more permanent).
    */
   async restoreRetryBackup(
-    entryIdsToDelete: string[],
     storyId: string,
     branchId: string | null,
     characters: Character[],
@@ -1657,11 +2063,7 @@ class DatabaseService {
   ): Promise<void> {
     const db = await this.getDb()
 
-    // Delete current state (except chapters and lorebook entries which are more permanent)
-    // Note: embedded_images will be cascade-deleted when story_entries are deleted
-    if (entryIdsToDelete.length > 0) {
-      await this.deleteStoryEntries(entryIdsToDelete)
-    }
+    // The entries are already gone; chapters and lorebook entries are left as they are.
     // Branch-aware delete: only remove world state for the current branch
     const branchFilter = branchId === null ? 'AND branch_id IS NULL' : 'AND branch_id = ?'
     const branchParams = branchId === null ? [storyId] : [storyId, branchId]
@@ -1670,25 +2072,28 @@ class DatabaseService {
     await db.execute(`DELETE FROM items WHERE story_id = ? ${branchFilter}`, branchParams)
     await db.execute(`DELETE FROM story_beats WHERE story_id = ? ${branchFilter}`, branchParams)
 
-    // Restore entries not necessary as we are only deleting redundant entries since backup
+    // The insert covers exactly what the delete covered — see the retry-backup bullet under
+    // Data Model in docs/architecture/overview.md for what a wider one destroys.
+    const ownedByBranch = <T extends { branchId: string | null }>(rows: T[]): T[] =>
+      rows.filter((row) => (row.branchId ?? null) === branchId)
 
     // Restore characters
-    for (const character of characters) {
+    for (const character of ownedByBranch(characters)) {
       await this.addCharacter(character)
     }
 
     // Restore locations
-    for (const location of locations) {
+    for (const location of ownedByBranch(locations)) {
       await this.addLocation(location)
     }
 
     // Restore items
-    for (const item of items) {
+    for (const item of ownedByBranch(items)) {
       await this.addItem(item)
     }
 
     // Restore story beats
-    for (const beat of storyBeats) {
+    for (const beat of ownedByBranch(storyBeats)) {
       await this.addStoryBeat(beat)
     }
 
@@ -1753,29 +2158,35 @@ class DatabaseService {
     await db.execute(`UPDATE branches SET ${setClauses.join(', ')} WHERE id = ?`, values)
   }
 
+  /** Delete a branch, its checkpoints, and all branch-owned data atomically. */
   async deleteBranch(id: string): Promise<void> {
-    const db = await this.getDb()
-    // Delete story entries belonging to this branch
-    await db.execute('DELETE FROM story_entries WHERE branch_id = ?', [id])
-    // Delete chapters belonging to this branch
-    await db.execute('DELETE FROM chapters WHERE branch_id = ?', [id])
-    // Delete world state items belonging to this branch
-    await db.execute('DELETE FROM characters WHERE branch_id = ?', [id])
-    await db.execute('DELETE FROM locations WHERE branch_id = ?', [id])
-    await db.execute('DELETE FROM items WHERE branch_id = ?', [id])
-    await db.execute('DELETE FROM story_beats WHERE branch_id = ?', [id])
-    await db.execute('DELETE FROM entries WHERE branch_id = ?', [id])
-    // Delete the branch itself
-    await db.execute('DELETE FROM branches WHERE id = ?', [id])
+    await this.transaction([
+      // The branch owns a checkpoint when it owns the entry that checkpoint is anchored to, so
+      // this has to read the entries it goes on to delete, and has to run before that delete.
+      {
+        sql: `DELETE FROM checkpoints WHERE id IN (
+                SELECT c.id FROM checkpoints c
+                JOIN story_entries e ON e.id = c.last_entry_id
+                WHERE e.branch_id = ?)`,
+        params: [id],
+      },
+      // Chapters reference story entries, so remove them before their branch's entries.
+      { sql: 'DELETE FROM chapters WHERE branch_id = ?', params: [id] },
+      // A record can sit on an inherited entry, which the entry cascade does not reach.
+      { sql: 'DELETE FROM world_state_changes WHERE branch_id = ?', params: [id] },
+      { sql: 'DELETE FROM story_entries WHERE branch_id = ?', params: [id] },
+      { sql: 'DELETE FROM characters WHERE branch_id = ?', params: [id] },
+      { sql: 'DELETE FROM locations WHERE branch_id = ?', params: [id] },
+      { sql: 'DELETE FROM items WHERE branch_id = ?', params: [id] },
+      { sql: 'DELETE FROM story_beats WHERE branch_id = ?', params: [id] },
+      { sql: 'DELETE FROM entries WHERE branch_id = ?', params: [id] },
+      { sql: 'DELETE FROM branches WHERE id = ?', params: [id] },
+    ])
   }
 
   async setStoryCurrentBranch(storyId: string, branchId: string | null): Promise<void> {
     const db = await this.getDb()
-    await db.execute('UPDATE stories SET current_branch_id = ?, updated_at = ? WHERE id = ?', [
-      branchId,
-      Date.now(),
-      storyId,
-    ])
+    await db.execute('UPDATE stories SET current_branch_id = ? WHERE id = ?', [branchId, storyId])
   }
 
   private mapBranch(row: any): Branch {
@@ -2008,29 +2419,52 @@ class DatabaseService {
    * Mark an entity as deleted (tombstone) on a COW branch.
    * The entity must already be owned by the branch (via cowEnsure*).
    */
+  markCharacterDeletedStatement(id: string): DbStatement {
+    return statement('UPDATE characters SET deleted = 1 WHERE id = ?', [id])
+  }
+
   async markCharacterDeleted(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('UPDATE characters SET deleted = 1 WHERE id = ?', [id])
+    await this.runStatement(this.markCharacterDeletedStatement(id))
+  }
+
+  markLocationDeletedStatement(id: string): DbStatement {
+    return statement('UPDATE locations SET deleted = 1 WHERE id = ?', [id])
   }
 
   async markLocationDeleted(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('UPDATE locations SET deleted = 1 WHERE id = ?', [id])
+    await this.runStatement(this.markLocationDeletedStatement(id))
+  }
+
+  markItemDeletedStatement(id: string): DbStatement {
+    return statement('UPDATE items SET deleted = 1 WHERE id = ?', [id])
   }
 
   async markItemDeleted(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('UPDATE items SET deleted = 1 WHERE id = ?', [id])
+    await this.runStatement(this.markItemDeletedStatement(id))
+  }
+
+  markStoryBeatDeletedStatement(id: string): DbStatement {
+    return statement('UPDATE story_beats SET deleted = 1 WHERE id = ?', [id])
   }
 
   async markStoryBeatDeleted(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('UPDATE story_beats SET deleted = 1 WHERE id = ?', [id])
+    await this.runStatement(this.markStoryBeatDeletedStatement(id))
+  }
+
+  markEntryDeletedStatement(id: string): DbStatement {
+    return statement('UPDATE entries SET deleted = 1 WHERE id = ?', [id])
+  }
+
+  /** Clears a tombstone and nothing else, so columns no record holds survive a revert. */
+  clearTombstoneStatement(
+    table: 'characters' | 'locations' | 'items' | 'story_beats' | 'entries',
+    id: string,
+  ): DbStatement {
+    return statement(`UPDATE ${table} SET deleted = 0 WHERE id = ?`, [id])
   }
 
   async markEntryDeleted(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('UPDATE entries SET deleted = 1 WHERE id = ?', [id])
+    await this.runStatement(this.markEntryDeletedStatement(id))
   }
 
   /**
@@ -2056,6 +2490,7 @@ class DatabaseService {
           AND IFNULL(o.traits,'') = IFNULL(orig.traits,'')
           AND IFNULL(o.status,'') = IFNULL(orig.status,'')
           AND IFNULL(o.metadata,'') = IFNULL(orig.metadata,'')
+          AND o.npc_state IS orig.npc_state
           AND IFNULL(o.visual_descriptors,'') = IFNULL(orig.visual_descriptors,'')
           AND IFNULL(o.portrait,'') = IFNULL(orig.portrait,'')
       )`,
@@ -2150,7 +2585,7 @@ class DatabaseService {
       name: row.name,
       type: row.type,
       description: row.description || '',
-      aliases: row.aliases ? JSON.parse(row.aliases) : [],
+      aliases: row.aliases ? uniqueTerms(JSON.parse(row.aliases)) : [],
     }))
   }
 
@@ -2169,14 +2604,34 @@ class DatabaseService {
     // pool, so BEGIN/COMMIT across separate execute() calls is unsafe (different
     // pool connections). A single multi-row INSERT is atomically guaranteed by
     // SQLite itself. Modern SQLite (3.32+, bundled with sqlx) supports up to
-    // 32,766 bind variables — at 21 params/row that's ~1,560 entries, well beyond
+    // 32,766 bind variables — at 18 params/row that's ~1,820 entries, well beyond
     // any realistic lorebook size.
-    const valuePlaceholders = entries
-      .map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-      .join(',')
+    const columns = [
+      'id',
+      'story_id',
+      'name',
+      'type',
+      'description',
+      'hidden_info',
+      'aliases',
+      'state',
+      'adventure_state',
+      'creative_state',
+      'injection',
+      'created_by',
+      'created_at',
+      'updated_at',
+      'lore_management_blacklisted',
+      'branch_id',
+      'overrides_id',
+      'deleted',
+    ]
+    const rowPlaceholder = `(${columns.map(() => '?').join(',')})`
+    const valuePlaceholders = entries.map(() => rowPlaceholder).join(',')
     const values: unknown[] = []
 
     for (const entry of entries) {
+      const { aliases, injection } = withUniqueEntryTerms(entry)
       values.push(
         entry.id,
         entry.storyId,
@@ -2184,14 +2639,11 @@ class DatabaseService {
         entry.type,
         entry.description,
         entry.hiddenInfo,
-        JSON.stringify(entry.aliases),
+        JSON.stringify(aliases),
         JSON.stringify(entry.state),
         entry.adventureState ? JSON.stringify(entry.adventureState) : null,
         entry.creativeState ? JSON.stringify(entry.creativeState) : null,
-        JSON.stringify(entry.injection),
-        entry.firstMentioned,
-        entry.lastMentioned,
-        entry.mentionCount,
+        JSON.stringify(injection),
         entry.createdBy,
         entry.createdAt,
         entry.updatedAt,
@@ -2203,25 +2655,19 @@ class DatabaseService {
     }
 
     await db.execute(
-      `INSERT INTO entries (
-        id, story_id, name, type, description, hidden_info, aliases,
-        state, adventure_state, creative_state, injection,
-        first_mentioned, last_mentioned, mention_count, created_by,
-        created_at, updated_at, lore_management_blacklisted, branch_id, overrides_id, deleted
-      ) VALUES ${valuePlaceholders}`,
+      `INSERT INTO entries (${columns.join(', ')}) VALUES ${valuePlaceholders}`,
       values,
     )
   }
 
-  async addEntry(entry: Entry): Promise<void> {
-    const db = await this.getDb()
-    await db.execute(
-      `INSERT INTO entries (
+  addEntryStatement(entry: Entry, replace = false): DbStatement {
+    const { aliases, injection } = withUniqueEntryTerms(entry)
+    return statement(
+      `INSERT ${replace ? 'OR REPLACE ' : ''}INTO entries (
         id, story_id, name, type, description, hidden_info, aliases,
-        state, adventure_state, creative_state, injection,
-        first_mentioned, last_mentioned, mention_count, created_by,
+        state, adventure_state, creative_state, injection, created_by,
         created_at, updated_at, lore_management_blacklisted, branch_id, overrides_id, deleted
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         entry.id,
         entry.storyId,
@@ -2229,14 +2675,11 @@ class DatabaseService {
         entry.type,
         entry.description,
         entry.hiddenInfo,
-        JSON.stringify(entry.aliases),
+        JSON.stringify(aliases),
         JSON.stringify(entry.state),
         entry.adventureState ? JSON.stringify(entry.adventureState) : null,
         entry.creativeState ? JSON.stringify(entry.creativeState) : null,
-        JSON.stringify(entry.injection),
-        entry.firstMentioned,
-        entry.lastMentioned,
-        entry.mentionCount,
+        JSON.stringify(injection),
         entry.createdBy,
         entry.createdAt,
         entry.updatedAt,
@@ -2248,8 +2691,12 @@ class DatabaseService {
     )
   }
 
-  async updateEntry(id: string, updates: Partial<Entry>): Promise<void> {
-    const db = await this.getDb()
+  async addEntry(entry: Entry): Promise<void> {
+    await this.runStatement(this.addEntryStatement(entry))
+  }
+
+  updateEntryStatement(id: string, updates: Partial<Entry>): DbStatement {
+    const { aliases, injection } = withUniqueEntryTerms(updates)
     const setClauses: string[] = ['updated_at = ?']
     const values: any[] = [Date.now()]
 
@@ -2269,9 +2716,9 @@ class DatabaseService {
       setClauses.push('hidden_info = ?')
       values.push(updates.hiddenInfo)
     }
-    if (updates.aliases !== undefined) {
+    if (aliases !== undefined) {
       setClauses.push('aliases = ?')
-      values.push(JSON.stringify(updates.aliases))
+      values.push(JSON.stringify(aliases))
     }
     if (updates.state !== undefined) {
       setClauses.push('state = ?')
@@ -2285,21 +2732,9 @@ class DatabaseService {
       setClauses.push('creative_state = ?')
       values.push(updates.creativeState ? JSON.stringify(updates.creativeState) : null)
     }
-    if (updates.injection !== undefined) {
+    if (injection !== undefined) {
       setClauses.push('injection = ?')
-      values.push(JSON.stringify(updates.injection))
-    }
-    if (updates.firstMentioned !== undefined) {
-      setClauses.push('first_mentioned = ?')
-      values.push(updates.firstMentioned)
-    }
-    if (updates.lastMentioned !== undefined) {
-      setClauses.push('last_mentioned = ?')
-      values.push(updates.lastMentioned)
-    }
-    if (updates.mentionCount !== undefined) {
-      setClauses.push('mention_count = ?')
-      values.push(updates.mentionCount)
+      values.push(JSON.stringify(injection))
     }
     if (updates.loreManagementBlacklisted !== undefined) {
       setClauses.push('lore_management_blacklisted = ?')
@@ -2307,12 +2742,19 @@ class DatabaseService {
     }
 
     values.push(id)
-    await db.execute(`UPDATE entries SET ${setClauses.join(', ')} WHERE id = ?`, values)
+    return statement(`UPDATE entries SET ${setClauses.join(', ')} WHERE id = ?`, values)
+  }
+
+  async updateEntry(id: string, updates: Partial<Entry>): Promise<void> {
+    await this.runStatement(this.updateEntryStatement(id, updates))
+  }
+
+  deleteEntryStatement(id: string): DbStatement {
+    return statement('DELETE FROM entries WHERE id = ?', [id])
   }
 
   async deleteEntry(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('DELETE FROM entries WHERE id = ?', [id])
+    await this.runStatement(this.deleteEntryStatement(id))
   }
 
   async mergeEntries(entryIds: string[], mergedEntry: Entry): Promise<void> {
@@ -2365,6 +2807,22 @@ class DatabaseService {
       [storyId],
     )
     return results.map((r) => r.id)
+  }
+
+  /**
+   * The `<pic>` tags of an entry that already have a record, and nothing else.
+   *
+   * The question is only "which of these tags is already covered", so it does not go
+   * through `getEmbeddedImagesForEntry`: that reads `*`, and the base64 of every image in
+   * the entry is what `getEmbeddedImageMetaForStory` below exists to keep off the bridge.
+   */
+  async getEmbeddedImageSourceTextsForEntry(entryId: string): Promise<string[]> {
+    const db = await this.getDb()
+    const results = await db.select<{ source_text: string | null }[]>(
+      'SELECT source_text FROM embedded_images WHERE entry_id = ?',
+      [entryId],
+    )
+    return results.map((r) => r.source_text ?? '').filter(Boolean)
   }
 
   /**
@@ -2466,6 +2924,37 @@ class DatabaseService {
     await db.execute(`UPDATE embedded_images SET ${setClauses.join(', ')} WHERE id = ?`, values)
   }
 
+  /** Marks a row that has not finished as failed. False when it had already finished. */
+  async cancelEmbeddedImage(id: string): Promise<boolean> {
+    const db = await this.getDb()
+    const result = await db.execute(
+      `UPDATE embedded_images SET ${SETTLE_UNFINISHED_IMAGE}
+       WHERE id = ? AND ${IN_PROGRESS_IMAGES}`,
+      ['Cancelled', id],
+    )
+    return (result.rowsAffected ?? 0) > 0
+  }
+
+  /** Settles a row whose generation failed. A row holding pixels keeps them and reads `complete`. */
+  async failEmbeddedImage(id: string, errorMessage: string): Promise<void> {
+    const db = await this.getDb()
+    await db.execute(`UPDATE embedded_images SET ${SETTLE_UNFINISHED_IMAGE} WHERE id = ?`, [
+      errorMessage,
+      id,
+    ])
+  }
+
+  /** Settles every row a closed app left unfinished. Run once per launch, before any generation. */
+  async failInterruptedEmbeddedImages(): Promise<number> {
+    const db = await this.getDb()
+    const result = await db.execute(
+      `UPDATE embedded_images SET ${SETTLE_UNFINISHED_IMAGE}
+       WHERE ${IN_PROGRESS_IMAGES}`,
+      ['Interrupted'],
+    )
+    return result.rowsAffected ?? 0
+  }
+
   async deleteEmbeddedImage(id: string): Promise<void> {
     const db = await this.getDb()
     await db.execute('DELETE FROM embedded_images WHERE id = ?', [id])
@@ -2480,6 +2969,48 @@ class DatabaseService {
    * Delete rows by id in a single query (chunked to stay under SQLite's variable limit),
    * instead of one round-trip per id. `column`/`table` are internal literals, never user input.
    */
+  /**
+   * Remove entries together with the rows that point at them, atomically. Half of this applied
+   * leaves a chapter or a checkpoint referencing an entry that is gone - the first makes the
+   * next delete fail on the foreign key, the second yields a branch with a dangling fork point.
+   */
+  async deleteEntriesWithDependents({
+    entryIds,
+    chapterIds = [],
+    checkpointIds = [],
+    recordsTo,
+  }: {
+    entryIds: string[]
+    chapterIds?: string[]
+    checkpointIds?: string[]
+    /**
+     * The entry the deleted entries' changes and breaks move to, their effects staying live, with
+     * a header that marks a gap or a converted one: it is the only record of the gap, or of the
+     * changes being the classifier's alone. Other headers go with their entry. Without it, every
+     * record goes.
+     */
+    recordsTo?: string
+  }): Promise<void> {
+    const moves = recordsTo
+      ? chunkedStatements(entryIds, (slice, list) => [
+          statement(
+            `UPDATE world_state_changes SET entry_id = ?
+             WHERE (kind IN ('change', 'break') OR (kind = 'header' AND continuous = 0))
+               AND entry_id IN (${list})`,
+            [recordsTo, ...slice],
+          ),
+        ])
+      : []
+    await this.transaction([
+      ...moves,
+      // Chapters first: `start_entry_id` and `end_entry_id` are foreign keys to story_entries.
+      ...deleteInStatements('chapters', 'id', chapterIds),
+      ...deleteInStatements('checkpoints', 'id', checkpointIds),
+      ...deleteInStatements('embedded_images', 'entry_id', entryIds),
+      ...deleteInStatements('story_entries', 'id', entryIds),
+    ])
+  }
+
   private async deleteByIds(table: string, ids: string[], column = 'id'): Promise<void> {
     if (ids.length === 0) return
     const db = await this.getDb()
@@ -2515,8 +3046,8 @@ class DatabaseService {
     await this.deleteByIds('chapters', ids)
   }
 
-  async deleteEmbeddedImagesForEntries(entryIds: string[]): Promise<void> {
-    await this.deleteByIds('embedded_images', entryIds, 'entry_id')
+  async deleteCheckpoints(ids: string[]): Promise<void> {
+    await this.deleteByIds('checkpoints', ids)
   }
 
   /**
@@ -2669,7 +3200,7 @@ class DatabaseService {
       mode: row.mode || 'adventure',
       createdAt: row.created_at,
       updatedAt: row.updated_at,
-      settings: row.settings ? JSON.parse(row.settings) : null,
+      settings: row.settings ? readStorySettings(JSON.parse(row.settings)) : null,
       memoryConfig: row.memory_config ? JSON.parse(row.memory_config) : null,
       retryState,
       styleReviewState: row.style_review_state ? JSON.parse(row.style_review_state) : null,
@@ -2695,8 +3226,6 @@ class DatabaseService {
       translatedContent: row.translated_content || null,
       translationLanguage: row.translation_language || null,
       originalInput: row.original_input || null,
-      // Phase 1: World state delta
-      worldStateDelta: row.world_state_delta ? JSON.parse(row.world_state_delta) : null,
       // Persisted action suggestions for time-travel
       suggestedActions: row.suggested_actions || null,
       cardGameState: row.card_game_state ? JSON.parse(row.card_game_state) : null,
@@ -2709,6 +3238,14 @@ class DatabaseService {
     const rawTranslatedDescriptors = row.translated_visual_descriptors
       ? JSON.parse(row.translated_visual_descriptors)
       : null
+    // A translation stored as one "Face: …, Hair: …" string is read back by category.
+    const translatedDescriptors =
+      typeof rawTranslatedDescriptors === 'string'
+        ? stringToDescriptors(rawTranslatedDescriptors)
+        : rawTranslatedDescriptors
+          ? migrateVisualDescriptors(rawTranslatedDescriptors)
+          : {}
+    const rawTranslatedTraits = row.translated_traits ? JSON.parse(row.translated_traits) : null
 
     return {
       id: row.id,
@@ -2716,7 +3253,7 @@ class DatabaseService {
       name: row.name,
       description: row.description,
       relationship: row.relationship,
-      traits: row.traits ? JSON.parse(row.traits) : [],
+      traits: row.traits ? uniqueTerms(JSON.parse(row.traits)) : [],
       visualDescriptors: migrateVisualDescriptors(rawDescriptors),
       portrait: row.portrait || null,
       status: row.status,
@@ -2729,10 +3266,11 @@ class DatabaseService {
       translatedName: row.translated_name || null,
       translatedDescription: row.translated_description || null,
       translatedRelationship: row.translated_relationship || null,
-      translatedTraits: row.translated_traits ? JSON.parse(row.translated_traits) : null,
-      translatedVisualDescriptors: rawTranslatedDescriptors
-        ? migrateVisualDescriptors(rawTranslatedDescriptors)
+      translatedTraits: Array.isArray(rawTranslatedTraits)
+        ? uniqueTerms(rawTranslatedTraits)
         : null,
+      translatedVisualDescriptors:
+        Object.keys(translatedDescriptors).length > 0 ? translatedDescriptors : null,
       translationLanguage: row.translation_language || null,
     }
   }
@@ -2822,13 +3360,27 @@ class DatabaseService {
 
   private mapCheckpoint(row: any): Checkpoint {
     return {
+      ...DatabaseService.mapCheckpointBase(row),
+      branchId: row.anchor_branch_id ?? null,
+      anchored: Boolean(row.anchored),
+    }
+  }
+
+  private mapCheckpointRecord(row: any): CheckpointRecord {
+    return {
+      ...DatabaseService.mapCheckpointBase(row),
+      entriesSnapshot: row.entries_snapshot ? JSON.parse(row.entries_snapshot) : [],
+    }
+  }
+
+  private static mapCheckpointBase(row: any) {
+    return {
       id: row.id,
       storyId: row.story_id,
       name: row.name,
       lastEntryId: row.last_entry_id,
       lastEntryPreview: row.last_entry_preview,
       entryCount: row.entry_count,
-      entriesSnapshot: row.entries_snapshot ? JSON.parse(row.entries_snapshot) : [],
       charactersSnapshot: row.characters_snapshot ? JSON.parse(row.characters_snapshot) : [],
       locationsSnapshot: row.locations_snapshot ? JSON.parse(row.locations_snapshot) : [],
       itemsSnapshot: row.items_snapshot ? JSON.parse(row.items_snapshot) : [],
@@ -2871,16 +3423,11 @@ class DatabaseService {
       type: row.type,
       description: row.description || '',
       hiddenInfo: row.hidden_info,
-      aliases: row.aliases ? JSON.parse(row.aliases) : [],
+      aliases: row.aliases ? uniqueTerms(JSON.parse(row.aliases)) : [],
       state: row.state ? JSON.parse(row.state) : { type: row.type },
       adventureState: row.adventure_state ? JSON.parse(row.adventure_state) : null,
       creativeState: row.creative_state ? JSON.parse(row.creative_state) : null,
-      injection: row.injection
-        ? JSON.parse(row.injection)
-        : { mode: 'keyword', keywords: [], priority: 0 },
-      firstMentioned: row.first_mentioned,
-      lastMentioned: row.last_mentioned,
-      mentionCount: row.mention_count ?? 0,
+      injection: parseInjection(row.injection),
       createdBy: row.created_by || 'user',
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -2920,7 +3467,7 @@ class DatabaseService {
         character.id,
         character.name,
         character.description,
-        JSON.stringify(character.traits),
+        JSON.stringify(uniqueTerms(character.traits)),
         JSON.stringify(character.visualDescriptors),
         character.portrait,
         JSON.stringify(character.tags),
@@ -2949,7 +3496,7 @@ class DatabaseService {
     }
     if (updates.traits !== undefined) {
       setClauses.push('traits = ?')
-      values.push(JSON.stringify(updates.traits))
+      values.push(JSON.stringify(uniqueTerms(updates.traits)))
     }
     if (updates.visualDescriptors !== undefined) {
       setClauses.push('visual_descriptors = ?')
@@ -3000,7 +3547,7 @@ class DatabaseService {
       id: row.id,
       name: row.name,
       description: row.description,
-      traits: row.traits ? JSON.parse(row.traits) : [],
+      traits: row.traits ? uniqueTerms(JSON.parse(row.traits)) : [],
       visualDescriptors: migrateVisualDescriptors(rawDescriptors),
       portrait: row.portrait,
       tags: row.tags ? JSON.parse(row.tags) : [],
@@ -3041,7 +3588,7 @@ class DatabaseService {
         lorebook.id,
         lorebook.name,
         lorebook.description,
-        JSON.stringify(lorebook.entries),
+        JSON.stringify(lorebook.entries.map(withUniqueVaultEntryTerms)),
         JSON.stringify(lorebook.tags),
         lorebook.favorite ? 1 : 0,
         lorebook.source,
@@ -3069,7 +3616,7 @@ class DatabaseService {
     }
     if (updates.entries !== undefined) {
       setClauses.push('entries = ?')
-      values.push(JSON.stringify(updates.entries))
+      values.push(JSON.stringify(updates.entries.map(withUniqueVaultEntryTerms)))
     }
     if (updates.tags !== undefined) {
       setClauses.push('tags = ?')
@@ -3110,7 +3657,7 @@ class DatabaseService {
       id: row.id,
       name: row.name,
       description: row.description,
-      entries: row.entries ? JSON.parse(row.entries) : [],
+      entries: parseVaultEntries(row.entries),
       tags: row.tags ? JSON.parse(row.tags) : [],
       favorite: row.favorite === 1,
       source: row.source || 'import',
@@ -3143,9 +3690,9 @@ class DatabaseService {
     await db.execute(
       `INSERT INTO scenario_vault (
         id, name, description, setting_seed, npcs, primary_character_name,
-        first_message, alternate_greetings, tags, favorite, source,
+        first_message, alternate_greetings, starting_time, tags, favorite, source,
         original_filename, metadata, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         scenario.id,
         scenario.name,
@@ -3155,6 +3702,7 @@ class DatabaseService {
         scenario.primaryCharacterName,
         scenario.firstMessage,
         JSON.stringify(scenario.alternateGreetings),
+        scenario.startingTime ? JSON.stringify(scenario.startingTime) : null,
         JSON.stringify(scenario.tags),
         scenario.favorite ? 1 : 0,
         scenario.source,
@@ -3198,6 +3746,10 @@ class DatabaseService {
     if (updates.alternateGreetings !== undefined) {
       setClauses.push('alternate_greetings = ?')
       values.push(JSON.stringify(updates.alternateGreetings))
+    }
+    if (updates.startingTime !== undefined) {
+      setClauses.push('starting_time = ?')
+      values.push(updates.startingTime ? JSON.stringify(updates.startingTime) : null)
     }
     if (updates.tags !== undefined) {
       setClauses.push('tags = ?')
@@ -3612,6 +4164,38 @@ class DatabaseService {
     await db.execute('DELETE FROM preset_packs WHERE id = ? AND is_default = 0', [id])
   }
 
+  /**
+   * Replace a pack's templates and variables with a file's, atomically.
+   *
+   * The pack row is updated rather than replaced, so stories keep their `pack_id` and the
+   * runtime variable definitions their entities are keyed to stay where they are. The name
+   * is the user's and is left alone; the file supplies description and author.
+   *
+   * Half of this landing is a pack that is part its old self and part the file's, which
+   * every story bound to it would then narrate from.
+   */
+  async replacePackContents(
+    packId: string,
+    packData: PackExport,
+    hashes: Map<string, string>,
+  ): Promise<void> {
+    await this.transaction(packContentStatements(packId, packData, hashes))
+  }
+
+  /**
+   * Return a pack's templates to the text the app ships, atomically.
+   *
+   * A partially applied refresh would leave the user unable to tell which of their edits
+   * survived, so the batch either lands or does not.
+   */
+  async refreshPackTemplatesToShipped(
+    packId: string,
+    rows: { templateId: string; content: string; contentHash: string }[],
+  ): Promise<void> {
+    if (rows.length === 0) return
+    await this.transaction(shippedTemplateStatements({ packId, rows, now: Date.now() }))
+  }
+
   async canDeletePack(packId: string): Promise<boolean> {
     const db = await this.getDb()
     // Cannot delete default pack
@@ -3625,6 +4209,168 @@ class DatabaseService {
     return results[0].count === 0
   }
 
+  /** A pack's contents and metadata as one batch of statements, keeping its id. */
+  async packSyncStatements(packId: string, packData: PackExport): Promise<SqlBatchStatement[]> {
+    return [
+      ...packContentStatements(packId, packData, await packTemplateHashes(packData)),
+      {
+        sql: 'UPDATE preset_packs SET name = ?, description = ?, author = ? WHERE id = ?',
+        params: [packData.name, packData.description ?? null, packData.author ?? null, packId],
+      },
+    ]
+  }
+
+  /** Names and times only: a section's rows can hold every portrait in the vault. */
+  async getSyncListing(section: SyncSection, id?: string): Promise<SyncListingRow[]> {
+    const db = await this.getDb()
+    const { table, name, author, where } = SYNC_LISTINGS[section]
+    const conditions = [...(where ? [where] : []), ...(id ? ['id = ?'] : [])]
+    const rows = await db.select<
+      { id: string; name: string; author: string | null; updated_at: number }[]
+    >(
+      `SELECT id, ${name} AS name, ${author} AS author, updated_at FROM ${table}
+       ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}`,
+      id ? [id] : [],
+    )
+    return rows.map((r) => ({
+      localId: r.id,
+      name: r.name,
+      author: r.author,
+      updatedAt: r.updated_at,
+    }))
+  }
+
+  async getSyncSelf(): Promise<SyncPeer> {
+    const db = await this.getDb()
+    const rows = await db.select<{ device_id: string; name: string }[]>(
+      'SELECT device_id, name FROM sync_device WHERE is_self = 1',
+    )
+    return { deviceId: rows[0].device_id, name: rows[0].name }
+  }
+
+  async setSyncDeviceName(name: string): Promise<void> {
+    const db = await this.getDb()
+    await db.execute('UPDATE sync_device SET name = ? WHERE is_self = 1', [name])
+  }
+
+  async getSyncRecords(entityType: SyncEntityType): Promise<Map<string, SyncRecord>> {
+    const db = await this.getDb()
+    const rows = await db.select<SyncRecordRow[]>(
+      `SELECT i.local_id, i.sync_id, v.device_id, v.counter, v.last_synced_at
+       FROM sync_identity i LEFT JOIN sync_vector v ON v.sync_id = i.sync_id
+       WHERE i.entity_type = ?`,
+      [entityType],
+    )
+    return mapSyncRecords(rows)
+  }
+
+  async getSyncRecord(entityType: SyncEntityType, localId: string): Promise<SyncRecord | null> {
+    const db = await this.getDb()
+    const rows = await db.select<SyncRecordRow[]>(
+      `SELECT i.local_id, i.sync_id, v.device_id, v.counter, v.last_synced_at
+       FROM sync_identity i LEFT JOIN sync_vector v ON v.sync_id = i.sync_id
+       WHERE i.entity_type = ? AND i.local_id = ?`,
+      [entityType, localId],
+    )
+    return mapSyncRecords(rows).get(localId) ?? null
+  }
+
+  async findSyncedLocalId(entityType: SyncEntityType, syncId: string): Promise<string | null> {
+    const db = await this.getDb()
+    const rows = await db.select<{ local_id: string }[]>(
+      'SELECT local_id FROM sync_identity WHERE entity_type = ? AND sync_id = ?',
+      [entityType, syncId],
+    )
+    return rows[0]?.local_id ?? null
+  }
+
+  async getSyncVector(syncId: string): Promise<SyncVector> {
+    const db = await this.getDb()
+    const rows = await db.select<{ device_id: string; counter: number }[]>(
+      'SELECT device_id, counter FROM sync_vector WHERE sync_id = ?',
+      [syncId],
+    )
+    return Object.fromEntries(rows.map((r) => [r.device_id, r.counter]))
+  }
+
+  /**
+   * Favourite state stays out: it belongs to the device. `metadataPatch` is merged into the stored
+   * metadata, so keys only this device holds stay, and a null removes a key.
+   */
+  vaultCharacterReplaceStatement(
+    c: VaultCharacter,
+    metadataPatch: Record<string, unknown>,
+  ): SqlBatchStatement {
+    return {
+      sql: `UPDATE character_vault SET name = ?, description = ?, traits = ?,
+              visual_descriptors = ?, portrait = ?, tags = ?,
+              metadata = json_patch(COALESCE(metadata, '{}'), ?)
+            WHERE id = ?`,
+      params: [
+        c.name,
+        c.description,
+        JSON.stringify(uniqueTerms(c.traits)),
+        JSON.stringify(c.visualDescriptors),
+        c.portrait,
+        JSON.stringify(c.tags),
+        JSON.stringify(metadataPatch),
+        c.id,
+      ],
+    }
+  }
+
+  vaultLorebookReplaceStatement(
+    l: VaultLorebook,
+    metadataPatch: Record<string, unknown>,
+  ): SqlBatchStatement {
+    return {
+      sql: `UPDATE lorebook_vault SET name = ?, description = ?, entries = ?, tags = ?,
+              metadata = json_patch(COALESCE(metadata, '{}'), ?)
+            WHERE id = ?`,
+      params: [
+        l.name,
+        l.description,
+        JSON.stringify(l.entries.map(withUniqueVaultEntryTerms)),
+        JSON.stringify(l.tags),
+        JSON.stringify(metadataPatch),
+        l.id,
+      ],
+    }
+  }
+
+  vaultScenarioReplaceStatement(
+    s: VaultScenario,
+    metadataPatch: Record<string, unknown>,
+  ): SqlBatchStatement {
+    return {
+      sql: `UPDATE scenario_vault SET name = ?, description = ?, setting_seed = ?, npcs = ?,
+              primary_character_name = ?, first_message = ?, alternate_greetings = ?,
+              starting_time = ?, tags = ?, metadata = json_patch(COALESCE(metadata, '{}'), ?)
+            WHERE id = ?`,
+      params: [
+        s.name,
+        s.description,
+        s.settingSeed,
+        JSON.stringify(s.npcs),
+        s.primaryCharacterName,
+        s.firstMessage,
+        JSON.stringify(s.alternateGreetings),
+        s.startingTime ? JSON.stringify(s.startingTime) : null,
+        JSON.stringify(s.tags),
+        JSON.stringify(metadataPatch),
+        s.id,
+      ],
+    }
+  }
+
+  /** The time an item changed on the device it came from. */
+  syncedTimeStatement(section: SyncSection, id: string, updatedAt: number): SqlBatchStatement {
+    return {
+      sql: `UPDATE ${SYNC_LISTINGS[section].table} SET updated_at = ? WHERE id = ?`,
+      params: [updatedAt, id],
+    }
+  }
+
   async getPackUsageCount(packId: string): Promise<number> {
     const db = await this.getDb()
     const results = await db.select<any[]>(
@@ -3632,6 +4378,15 @@ class DatabaseService {
       [packId],
     )
     return results[0].count
+  }
+
+  async getPackStoryTitles(packId: string): Promise<string[]> {
+    const db = await this.getDb()
+    const rows = await db.select<{ title: string }[]>(
+      'SELECT title FROM stories WHERE pack_id = ? ORDER BY title COLLATE NOCASE',
+      [packId],
+    )
+    return rows.map((row) => row.title)
   }
 
   // ===== Pack Template Operations =====
@@ -3654,7 +4409,25 @@ class DatabaseService {
     return results.length > 0 ? this.mapPackTemplate(results[0]) : null
   }
 
-  async setPackTemplateContent(packId: string, templateId: string, content: string): Promise<void> {
+  /**
+   * Write a pack template.
+   *
+   * `isBaseline` marks a write that comes from the code baseline -- seeding a pack,
+   * backfilling a newly added template, refreshing the default pack, or resetting one to
+   * default -- as opposed to a user's edit in the template editor.
+   *
+   * The distinction is what stops the refresh on startup from reverting the user's work:
+   * `baseline_hash` moves only on a baseline write, so a row whose content no longer hashes
+   * to it has been edited by hand and must be left alone. Passing this wrongly is a silent
+   * data-loss bug in one direction and a permanently stale template in the other, which is
+   * why it is required rather than defaulted.
+   */
+  async setPackTemplateContent(
+    packId: string,
+    templateId: string,
+    content: string,
+    isBaseline: boolean,
+  ): Promise<void> {
     const db = await this.getDb()
     const now = Date.now()
     const contentHash = await hashContent(content)
@@ -3662,15 +4435,25 @@ class DatabaseService {
     // Need to preserve original created_at if exists
     const existing = await this.getPackTemplate(packId, templateId)
     const createdAt = existing ? existing.createdAt : now
+
+    // A user edit keeps the baseline it was edited *from*, so the two hashes diverge and
+    // the startup refresh leaves the row alone.
+    //
+    // When there is no such row -- the editor saving a template the pack never had -- there
+    // is no baseline to keep, and recording the edit's own hash as one would mark it
+    // untouched and hand it straight back to the refresh to overwrite. The empty string is
+    // a hash nothing produces, so the row reads as edited, which is exactly what it is.
+    const baselineHash = isBaseline ? contentHash : (existing?.baselineHash ?? '')
     await db.execute(
-      `INSERT OR REPLACE INTO pack_templates (id, pack_id, template_id, content, content_hash, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO pack_templates (id, pack_id, template_id, content, content_hash, baseline_hash, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         existing?.id ?? crypto.randomUUID(),
         packId,
         templateId,
         content,
         contentHash,
+        baselineHash,
         createdAt,
         now,
       ],
@@ -3683,6 +4466,107 @@ class DatabaseService {
       packId,
       templateId,
     ])
+  }
+
+  // ===== Kept-Separate Operations =====
+
+  /**
+   * The main branch as `kept_separate` stores it.
+   *
+   * `branch_id` is part of the primary key and SQLite does not enforce a key over NULL, so
+   * a nullable column made `INSERT OR IGNORE` append a row per repeated dismissal.
+   */
+  private keptSeparateBranch(branchId: string | null): string {
+    return branchId ?? ''
+  }
+
+  /**
+   * Pairs the user has declared to be different subjects, as `pool:pair_key` strings.
+   *
+   * See `services/duplicates` for the key's shape and why it is a name pair rather than
+   * a pair of ids.
+   */
+  async getKeptSeparate(storyId: string, branchId: string | null): Promise<Set<string>> {
+    const db = await this.getDb()
+    const rows = await db.select<{ pool: string; pair_key: string }[]>(
+      `SELECT pool, pair_key FROM kept_separate WHERE story_id = ? AND branch_id = ?`,
+      [storyId, this.keptSeparateBranch(branchId)],
+    )
+    return new Set(rows.map((r) => `${r.pool}:${r.pair_key}`))
+  }
+
+  async addKeptSeparate(
+    storyId: string,
+    branchId: string | null,
+    pool: string,
+    pairKeys: string[],
+  ): Promise<void> {
+    if (pairKeys.length === 0) return
+    const now = Date.now()
+    const branch = this.keptSeparateBranch(branchId)
+    // Chunked to keep each statement under SQLite's bound-parameter ceiling, then run as one
+    // transaction: a dismissal set that lands by halves leaves the rest back on the worklist.
+    const chunkSize = 100
+    const statements = []
+    for (let start = 0; start < pairKeys.length; start += chunkSize) {
+      const chunk = pairKeys.slice(start, start + chunkSize)
+      statements.push({
+        sql: `INSERT OR IGNORE INTO kept_separate (story_id, branch_id, pool, pair_key, created_at)
+         VALUES ${chunk.map(() => '(?, ?, ?, ?, ?)').join(', ')}`,
+        params: chunk.flatMap((pairKey) => [storyId, branch, pool, pairKey, now]),
+      })
+    }
+    await this.transaction(statements)
+  }
+
+  /** Forget every dismissal for a story branch, so the full worklist comes back. */
+  async clearKeptSeparate(storyId: string, branchId: string | null): Promise<void> {
+    const db = await this.getDb()
+    await db.execute(`DELETE FROM kept_separate WHERE story_id = ? AND branch_id = ?`, [
+      storyId,
+      this.keptSeparateBranch(branchId),
+    ])
+  }
+
+  // ===== Time Anchor Operations =====
+
+  async getTimeAnchors(storyId: string): Promise<TimeAnchor[]> {
+    const db = await this.getDb()
+    const rows = await db.select<
+      {
+        id: string
+        story_id: string
+        entry_id: string
+        asserted_time: string
+        note: string | null
+        created_at: number
+      }[]
+    >(`SELECT * FROM time_anchors WHERE story_id = ?`, [storyId])
+    return rows.map((row) => ({
+      id: row.id,
+      storyId: row.story_id,
+      entryId: row.entry_id,
+      assertedTime: JSON.parse(row.asserted_time) as TimeTracker,
+      note: row.note,
+      createdAt: row.created_at,
+    }))
+  }
+
+  /**
+   * Write an anchor, replacing any the entry already carries.
+   *
+   * Upsert rather than delete-then-insert: the unique constraint is on `entry_id`, and a
+   * second anchor on one entry would be a second assertion about the same fact.
+   */
+  async setTimeAnchor(anchor: TimeAnchor): Promise<void> {
+    const db = await this.getDb()
+    const { sql, params } = timeAnchorUpsert(anchor)
+    await db.execute(sql, params)
+  }
+
+  async deleteTimeAnchor(entryId: string): Promise<void> {
+    const db = await this.getDb()
+    await db.execute(`DELETE FROM time_anchors WHERE entry_id = ?`, [entryId])
   }
 
   // ===== Pack Variable Operations =====
@@ -3923,9 +4807,108 @@ class DatabaseService {
     )
   }
 
-  async deleteRuntimeVariable(id: string): Promise<void> {
-    const db = await this.getDb()
-    await db.execute('DELETE FROM pack_runtime_variables WHERE id = ?', [id])
+  /**
+   * The stories on a pack, as a subquery rather than a list of ids.
+   *
+   * Reading them first and then writing is a round trip the transaction cannot cover: a
+   * story assigned to the pack in between keeps a variable the pack no longer has.
+   */
+  private static readonly STORIES_ON_PACK = 'SELECT id FROM stories WHERE pack_id = ?'
+
+  /**
+   * The statements that take a runtime variable's values out of every entity that carries
+   * them, across the stories on this pack.
+   */
+  private clearRuntimeVarStatements(
+    packId: string,
+    defId: string,
+  ): { sql: string; params: unknown[] }[] {
+    const jsonPath = runtimeVarPath(defId)
+
+    return RUNTIME_VAR_ENTITY_TABLES.map((table) => ({
+      sql: `UPDATE ${table} SET metadata = json_remove(metadata, ?) WHERE story_id IN (${DatabaseService.STORIES_ON_PACK}) AND json_extract(metadata, ?) IS NOT NULL`,
+      params: [jsonPath, packId, jsonPath],
+    }))
+  }
+
+  /** The same, for a rename. */
+  private renameRuntimeVarStatements(
+    packId: string,
+    defId: string,
+    newVariableName: string,
+  ): { sql: string; params: unknown[] }[] {
+    const jsonPath = runtimeVarPath(defId)
+    const varNamePath = runtimeVarPath(defId, 'variableName')
+
+    return RUNTIME_VAR_ENTITY_TABLES.map((table) => ({
+      sql: `UPDATE ${table} SET metadata = json_set(metadata, ?, ?) WHERE story_id IN (${DatabaseService.STORIES_ON_PACK}) AND json_extract(metadata, ?) IS NOT NULL`,
+      params: [varNamePath, newVariableName, packId, jsonPath],
+    }))
+  }
+
+  /**
+   * Delete a runtime variable and the values entities hold for it, atomically.
+   *
+   * Half of this landing is a definition without its values or values without their
+   * definition, which the editor cannot show and the user cannot clean up.
+   */
+  async deleteRuntimeVariableEverywhere(packId: string, id: string): Promise<void> {
+    await this.transaction([
+      { sql: 'DELETE FROM pack_runtime_variables WHERE id = ?', params: [id] },
+      ...this.clearRuntimeVarStatements(packId, id),
+    ])
+  }
+
+  /** Rename a runtime variable and every stored copy of its name, atomically. */
+  async renameRuntimeVariableEverywhere(
+    packId: string,
+    id: string,
+    newVariableName: string,
+  ): Promise<void> {
+    await this.transaction([
+      {
+        sql: 'UPDATE pack_runtime_variables SET variable_name = ? WHERE id = ?',
+        params: [newVariableName, id],
+      },
+      ...this.renameRuntimeVarStatements(packId, id, newVariableName),
+    ])
+  }
+
+  /**
+   * Change a runtime variable's type, dropping the values typed under the old one.
+   *
+   * The constraints go with the type, so they are cleared in the same statement rather
+   * than left describing a range the new type has no use for.
+   */
+  async changeRuntimeVariableTypeEverywhere(
+    packId: string,
+    id: string,
+    variableType: RuntimeVariableType,
+  ): Promise<void> {
+    await this.transaction([
+      {
+        sql: 'UPDATE pack_runtime_variables SET variable_type = ?, default_value = NULL, min_value = NULL, max_value = NULL, enum_options = NULL WHERE id = ?',
+        params: [variableType, id],
+      },
+      ...this.clearRuntimeVarStatements(packId, id),
+    ])
+  }
+
+  /** Write two sort orders as one, so a reorder cannot leave both rows on the same slot. */
+  async swapRuntimeVariableOrder(
+    first: { id: string; sortOrder: number },
+    second: { id: string; sortOrder: number },
+  ): Promise<void> {
+    await this.transaction([
+      {
+        sql: 'UPDATE pack_runtime_variables SET sort_order = ? WHERE id = ?',
+        params: [first.sortOrder, first.id],
+      },
+      {
+        sql: 'UPDATE pack_runtime_variables SET sort_order = ? WHERE id = ?',
+        params: [second.sortOrder, second.id],
+      },
+    ])
   }
 
   // ===== Runtime Variable Entity Value Operations =====
@@ -3942,12 +4925,11 @@ class DatabaseService {
 
     const db = await this.getDb()
     const placeholders = storyIds.map(() => '?').join(', ')
-    const jsonPath = `$.runtimeVars.${defId}`
+    const jsonPath = runtimeVarPath(defId)
 
-    const tables = ['characters', 'locations', 'items', 'story_beats']
     let total = 0
 
-    for (const table of tables) {
+    for (const table of RUNTIME_VAR_ENTITY_TABLES) {
       const results = await db.select<any[]>(
         `SELECT COUNT(*) as cnt FROM ${table} WHERE story_id IN (${placeholders}) AND json_extract(metadata, ?) IS NOT NULL`,
         [...storyIds, jsonPath],
@@ -3956,45 +4938,6 @@ class DatabaseService {
     }
 
     return total
-  }
-
-  async clearRuntimeVarFromEntities(packId: string, defId: string): Promise<void> {
-    const storyIds = await this.getStoriesUsingPack(packId)
-    if (storyIds.length === 0) return
-
-    const db = await this.getDb()
-    const placeholders = storyIds.map(() => '?').join(', ')
-    const jsonPath = `$.runtimeVars.${defId}`
-
-    const tables = ['characters', 'locations', 'items', 'story_beats']
-    for (const table of tables) {
-      await db.execute(
-        `UPDATE ${table} SET metadata = json_remove(metadata, ?) WHERE story_id IN (${placeholders}) AND json_extract(metadata, ?) IS NOT NULL`,
-        [jsonPath, ...storyIds, jsonPath],
-      )
-    }
-  }
-
-  async renameRuntimeVarInEntities(
-    packId: string,
-    defId: string,
-    newVariableName: string,
-  ): Promise<void> {
-    const storyIds = await this.getStoriesUsingPack(packId)
-    if (storyIds.length === 0) return
-
-    const db = await this.getDb()
-    const placeholders = storyIds.map(() => '?').join(', ')
-    const jsonPath = `$.runtimeVars.${defId}`
-    const varNamePath = `$.runtimeVars.${defId}.variableName`
-
-    const tables = ['characters', 'locations', 'items', 'story_beats']
-    for (const table of tables) {
-      await db.execute(
-        `UPDATE ${table} SET metadata = json_set(metadata, ?, ?) WHERE story_id IN (${placeholders}) AND json_extract(metadata, ?) IS NOT NULL`,
-        [varNamePath, newVariableName, ...storyIds, jsonPath],
-      )
-    }
   }
 
   // ===== Story-Pack Assignment =====
@@ -4061,6 +5004,7 @@ class DatabaseService {
       primaryCharacterName: row.primary_character_name || '',
       firstMessage: row.first_message,
       alternateGreetings: row.alternate_greetings ? JSON.parse(row.alternate_greetings) : [],
+      startingTime: row.starting_time ? JSON.parse(row.starting_time) : null,
       tags: row.tags ? JSON.parse(row.tags) : [],
       favorite: row.favorite === 1,
       source: row.source || 'import',
@@ -4090,6 +5034,9 @@ class DatabaseService {
       templateId: row.template_id,
       content: row.content,
       contentHash: row.content_hash,
+      // Rows written before migration 036 have no baseline; treating their current content
+      // as the baseline is the reading that keeps whatever the user has.
+      baselineHash: row.baseline_hash ?? row.content_hash,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }

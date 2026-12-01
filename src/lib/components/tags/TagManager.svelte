@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { tagStore } from '$lib/stores/tags.svelte'
-  import type { VaultTag, VaultType } from '$lib/types'
-  import { Trash2, Edit2, Check, Plus } from 'lucide-svelte'
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
-  import { Tabs, TabsList, TabsTrigger } from '$lib/components/ui/tabs'
-  import { Input } from '$lib/components/ui/input'
-  import { Button } from '$lib/components/ui/button'
-  import { cn } from '$lib/utils/cn'
+  import { tagStore } from '#lib/stores/tags.svelte.ts'
+  import type { VaultTag, VaultType } from '#lib/types/index.ts'
+  import { Trash2, Edit2, Check, Plus } from '@lucide/svelte'
+  import * as ResponsiveModal from '#lib/components/ui/responsive-modal/index.ts'
+  import { Tabs, TabsList, TabsTrigger } from '#lib/components/ui/tabs/index.ts'
+  import { Input } from '#lib/components/ui/input/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { cn } from '#lib/utils/cn.ts'
   import { fade } from 'svelte/transition'
 
   interface Props {
@@ -136,7 +136,7 @@
                         class={`h-6 w-6 rounded-full bg-${editColor} ring-muted cursor-pointer ring-2`}
                       ></div>
                       <div
-                        class="bg-background absolute top-full left-0 z-10 mt-2 hidden w-48 flex-wrap gap-1 rounded-lg border p-2 shadow-xl group-hover:flex"
+                        class="bg-background can-hover:hidden absolute top-full left-0 z-10 mt-2 flex w-48 flex-wrap gap-1 rounded-lg border p-2 shadow-xl group-hover:flex"
                       >
                         {#each colors as color, i (color + i)}
                           <button
@@ -181,7 +181,7 @@
                   </div>
 
                   <div
-                    class="flex items-center gap-2 opacity-0 transition-opacity group-hover:opacity-100"
+                    class="can-hover:opacity-0 flex items-center gap-2 transition-opacity group-hover:opacity-100"
                   >
                     <Button
                       variant="ghost"

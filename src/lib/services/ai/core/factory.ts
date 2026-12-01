@@ -5,14 +5,14 @@
  * Services receive a service ID and resolve presets dynamically via settings.getServicePresetId().
  */
 
-import { settings } from '$lib/stores/settings.svelte'
+import { settings } from '#lib/stores/settings.svelte.ts'
 import { NarrativeService } from '../generation/NarrativeService'
 import { ClassifierService } from '../generation/ClassifierService'
 import { MemoryService } from '../generation/MemoryService'
 import { SuggestionsService } from '../generation/SuggestionsService'
 import { ActionChoicesService } from '../generation/ActionChoicesService'
 import { StyleReviewerService } from '../generation/StyleReviewerService'
-import { EntryInjector, type ContextConfig } from '../generation/EntryInjector'
+import { WorldStateInjector, type WorldStateInjectorConfig } from '../generation/WorldStateInjector'
 import { LoreManagementService } from '../lorebook/LoreManagementService'
 import { AgenticRetrievalService } from '../retrieval/AgenticRetrievalService'
 import { TimelineFillService } from '../retrieval/TimelineFillService'
@@ -45,7 +45,7 @@ export class ServiceFactory {
   createClassifierService(): ClassifierService {
     return new ClassifierService(
       'classifier',
-      settings.systemServicesSettings.classifier.chatHistoryTruncation ?? 100,
+      settings.systemServicesSettings.classifier.recentEntriesWindow,
     )
   }
 
@@ -74,14 +74,17 @@ export class ServiceFactory {
    * Create a style reviewer service instance.
    */
   createStyleReviewerService(): StyleReviewerService {
-    return new StyleReviewerService('styleReviewer')
+    return new StyleReviewerService(
+      'styleReviewer',
+      settings.systemServicesSettings.styleReviewer.cleanInput,
+    )
   }
 
   /**
-   * Create an entry injector instance.
+   * Create a world state injector instance.
    */
-  createEntryInjector(config?: Partial<ContextConfig>): EntryInjector {
-    return new EntryInjector(config, 'entryRetrieval')
+  createWorldStateInjector(config?: Partial<WorldStateInjectorConfig>): WorldStateInjector {
+    return new WorldStateInjector(config, 'worldStateInjection')
   }
 
   /**
@@ -97,7 +100,13 @@ export class ServiceFactory {
    */
   createLoreManagementService(): LoreManagementService {
     const loreManagementSettings = settings.systemServicesSettings.loreManagement
-    return new LoreManagementService('loreManagement', loreManagementSettings.maxIterations)
+    return new LoreManagementService(
+      'loreManagement',
+      loreManagementSettings.maxIterations,
+      settings.serviceSpecificSettings.loreManagement.requireDuplicateResolution,
+      settings.serviceSpecificSettings.loreManagement.sendNewChapterText,
+      settings.serviceSpecificSettings.loreManagement.chapterBufferTail,
+    )
   }
 
   /**
@@ -105,7 +114,12 @@ export class ServiceFactory {
    */
   createAgenticRetrievalService(): AgenticRetrievalService {
     const agenticRetrievalSettings = settings.systemServicesSettings.agenticRetrieval
-    return new AgenticRetrievalService('agenticRetrieval', agenticRetrievalSettings.maxIterations)
+    return new AgenticRetrievalService(
+      'agenticRetrieval',
+      agenticRetrievalSettings.maxIterations,
+      agenticRetrievalSettings.grepEnabled,
+      agenticRetrievalSettings.grepExcerptsPerSearch,
+    )
   }
 
   /**

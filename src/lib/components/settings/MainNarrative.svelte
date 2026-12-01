@@ -1,15 +1,15 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
-  import { createDebouncedSave } from '$lib/utils/debounce'
-  import { settings } from '$lib/stores/settings.svelte'
-  import { Cpu, AlertTriangle } from 'lucide-svelte'
-  import { fetchModelsFromProvider } from '$lib/services/ai/sdk/providers'
+  import { createDebouncedSave } from '#lib/utils/debounce.ts'
+  import { settings } from '#lib/stores/settings.svelte.ts'
+  import { Cpu, AlertTriangle } from '@lucide/svelte'
+  import { fetchModelsFromProvider } from '#lib/services/ai/sdk/providers/index.ts'
 
   // Shadcn Components
-  import * as Card from '$lib/components/ui/card'
-  import { Label } from '$lib/components/ui/label'
-  import { Button } from '$lib/components/ui/button'
-  import { Textarea } from '$lib/components/ui/textarea'
+  import * as Card from '#lib/components/ui/card/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
   import GenerationParamsForm from './GenerationParamsForm.svelte'
 
   interface Props {
@@ -114,7 +114,6 @@
       }}
       onReasoningChange={(v) => {
         settings.apiSettings.reasoningEffort = v
-        settings.apiSettings.enableThinking = v !== 'off'
         debouncedSave()
       }}
       onRefreshModels={fetchModelsToProfile}
@@ -147,7 +146,7 @@
         <Textarea
           bind:value={settings.apiSettings.manualBody}
           onblur={() => settings.setMainManualBody(settings.apiSettings.manualBody)}
-          class="min-h-[100px] w-full resize-y font-mono"
+          class="min-h-[100px] w-full font-mono"
           rows={4}
         />
         <p class="text-muted-foreground mt-1 text-xs">

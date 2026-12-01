@@ -1,11 +1,5 @@
-/**
- * NanoGPT Image Provider
- *
- * Direct HTTP calls to nano-gpt.com API.
- * - txt2img: POST /images/generations (JSON)
- * - img2img: Same endpoint + imageDataUrl in body
- */
-
+import * as z from 'zod'
+import type { ImageModelCapabilities, ReferenceImageConstraints } from '#lib/types/index.ts'
 import type {
   ImageProvider,
   ImageProviderConfig,
@@ -13,135 +7,281 @@ import type {
   ImageGenerateResult,
   ImageModelInfo,
 } from './types'
-import { imageFetch, imageGetFetch } from './fetchAdapter'
+import { bearerHeaders, imageDiscoveryFetch, imageGetFetchOptional } from './discoveryFetch'
+import { createNanoGPTImage } from './nanogptImage'
+import {
+  architectureSchema,
+  catalogueModelInfo,
+  editsOnly,
+  nonEmpty,
+  optionalNumber,
+  optionalString,
+} from './modelCatalogue'
+import { parseModelList } from './parseModelList'
+import { createImageSdkFetch, generateSdkImage } from './sdkImage'
+import {
+  specToPixels,
+  formatImageSize,
+  isAspectRatio,
+  pickSize,
+  specToAspectRatio,
+} from '#lib/utils/image.ts'
+import {
+  isImageOutputFormat,
+  LOSSY_IMAGE_OUTPUT_FORMATS,
+  outputWireFields,
+  takesCompression,
+  type ImageOutputFormat,
+} from '#lib/utils/imageOutput.ts'
+import { endpoint } from '#lib/utils/url.ts'
+import { resolveBaseUrl } from './baseUrls'
+import { findListedModel } from './modelCapabilities'
 
-const DEFAULT_BASE_URL = 'https://nano-gpt.com/api/v1'
-const MODELS_ENDPOINT = 'https://nano-gpt.com/api/models'
+const DISCOVERY_SERVICE_ID = 'nanogpt-image-models'
 
-// Known img2img capable models/tags
-const IMG2IMG_TAGS = new Set(['image-to-image', 'image-edit'])
+// The catalogue lists these as flat arrays; its docs describe `{ type: 'enum', values }`.
+const stringList = z
+  .union([
+    z.array(z.string()),
+    z.object({ values: z.array(z.string()) }).transform((o) => o.values),
+  ])
+  .optional()
+  .catch(undefined)
+
+const constraintSide = z
+  .object({
+    min_width: optionalNumber,
+    min_height: optionalNumber,
+    max_width: optionalNumber,
+    max_height: optionalNumber,
+    max_bytes: optionalNumber,
+    formats: z.array(z.string()).optional().catch(undefined),
+  })
+  .optional()
+  .catch(undefined)
+
+const imageConstraints = z
+  .object({ max_items: optionalNumber, route: constraintSide, provider: constraintSide })
+  .optional()
+  .catch(undefined)
+
+const supportedParameters = z
+  .object({
+    resolutions: stringList,
+    resolution: stringList,
+    aspect_ratio: stringList,
+    max_input_images: optionalNumber,
+    input_image_constraints: imageConstraints,
+    input_references: z
+      .object({ min: optionalNumber, max: optionalNumber })
+      .optional()
+      .catch(undefined),
+    output_format: stringList,
+    output_compression: z
+      .object({ formats: z.array(z.string()).optional().catch(undefined) })
+      .optional()
+      .catch(undefined),
+  })
+  .catch({})
+
+const featureFlags = z
+  .object({ image_to_image: z.boolean().optional().catch(undefined) })
+  .optional()
+  .catch(undefined)
+
+const NanoGptModel = z.object({
+  id: z.string(),
+  name: optionalString,
+  description: optionalString,
+  architecture: architectureSchema,
+  capabilities: featureFlags,
+  supported_parameters: supportedParameters,
+})
+
+const ModelEndpoints = z.object({
+  id: z.string(),
+  endpoints: z.array(
+    z.object({
+      supported_parameters: supportedParameters,
+      input_reference_constraints: imageConstraints,
+      capabilities: featureFlags,
+    }),
+  ),
+})
+
+type NanoGptModel = z.output<typeof NanoGptModel>
+type ModelFacts = Pick<NanoGptModel, 'architecture' | 'capabilities' | 'supported_parameters'>
+type ImageConstraints = z.output<typeof imageConstraints>
+
+/** The catalogue spells JPEG both ways; `sniffImageMime` says `image/jpeg`. */
+const referenceMime = (format: string): string => {
+  const lower = format.toLowerCase()
+  return `image/${lower === 'jpg' ? 'jpeg' : lower}`
+}
+
+/** An entry listing no formats means every lossy one; one listing only formats without a level means none. */
+function compressionFormatsOf(
+  entry: { formats?: string[] } | undefined,
+): ImageOutputFormat[] | undefined {
+  if (!entry) return undefined
+  if (!entry.formats) return [...LOSSY_IMAGE_OUTPUT_FORMATS]
+  return nonEmpty(entry.formats.filter(isImageOutputFormat).filter(takesCompression))
+}
+
+function boundOf(values: (number | undefined)[], pick: (...n: number[]) => number) {
+  const present = values.filter((v): v is number => v !== undefined)
+  return present.length ? pick(...present) : undefined
+}
+
+/** The tighter of NanoGPT's route limits and the provider's; a side that lists nothing does not restrict. */
+function toReferenceConstraints(
+  constraints: ImageConstraints,
+): ReferenceImageConstraints | undefined {
+  const sides = [constraints?.route, constraints?.provider].filter((side) => !!side)
+  if (!sides.length) return undefined
+
+  const mimeLists = sides.flatMap((side) =>
+    side.formats?.length ? [[...new Set(side.formats.map(referenceMime))]] : [],
+  )
+  const mimeTypes = mimeLists.reduce<string[] | undefined>(
+    (common, list) => (common ? common.filter((m) => list.includes(m)) : list),
+    undefined,
+  )
+
+  const result: ReferenceImageConstraints = {
+    maxBytes: boundOf(
+      sides.map((side) => side.max_bytes),
+      Math.min,
+    ),
+    minSide: boundOf(
+      sides.flatMap((side) => [side.min_width, side.min_height]),
+      Math.max,
+    ),
+    maxSide: boundOf(
+      sides.flatMap((side) => [side.max_width, side.max_height]),
+      Math.min,
+    ),
+    mimeTypes: mimeTypes?.length ? mimeTypes : undefined,
+  }
+  return Object.values(result).some((v) => v !== undefined) ? result : undefined
+}
+
+function toCapabilities({
+  architecture,
+  capabilities: flags,
+  supported_parameters: params,
+}: ModelFacts): ImageModelCapabilities {
+  const listed = [
+    params.max_input_images,
+    params.input_references?.max,
+    params.input_image_constraints?.max_items,
+  ].find((limit) => limit !== undefined && limit >= 0)
+
+  // A text-to-image model that lists a reference count still takes references. A count of zero
+  // takes none, unless `image_to_image` says otherwise: conflicting signals allow references.
+  const supportsImg2Img =
+    listed === undefined ? flags?.image_to_image : listed > 0 || flags?.image_to_image === true
+  const maxReferenceImages = listed === 0 && supportsImg2Img ? undefined : listed
+
+  const requiresReferenceImage =
+    editsOnly(architecture?.input_modalities) || (params.input_references?.min ?? 0) >= 1
+
+  return {
+    supportsImg2Img,
+    maxReferenceImages,
+    requiresReferenceImage: requiresReferenceImage ? true : undefined,
+    referenceConstraints: toReferenceConstraints(params.input_image_constraints),
+    supportedResolutions: nonEmpty(params.resolutions) ?? nonEmpty(params.resolution),
+    supportedAspectRatios: nonEmpty(params.aspect_ratio?.filter(isAspectRatio)),
+    outputFormats: nonEmpty(params.output_format?.filter(isImageOutputFormat)),
+    compressionFormats: compressionFormatsOf(params.output_compression),
+  }
+}
+
+const toModelInfo = (m: NanoGptModel): ImageModelInfo => catalogueModelInfo(m, toCapabilities(m))
 
 export function createNanoGPTProvider(config: ImageProviderConfig): ImageProvider {
-  const baseUrl = config.baseUrl || DEFAULT_BASE_URL
+  const baseUrl = resolveBaseUrl('nanogpt', config.baseUrl)
+  const nanogpt = createNanoGPTImage({
+    apiKey: config.apiKey,
+    baseURL: baseUrl,
+    fetch: createImageSdkFetch('nanogpt-image'),
+  })
+
+  // Discovery works without a key; it is sent when set in case NanoGPT starts to vary the list by account.
+  const discoveryHeaders = bearerHeaders(config.apiKey)
 
   return {
     id: 'nanogpt',
     name: 'NanoGPT',
 
     async generate(options: ImageGenerateOptions): Promise<ImageGenerateResult> {
-      const { model, prompt, size, referenceImages, signal } = options
-      const [width, height] = size.split('x').map(Number)
+      const { model, prompt, spec, modelInfo, referenceImages, output, signal } = options
 
-      const body: Record<string, unknown> = {
-        model,
+      const ratios = modelInfo?.supportedAspectRatios
+
+      return generateSdkImage({
+        model: nanogpt.imageModel(model),
         prompt,
-        width: width || 1024,
-        height: height || 1024,
-      }
-
-      // img2img: pass reference as imageDataUrl
-      if (referenceImages?.length) {
-        body.imageDataUrl = `data:image/png;base64,${referenceImages[0]}`
-      }
-
-      const response = await imageFetch({
-        url: `${baseUrl}/images/generations`,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${config.apiKey}`,
+        referenceImages,
+        aspectRatio: ratios?.length ? specToAspectRatio(spec, ratios) : undefined,
+        providerOptions: {
+          nanogpt: {
+            resolution:
+              pickSize(spec, modelInfo?.supportedResolutions) ??
+              formatImageSize(specToPixels(spec)),
+            ...outputWireFields(output),
+          },
         },
-        body: JSON.stringify(body),
         signal,
-        serviceId: 'nanogpt-image',
       })
-
-      const data = await response.json()
-      const imageData = data?.data?.[0]
-
-      if (imageData?.b64_json) {
-        return { base64: imageData.b64_json, revisedPrompt: imageData.revised_prompt }
-      }
-      if (imageData?.url) {
-        // Fetch the image URL and convert to base64
-        const imgResponse = await fetch(imageData.url)
-        const blob = await imgResponse.blob()
-        const buffer = await blob.arrayBuffer()
-        const bytes = new Uint8Array(buffer)
-        let binary = ''
-        for (let i = 0; i < bytes.length; i++) {
-          binary += String.fromCharCode(bytes[i])
-        }
-        const base64 = btoa(binary)
-        return { base64, revisedPrompt: imageData.revised_prompt }
-      }
-
-      throw new Error('No image data in NanoGPT response')
     },
 
-    async listModels(): Promise<ImageModelInfo[]> {
-      try {
-        const response = await imageGetFetch(MODELS_ENDPOINT)
-        if (!response.ok) return getFallbackModels()
+    async listModels(signal?: AbortSignal): Promise<ImageModelInfo[]> {
+      const response = await imageDiscoveryFetch(
+        endpoint(baseUrl, 'images/models'),
+        discoveryHeaders,
+        {
+          serviceId: DISCOVERY_SERVICE_ID,
+          signal,
+        },
+      )
+      return parseModelList(await response.json(), NanoGptModel, 'NanoGPT /images/models').map(
+        toModelInfo,
+      )
+    },
 
-        const data = await response.json()
-        const imageModels = data?.models?.image || {}
-        const entries = Object.values(imageModels) as Array<{
-          name?: string
-          model?: string
-          description?: string
-          cost?: Record<string, number>
-          resolutions?: Array<{ value: string; comment?: string }>
-          tags?: string[]
-          supportsMultipleImg2Img?: boolean
-        }>
+    // The list omits some ids that `/images` still serves, under a shorter name; those resolve here.
+    async getModelCapabilities(
+      model: string,
+      listed: ImageModelInfo[],
+      signal?: AbortSignal,
+    ): Promise<ImageModelCapabilities | undefined> {
+      const path = model.split('/').map(encodeURIComponent).join('/')
+      const response = await imageGetFetchOptional(
+        endpoint(baseUrl, `images/models/${path}/endpoints`),
+        discoveryHeaders,
+        { serviceId: DISCOVERY_SERVICE_ID, absentStatuses: [404], signal },
+      )
+      if (!response) return undefined
 
-        if (entries.length === 0) return getFallbackModels()
+      const reply = ModelEndpoints.safeParse(await response.json())
+      if (!reply.success) throw new Error(`NanoGPT sent an unreadable endpoint reply for ${model}`)
+      const [served] = reply.data.endpoints
+      if (!served) return undefined
 
-        return entries.map((m) => {
-          const supportsSizes = m.resolutions?.map((r) => r.value.replace('*', 'x')) || [
-            '512x512',
-            '1024x1024',
-          ]
-          const supportsImg2Img =
-            m.tags?.some((t) => IMG2IMG_TAGS.has(t)) || m.supportsMultipleImg2Img || false
-
-          let costPerImage: number | undefined
-          if (m.cost && typeof m.cost === 'object') {
-            const costs = Object.values(m.cost).filter((c) => typeof c === 'number')
-            if (costs.length > 0) costPerImage = costs.reduce((a, b) => a + b, 0) / costs.length
-          }
-
-          return {
-            id: m.model || m.name || '',
-            name: m.name || m.model || '',
-            description: m.description,
-            supportsSizes,
-            supportsImg2Img,
-            costPerImage,
-          }
-        })
-      } catch {
-        return getFallbackModels()
-      }
+      // The list entry also knows the model's input modalities, which an endpoint does not.
+      const canonical = findListedModel(listed, reply.data.id)
+      if (canonical) return canonical
+      return toCapabilities({
+        capabilities: served.capabilities,
+        supported_parameters: {
+          ...served.supported_parameters,
+          input_image_constraints:
+            served.supported_parameters.input_image_constraints ??
+            served.input_reference_constraints,
+        },
+      })
     },
   }
-}
-
-function getFallbackModels(): ImageModelInfo[] {
-  return [
-    {
-      id: 'z-image-turbo',
-      name: 'Image Turbo',
-      description: 'Fast, efficient image generation',
-      supportsSizes: ['512x512', '1024x1024'],
-      supportsImg2Img: false,
-    },
-    {
-      id: 'flux-kontext',
-      name: 'Flux Kontext',
-      description: 'Context-aware image generation',
-      supportsSizes: ['512x512', '1024x1024'],
-      supportsImg2Img: true,
-    },
-  ]
 }

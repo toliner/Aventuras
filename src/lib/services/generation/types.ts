@@ -13,10 +13,11 @@ import type {
   StoryBeat,
   MemoryConfig,
   Entry,
-} from '$lib/types'
-import type { ClassificationResult } from '$lib/services/ai/sdk/schemas/classifier'
-import type { TimelineFillResult } from '$lib/services/ai/retrieval'
-import type { EntryRetrievalResult } from '$lib/services/ai/retrieval/EntryRetrievalService'
+} from '#lib/types/index.ts'
+import type { ClassificationResult } from '#lib/services/ai/sdk/schemas/classifier.ts'
+import type { TimelineFillResult } from '#lib/services/ai/retrieval/index.ts'
+import type { EntryRetrievalResult } from '#lib/services/ai/retrieval/EntryRetrievalService.ts'
+import type { WorldStateInjectionResult } from '#lib/services/ai/generation/WorldStateInjector.ts'
 
 // Generation Phases
 export type GenerationPhase =
@@ -53,9 +54,17 @@ export interface GenerationContext {
 
 // Output from retrieval phase
 export interface RetrievalResult {
+  /**
+   * The live-WorldState block from WorldStateInjector, kept separate from the memory blocks
+   * rather than pre-joined: the retrieval agent needs to be told what world state the
+   * narrator will already have, and that is only expressible while the two are distinct.
+   */
+  worldStateBlock: string | null
   chapterContext: string | null
   lorebookContext: string | null
   lorebookRetrievalResult: EntryRetrievalResult | null
+  /** The tiered world state, for the debug panel. The prompt reads `worldStateBlock`. */
+  worldStateRetrievalResult: WorldStateInjectionResult | null
   timelineFillResult: TimelineFillResult | null
   combinedContext: string | null
 }
@@ -70,6 +79,8 @@ export interface PhaseCompleteEvent {
   type: 'phase_complete'
   phase: GenerationPhase
   result?: unknown
+  /** Where the consumer reports its handling of this result, as a step of its own. */
+  activityParentId?: string
 }
 
 export interface NarrativeChunkEvent {
@@ -88,6 +99,8 @@ export interface NarrativeCompleteEvent {
 export interface ClassificationCompleteEvent {
   type: 'classification_complete'
   result: ClassificationResult
+  /** Where the consumer reports its handling of this result, as a step of its own. */
+  activityParentId?: string
 }
 
 export interface ErrorEvent {

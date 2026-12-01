@@ -20,3 +20,5 @@ export const PROMPT_TEMPLATES: PromptTemplate[] = [
   ...imageTemplates,
   ...cardGameTemplates,
 ]
+
+export { narratorSettingReasons, type NarratorSettingReasons } from './narratorSettingReasons'

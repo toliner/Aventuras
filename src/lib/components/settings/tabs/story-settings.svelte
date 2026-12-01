@@ -1,14 +1,21 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
-  import { story } from '$lib/stores/story.svelte'
-  import { hasRequiredCredentials } from '$lib/services/ai/image'
-  import { templateEngine } from '$lib/services/templates/engine'
-  import { PROMPT_TEMPLATES } from '$lib/services/prompts/templates'
-  import WritingStyleFields from '$lib/components/shared/WritingStyleFields.svelte'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Button } from '$lib/components/ui/button'
-  import { Label } from '$lib/components/ui/label'
-  import { cloneCardData } from '$lib/services/card-game/clone'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import { hasRequiredCredentials } from '#lib/services/ai/image/index.ts'
+  import { templateEngine } from '#lib/services/templates/engine.ts'
+  import { PROMPT_TEMPLATES } from '#lib/services/prompts/templates/index.ts'
+  import { resolveNarratorSettingAvailability } from '#lib/services/context/index.ts'
+  import { database } from '#lib/services/database.ts'
+  import { DEFAULT_PACK_ID } from '#lib/services/packs/binding.ts'
+  import type { PresetPack } from '#lib/services/packs/types.ts'
+  import WritingStyleFields from '#lib/components/shared/WritingStyleFields.svelte'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { ui } from '#lib/stores/ui.svelte.ts'
+  import { errMessage } from '#lib/utils/error.ts'
+  import type { CardRulingStyle } from '#lib/types/index.ts'
+  import { cloneCardData } from '#lib/services/card-game/clone.ts'
 
   // Static — defined at module scope so they aren't re-created per component instance
   const KNOWN_VARIABLES = new Set([
@@ -41,6 +48,8 @@
     'runtimeVars_items',
     'runtimeVars_storyBeats',
     'runtimeVars_protagonist',
+    'narratorReinforcement',
+    'targetResponseLength',
   ])
 
   const VARIABLE_REFERENCE = [
@@ -59,6 +68,19 @@
         { name: 'genre', desc: 'Story genre' },
         { name: 'tone', desc: 'Writing tone' },
         { name: 'settingDescription', desc: 'World description' },
+      ],
+    },
+    {
+      group: 'Narration',
+      vars: [
+        {
+          name: 'targetResponseLength',
+          desc: 'Response length: dynamic, short, medium or long (branch on it)',
+        },
+        {
+          name: 'narratorReinforcement',
+          desc: 'Narrator reinforcement: full, minimal or none (branch on it)',
+        },
       ],
     },
     {
@@ -114,6 +136,10 @@
 
   const storySettings = $derived(story.currentStory?.settings ?? {})
   const imageGenEnabled = $derived(hasRequiredCredentials())
+  const backgroundImagesAvailable = $derived(hasRequiredCredentials('background'))
+  const portraitReferenceAvailable = $derived(
+    hasRequiredCredentials('portrait') || hasRequiredCredentials('reference'),
+  )
 
   // Track only customSystemPrompt so the effect below doesn't fire on unrelated
   // setting changes (tone, pov, etc.) and overwrite an unsaved draft.
@@ -139,6 +165,60 @@
   // ── Derived flags ─────────────────────────────────────────────────────────────
 
   const isActive = $derived(!!savedCustomPrompt)
+
+  /** The story's bound pack, for display. `null` until loaded. */
+  let boundPack = $state<PresetPack | null>(null)
+  let boundPackLoaded = $state(false)
+
+  $effect(() => {
+    const storyId = story.currentStory?.id
+    if (!storyId) return
+
+    boundPack = null
+    boundPackLoaded = false
+    let cancelled = false
+    void (async () => {
+      // Mirrors ContextBuilder.forStory: a NULL column means the built-in pack narrates.
+      const packId = (await database.getStoryPackId(storyId)) || DEFAULT_PACK_ID
+      const pack = await database.getPack(packId)
+      if (cancelled) return
+      boundPack = pack
+      boundPackLoaded = true
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  })
+
+  // Both settings do nothing unless a prompt that will actually run reads their variable.
+  let lengthUnavailableReason = $state<string | undefined>(undefined)
+  let reinforcementUnavailableReason = $state<string | undefined>(undefined)
+  $effect(() => {
+    const storyId = story.currentStory?.id
+    const override = savedCustomPrompt
+    const mode = story.currentStory?.mode
+    if (!storyId) return
+
+    let cancelled = false
+    // A failed lookup leaves both controls enabled rather than locking them on a read error.
+    void (async () => {
+      const packId = (await database.getStoryPackId(storyId)) || DEFAULT_PACK_ID
+      const reasons = await resolveNarratorSettingAvailability(packId, mode, override)
+      if (cancelled) return
+      lengthUnavailableReason = reasons.targetResponseLength
+      reinforcementUnavailableReason = reasons.narratorReinforcement
+    })().catch((error) => {
+      console.warn('[StorySettings] Narrator setting check failed:', error)
+      if (cancelled) return
+      lengthUnavailableReason = undefined
+      reinforcementUnavailableReason = undefined
+    })
+
+    return () => {
+      cancelled = true
+    }
+  })
   const isDirty = $derived(customPromptDraft !== (savedCustomPrompt ?? ''))
   const canSave = $derived(
     isDirty && (customPromptDraft.trim() === '' || (validationResult?.success ?? false)),
@@ -193,9 +273,15 @@
     await story.updateStorySettings({ customSystemPrompt: undefined })
   }
 
+  const deckEditDisabled = $derived(
+    story.isGenerationLeaseHeld ||
+      story.cardGameState?.currentDuel?.status === 'active' ||
+      story.hasUnresolvedCardAction,
+  )
+
   async function replaceDeckCard(index: number, definitionId: string) {
     const campaign = story.cardGameState
-    if (!campaign || campaign.currentDuel?.status === 'active') return
+    if (!campaign || deckEditDisabled) return
     const next = cloneCardData(campaign)
     const existingIndex = next.playerDeck.indexOf(definitionId)
     if (existingIndex >= 0) {
@@ -206,7 +292,11 @@
     } else {
       next.playerDeck[index] = definitionId
     }
-    await story.commitCardGameState(next, 'The deck list was updated between duels.')
+    try {
+      await story.commitCardGameState(next, 'The deck list was updated between duels.')
+    } catch (error) {
+      ui.showToast(errMessage(error), 'error')
+    }
   }
 </script>
 
@@ -217,14 +307,17 @@
   </div>
 
   <WritingStyleFields
-    selectedPOV={storySettings.pov ?? 'second'}
-    selectedTense={storySettings.tense ?? 'present'}
+    selectedPOV={story.pov}
+    selectedTense={story.tense}
     tone={storySettings.tone ?? ''}
     visualProseMode={storySettings.visualProseMode ?? false}
     imageGenerationEnabled={imageGenEnabled}
-    imageGenerationMode={storySettings.imageGenerationMode ?? 'none'}
+    {backgroundImagesAvailable}
+    {portraitReferenceAvailable}
+    imageGenerationMode={storySettings.imageGenerationMode ?? null}
     backgroundImagesEnabled={storySettings.backgroundImagesEnabled ?? false}
     referenceMode={storySettings.referenceMode ?? false}
+    targetLength={storySettings.targetLength ?? 'dynamic'}
     onPOVChange={(v) => story.updateStorySettings({ pov: v })}
     onTenseChange={(v) => story.updateStorySettings({ tense: v })}
     onToneChange={(v) => story.updateStorySettings({ tone: v })}
@@ -233,8 +326,14 @@
     onBackgroundImagesEnabledChange={(v) =>
       story.updateStorySettings({ backgroundImagesEnabled: v })}
     onReferenceModeChange={(v) => story.updateStorySettings({ referenceMode: v })}
+    onTargetLengthChange={(v) => story.updateStorySettings({ targetLength: v })}
+    targetLengthDisabledReason={lengthUnavailableReason}
+    narratorReinforcement={storySettings.narratorReinforcement ?? 'full'}
+    onNarratorReinforcementChange={(v) => story.updateStorySettings({ narratorReinforcement: v })}
+    narratorReinforcementDisabledReason={reinforcementUnavailableReason}
     disabledFields={{ pov: true, tense: true, visualProseMode: true }}
     disabledReason="Cannot be changed mid-story. Set during story creation."
+    voiceDisabledReason="Change it with Edit story, on the story's card in the library."
   />
 
   {#if story.storyMode === 'card-game'}
@@ -248,7 +347,7 @@
           value={storySettings.cardRulingStyle ?? 'dramatic'}
           onchange={(event) =>
             story.updateStorySettings({
-              cardRulingStyle: event.currentTarget.value as import('$lib/types').CardRulingStyle,
+              cardRulingStyle: event.currentTarget.value as CardRulingStyle,
             })}
         >
           <option value="permissive">Permissive — make almost anything work</option>
@@ -278,10 +377,10 @@
               <select
                 class="border-border bg-background min-w-0 rounded-md border px-2 py-1 text-sm"
                 value={definitionId}
-                disabled={story.cardGameState.currentDuel?.status === 'active'}
+                disabled={deckEditDisabled}
                 onchange={(event) => replaceDeckCard(index, event.currentTarget.value)}
               >
-                {#each story.cardGameState.playerCollection as optionId (optionId)}
+                {#each story.cardGameState.playerCollection as optionId, optionIndex (optionIndex)}
                   {#if story.cardGameState.collection[optionId]}
                     <option value={optionId}
                       >{index + 1}. {story.cardGameState.collection[optionId].name}</option
@@ -331,6 +430,26 @@
       Changes take effect on the next generation — no restart needed.
     </p>
 
+    <!--
+      Which pack this story actually narrates through. Nothing else in the app shows it, and
+      "the default pack template" above is only true when the story is on the built-in pack —
+      for any other pack the sentence names something the reader cannot otherwise identify.
+    -->
+    <p class="text-muted-foreground mb-3 text-xs">
+      Prompt pack:
+      {#if boundPack}
+        <span class="text-foreground font-medium">{boundPack.name}</span>
+        {#if boundPack.author}<span>by {boundPack.author}</span>{/if}
+        {#if isActive}
+          <span>— overridden for this story by the custom prompt below.</span>
+        {/if}
+      {:else if boundPackLoaded}
+        <span class="opacity-70">not found</span>
+      {:else}
+        <span class="opacity-70">loading…</span>
+      {/if}
+    </p>
+
     <Textarea
       value={customPromptDraft}
       oninput={(e) => onDraftInput((e.currentTarget as HTMLTextAreaElement).value)}
@@ -352,7 +471,7 @@
         {#if unknownVars.length > 0}
           <p class="text-xs text-amber-600 dark:text-amber-400">
             ⚠ Unknown variables (will render empty):
-            {#each unknownVars as v, i (v)}
+            {#each unknownVars as v, i (i)}
               <code class="font-mono">{v}</code>{i < unknownVars.length - 1 ? ', ' : ''}
             {/each}
             — these may be custom pack variables.

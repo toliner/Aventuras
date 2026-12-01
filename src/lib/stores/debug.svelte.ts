@@ -1,44 +1,64 @@
 import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
+import { debugLog, type DebugLogEntry } from '#lib/stores/debugLog.ts'
 
-export function countRequests(debugLogs: Array<DebugLogEntry>) {
-  return debugLogs.reduce((req, e) => {
-    return req + (e.type === 'request' ? 1 : 0)
-  }, 0)
-}
+export type { DebugLogEntry }
 
-// Debug log entry for request/response logging
-export type DebugLogEntry = {
-  id: string
-  timestamp: number
-  type: 'request' | 'response'
-  serviceName: string
-  data: Record<string, unknown>
-  duration?: number // For responses, time taken in ms
-  error?: string // For error responses
-}
-
+// The entries live in `debugLog`, which writers import directly; this store adds reactivity and
+// the pop-out window on top.
 class DebugStore {
-  // Debug mode state - session-only request/response logging
-  isActive = $state(false)
-  // Non-reactive storage - UI pulls updates via getSnapshot()
-  private debugLogs: DebugLogEntry[] = []
   // Reactive signal that increments when logs change - UI can track this
   logsVersion = $state(0)
   debugModalOpen = $state(false)
   debugWindowActive = $state(false)
-  debugRenderNewlines = $state(false)
-  private debugLogIdCounter = 0
+  readableView = $state(false)
   private unlistenPopIn: UnlistenFn | null = null
   private unlistenRequestLogs: UnlistenFn | null = null
   private unlistenClearLogs: UnlistenFn | null = null
-  private unlistenToggleRenderNewlines: UnlistenFn | null = null
+  private unlistenToggleReadableView: UnlistenFn | null = null
+  /** See emitToDebugWindow: false from window creation until the window reports ready. */
+  private debugWindowReady = false
+
+  constructor() {
+    debugLog.onChange((change) => {
+      this.logsVersion++
+      // Checked first: serialising an entry nobody is listening for is wasted work.
+      if (change.kind === 'entry' && this.debugWindowReady) {
+        this.emitToDebugWindow('debug-log-added', this.safeIpcEntry(change.entry))
+      }
+    })
+  }
+
+  /**
+   * Send an event to the pop-out window, but only once that window is ready.
+   *
+   * Emitting while the new window is still making its own setup IPC calls deadlocks the
+   * whole app. Tauri 2.11 holds `webviews_lock` for the entire emit (manager/mod.rs:548)
+   * and the emit blocks waiting on the main thread, while the main thread needs that same
+   * lock to answer the new window's `listen`/`emit` calls. Neither side yields, the GTK
+   * event loop stops, and every window freezes with the CPU at zero.
+   *
+   * Events sent before then are dropped rather than queued: every one of them is already
+   * reflected in `debugLog`, which `initial-debug-logs` hands over in full.
+   */
+  private emitToDebugWindow(event: string, payload: unknown) {
+    // `debugWindowReady` alone, deliberately: it is set by the window announcing itself, so
+    // it already implies the window exists. Requiring `debugWindowActive` as well would
+    // reintroduce a race in the other direction -- that flag is assigned at the *end* of
+    // `popOutDebug`, after the window is constructed, so a window that announced itself
+    // first would have its own initial-logs reply dropped.
+    if (!this.debugWindowReady) return
+
+    emit(event, payload).catch((err) => {
+      console.warn(`[UI] Failed to emit ${event}:`, err)
+    })
+  }
 
   /**
    * Get a snapshot of current logs. UI should call this when logsVersion changes.
    */
   getSnapshot(): DebugLogEntry[] {
-    return [...this.debugLogs]
+    return debugLog.snapshot()
   }
 
   /**
@@ -47,18 +67,12 @@ class DebugStore {
   get requestCount(): number {
     // touch logsVersion to make this reactive
     void this.logsVersion
-    return countRequests(this.debugLogs)
+    return debugLog.requestCount
   }
 
-  // Debug log methods
-  private appendLogEntry(entry: DebugLogEntry) {
-    // Keep only last 100 entries to prevent memory issues
-    if (this.debugLogs.push(entry) > 100) {
-      this.debugLogs = this.debugLogs.slice(-100)
-    }
-
-    // Signal that logs have changed
-    this.logsVersion++
+  /** Not reactive; callers already track `logsVersion`. */
+  get logCount(): number {
+    return debugLog.count
   }
 
   /** Max IPC payload size for external window events (~500KB). */
@@ -82,101 +96,58 @@ class DebugStore {
   }
 
   /**
-   * Add a request log entry. Returns the entry ID for pairing with response.
-   */
-  addDebugRequest(serviceName: string, data: Record<string, unknown>, debugId?: string): string {
-    if (!this.isActive) return ''
-    let id = debugId || `debug-${++this.debugLogIdCounter}-${Date.now()}`
-    // Multi-step streamText reuses the same debugId for each fetch call — deduplicate
-    if (debugId && this.debugLogs.some((e) => e.id === id)) {
-      id = `${debugId}-${++this.debugLogIdCounter}`
-    }
-    const entry: DebugLogEntry = {
-      id,
-      timestamp: Date.now(),
-      type: 'request',
-      serviceName,
-      data,
-    }
-
-    this.appendLogEntry(entry)
-
-    // Notify external window if active
-    if (this.debugWindowActive) {
-      console.log('[UI] Emitting debug-log-added', entry.id)
-      emit('debug-log-added', this.safeIpcEntry(entry)).catch((err) => {
-        console.warn('[UI] Failed to emit debug-log-added:', err)
-      })
-    }
-
-    return id
-  }
-
-  /**
-   * Add a response log entry paired with a request.
-   */
-  addDebugResponse(
-    requestId: string,
-    serviceName: string,
-    data: Record<string, unknown>,
-    startTime: number,
-    error?: string,
-  ) {
-    if (!this.isActive) return
-
-    const entryId = `${requestId}-response`
-    const existingEntry = this.debugLogs.find((l) => l.id === entryId)
-
-    if (existingEntry) {
-      // Merge data instead of overwriting
-      existingEntry.data = { ...existingEntry.data, ...data }
-      existingEntry.duration = Date.now() - startTime
-      if (error) existingEntry.error = error
-
-      // Signal that logs have changed
-      this.logsVersion++
-
-      // Notify external window
-      if (this.debugWindowActive) {
-        emit('debug-log-added', this.safeIpcEntry(existingEntry)).catch((err) => {
-          console.warn('[UI] Failed to emit debug-log-added:', err)
-        })
-      }
-      return
-    }
-
-    const entry: DebugLogEntry = {
-      id: entryId,
-      timestamp: Date.now(),
-      type: 'response',
-      serviceName,
-      data,
-      duration: Date.now() - startTime,
-      error,
-    }
-
-    this.appendLogEntry(entry)
-
-    // Notify external window if active
-    if (this.debugWindowActive) {
-      console.log('[UI] Emitting debug-log-added', entry.id)
-      emit('debug-log-added', this.safeIpcEntry(entry)).catch((err) => {
-        console.warn('[UI] Failed to emit debug-log-added:', err)
-      })
-    }
-  }
-
-  /**
    * Clear all debug logs (session clear).
    */
   clearDebugLogs() {
-    this.debugLogs = []
-    this.logsVersion++
-    if (this.debugWindowActive) {
-      emit('debug-logs-cleared', {}).catch((err) => {
-        console.warn('[UI] Failed to emit debug-logs-cleared:', err)
-      })
+    debugLog.reset()
+    this.emitToDebugWindow('debug-logs-cleared', {})
+  }
+
+  /**
+   * Pop-out window side: mirror what the main window sends, then ask it for the current log.
+   * Returns the function that removes the listeners; never rejects.
+   */
+  async connectAsDebugWindow(): Promise<() => void> {
+    const settled = await Promise.allSettled([
+      listen<{ logs: DebugLogEntry[]; readableView: boolean }>(
+        'initial-debug-logs',
+        ({ payload }) => {
+          console.log('[DebugWin] Received initial-debug-logs', payload.logs.length)
+          debugLog.reset(payload.logs)
+          this.readableView = payload.readableView
+        },
+      ),
+      // The main window re-emits an entry each time it merges into it.
+      listen<DebugLogEntry>('debug-log-added', ({ payload }) => {
+        console.log('[DebugWin] Received debug-log-added', payload.id)
+        debugLog.upsert(payload)
+      }),
+      listen('debug-logs-cleared', () => {
+        console.log('[DebugWin] Received debug-logs-cleared')
+        debugLog.reset()
+      }),
+      listen<boolean>('debug-readable-view-changed', ({ payload }) => {
+        console.log('[DebugWin] Received debug-readable-view-changed', payload)
+        this.readableView = payload
+      }),
+    ])
+
+    const unlisteners = settled.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+    const unlistenAll = () => unlisteners.forEach((unlisten) => unlisten())
+
+    try {
+      const failed = settled.find((r) => r.status === 'rejected')
+      if (failed) throw failed.reason
+      // Raw `emit`: `emitToDebugWindow` is gated on `debugWindowReady`, which only the main
+      // window sets.
+      console.log('[DebugWin] Emitting request-initial-debug-logs')
+      await emit('request-initial-debug-logs')
+    } catch (err) {
+      console.error('[DebugWin] Failed to connect to the main window:', err)
+      unlistenAll()
+      return () => {}
     }
+    return unlistenAll
   }
 
   /**
@@ -203,14 +174,37 @@ class DebugStore {
   /**
    * Toggle rendering of newlines in debug logs.
    */
-  toggleDebugRenderNewlines() {
-    this.debugRenderNewlines = !this.debugRenderNewlines
-    console.log('[UI] toggleDebugRenderNewlines', this.debugRenderNewlines)
-    if (this.debugWindowActive) {
-      emit('debug-render-newlines-changed', this.debugRenderNewlines).catch((err) => {
-        console.warn('[UI] Failed to emit debug-render-newlines-changed:', err)
+  toggleReadableView() {
+    this.readableView = !this.readableView
+    console.log('[UI] toggleReadableView', this.readableView)
+    this.emitToDebugWindow('debug-readable-view-changed', this.readableView)
+  }
+
+  /** Listeners for everything the pop-out window sends back. */
+  private async registerDebugWindowListeners() {
+    this.unlistenPopIn = await listen('pop-in-debug', () => {
+      console.log('[UI] Received pop-in-debug request')
+      this.popInDebug()
+    })
+
+    // The window sends this once its own listeners are up, which is also our signal that
+    // it is done making setup IPC calls and is safe to emit to. See emitToDebugWindow.
+    this.unlistenRequestLogs = await listen('request-initial-debug-logs', () => {
+      console.log('[UI] Received request-initial-debug-logs')
+      this.debugWindowReady = true
+      this.emitToDebugWindow('initial-debug-logs', {
+        logs: debugLog.snapshot().map((e) => this.safeIpcEntry(e) as DebugLogEntry),
+        readableView: this.readableView,
       })
-    }
+    })
+
+    this.unlistenClearLogs = await listen('request-clear-debug-logs', () => {
+      this.clearDebugLogs()
+    })
+
+    this.unlistenToggleReadableView = await listen('request-toggle-debug-readable-view', () => {
+      this.toggleReadableView()
+    })
   }
 
   /**
@@ -220,6 +214,12 @@ class DebugStore {
     if (this.debugWindowActive) return
 
     try {
+      // Listeners go up before the window exists. They used to be registered after, which
+      // left a gap where a fast-loading window could announce itself to nobody -- and,
+      // worse, put our own `listen` IPC calls in the same instant as the new window's.
+      this.debugWindowReady = false
+      await this.registerDebugWindowListeners()
+
       const win = new WebviewWindow('debug-logs', {
         url: '/debug',
         title: 'API Debug Logs',
@@ -232,11 +232,13 @@ class DebugStore {
       win.once('tauri://error', (e) => {
         console.error('[UI] Failed to create debug window:', e)
         this.debugWindowActive = false
+        this.debugWindowReady = false
       })
 
       win.once('tauri://destroyed', () => {
         console.log('[UI] Debug window destroyed')
         this.debugWindowActive = false
+        this.debugWindowReady = false
         if (this.unlistenPopIn) {
           this.unlistenPopIn()
           this.unlistenPopIn = null
@@ -249,41 +251,11 @@ class DebugStore {
           this.unlistenClearLogs()
           this.unlistenClearLogs = null
         }
-        if (this.unlistenToggleRenderNewlines) {
-          this.unlistenToggleRenderNewlines()
-          this.unlistenToggleRenderNewlines = null
+        if (this.unlistenToggleReadableView) {
+          this.unlistenToggleReadableView()
+          this.unlistenToggleReadableView = null
         }
       })
-
-      // Listen for "pop in" request from the external window
-      this.unlistenPopIn = await listen('pop-in-debug', () => {
-        console.log('[UI] Received pop-in-debug request')
-        this.popInDebug()
-      })
-
-      // Listen for requests for initial logs from the external window
-      this.unlistenRequestLogs = await listen('request-initial-debug-logs', () => {
-        console.log('[UI] Received request-initial-debug-logs')
-        emit('initial-debug-logs', {
-          logs: this.debugLogs.map((e) => this.safeIpcEntry(e) as DebugLogEntry),
-          renderNewlines: this.debugRenderNewlines,
-        }).catch((err) => {
-          console.warn('[UI] Failed to emit initial-debug-logs:', err)
-        })
-      })
-
-      // Listen for clear requests from the external window
-      this.unlistenClearLogs = await listen('request-clear-debug-logs', () => {
-        this.clearDebugLogs()
-      })
-
-      // Listen for toggle render newlines requests
-      this.unlistenToggleRenderNewlines = await listen(
-        'request-toggle-debug-render-newlines',
-        () => {
-          this.toggleDebugRenderNewlines()
-        },
-      )
 
       this.debugWindowActive = true
     } catch (err) {
@@ -308,6 +280,10 @@ class DebugStore {
         console.warn('[UI] debug-logs window not found by label')
       }
       this.debugWindowActive = false
+      // Cleared here as well as in the `tauri://destroyed` handler, which does not fire on
+      // the branch above where the window could not be found by label. Leaving it set would
+      // keep every subsequent log emitting to a window that is gone.
+      this.debugWindowReady = false
       this.debugModalOpen = true
     } catch (err) {
       console.error('[UI] Error popping in debug window:', err)

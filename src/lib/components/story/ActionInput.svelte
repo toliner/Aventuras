@@ -1,34 +1,40 @@
 <script lang="ts">
   import { tick } from 'svelte'
-  import { ui } from '$lib/stores/ui.svelte'
-  import { story } from '$lib/stores/story.svelte'
-  import { settings } from '$lib/stores/settings.svelte'
-  import type { EntryMetadata } from '$lib/types'
-  import { aiService } from '$lib/services/ai'
-  import { database } from '$lib/services/database'
-  import { SimpleActivationTracker } from '$lib/services/ai/retrieval/EntryRetrievalService'
-  import { type ImageGenerationContext } from '$lib/services/ai'
-  import { hasRequiredCredentials, getProviderDisplayName } from '$lib/services/ai/image'
-  import { TranslationService } from '$lib/services/ai/utils/TranslationService'
+  import { ui, type RetrievalCacheKey } from '#lib/stores/ui.svelte.ts'
+  import { activity } from '#lib/stores/activity.svelte.ts'
+  import { chapterCards } from '#lib/stores/chapterCards.svelte.ts'
+  import {
+    describeActivityError,
+    trackStep,
+    turnOutcome,
+    type TurnEnding,
+  } from '#lib/services/activity/index.ts'
+  import { toRetrievalSnapshot } from '#lib/services/ai/retrieval/index.ts'
+  import { buildTimelineFillBlock } from '#lib/services/ai/generation/index.ts'
+  import { joinPromptBlocks } from '#lib/utils/promptBlocks.ts'
+  import { countTokens } from '#lib/services/tokenizer.ts'
+  import { story } from '#lib/stores/story.svelte.ts'
+  import type { RevertKeep } from '#lib/services/stateTracking/index.ts'
+  import { settings } from '#lib/stores/settings.svelte.ts'
+  import type { ActionInputType, EntryMetadata, Story } from '#lib/types/index.ts'
+  import { aiService } from '#lib/services/ai/index.ts'
+  import { database } from '#lib/services/database.ts'
+  import { SimpleActivationTracker } from '#lib/services/ai/retrieval/EntryRetrievalService.ts'
+  import { TranslationService } from '#lib/services/ai/utils/TranslationService.ts'
   import {
     Send,
     Wand2,
     MessageSquare,
     Brain,
     Sparkles,
-    RefreshCw,
-    X,
     PenLine,
     Square,
-    ImageIcon,
-    Loader2,
     Eye,
     Clock,
     Hourglass,
-  } from 'lucide-svelte'
+  } from '@lucide/svelte'
   import Suggestions from './Suggestions.svelte'
   import GrammarCheck from './GrammarCheck.svelte'
-  import { Button } from '$lib/components/ui/button'
   import {
     emitUserInput,
     emitNarrativeResponse,
@@ -37,15 +43,24 @@
     eventBus,
     type ResponseStreamingEvent,
     type ClassificationCompleteEvent,
-  } from '$lib/services/events'
-  import { isTouchDevice } from '$lib/utils/swipe'
-  import { isAndroid } from '$lib/utils/platform'
+  } from '#lib/services/events.ts'
+  import { isSendKey, sendKeyHint as hintFor, sendKeyPlatform } from '#lib/utils/sendKey.ts'
+  import { isIos } from '#lib/utils/platform.ts'
   import {
-    type NonActionKind,
-    SENTINEL_CONTENT,
-    isSentinelAction,
-    sentinelKind,
-  } from '$lib/utils/sentinelActions'
+    afterBackgroundKeepAlive,
+    holdBackgroundKeepAlive,
+    retainBackgroundKeepAlive,
+    setKeepAliveStage,
+    supportsBackgroundGeneration,
+  } from '#lib/utils/backgroundKeepAlive.ts'
+  import {
+    findPrecedingUserAction,
+    GENERATION_ERROR_SOURCE,
+    trailingAction,
+  } from '#lib/utils/storyEntries.ts'
+  import { errMessage } from '#lib/utils/error.ts'
+  import { cn } from '#lib/utils/cn.ts'
+  import { type NonActionKind, SENTINEL_CONTENT, sentinelKind } from '#lib/utils/sentinelActions.ts'
   import {
     GenerationPipeline,
     retryService,
@@ -53,19 +68,27 @@
     WorldStateTranslationService,
     handleEvent,
     SuggestionsRefreshService,
+    buildLoreManagementCallbacks,
+    buildLoreManagementUICallbacks,
     type PipelineDependencies,
     type PipelineConfig,
     type GenerationContext,
     type RetrievalResult,
     type BackgroundTaskDependencies,
+    type WrittenCharacter,
     type BackgroundTaskInput,
     type PipelineUICallbacks,
     type PipelineEventState,
-  } from '$lib/services/generation'
-  import { InlineImageTracker } from '$lib/services/ai/image'
-  import { CardRulingService } from '$lib/services/card-game/CardRulingService'
-  import type { CardAdjudicationResult } from '$lib/services/card-game/CardRulingService'
-  import { applyCardRuling } from '$lib/services/card-game/reducer'
+  } from '#lib/services/generation/index.ts'
+  import { InlineImageTracker } from '#lib/services/ai/image/index.ts'
+  import { sameBranchScope, type BranchScope } from '#lib/utils/branchScope.ts'
+  import type { GenerationLease } from '#lib/utils/generationLease.ts'
+  import { storyImageMode } from '#lib/utils/image.ts'
+  import {
+    CardRulingService,
+    type CardAdjudicationResult,
+  } from '#lib/services/card-game/CardRulingService.ts'
+  import { applyCardRuling } from '#lib/services/card-game/reducer.ts'
 
   function log(...args: any[]) {
     console.log('[ActionInput]', ...args)
@@ -75,27 +98,55 @@
   // Translation Helper
   // ============================================================================
 
+  /** What the input translation cost, for the turn record. See `InputTranslationTiming`. */
+  type InputTranslationTiming = { startedAt: number; durationMs: number; error?: string }
+
   async function translateUserInput(
     content: string,
     translationSettings: typeof settings.translationSettings,
-  ): Promise<{ promptContent: string; originalInput: string | undefined }> {
+  ): Promise<{
+    promptContent: string
+    originalInput: string | undefined
+    timing?: InputTranslationTiming
+  }> {
     if (!TranslationService.shouldTranslateInput(translationSettings)) {
       return { promptContent: content, originalInput: undefined }
     }
+
+    // Measured here because this runs before the generation path opens the turn record, and
+    // it is a model call on the same critical path as everything the record does cover.
+    const startedAt = Date.now()
+    const timing = (error?: string): InputTranslationTiming => ({
+      startedAt,
+      durationMs: Date.now() - startedAt,
+      error,
+    })
 
     try {
       log('Translating user input', {
         sourceLanguage: translationSettings.sourceLanguage,
       })
-      const result = await aiService.translateInput(content, translationSettings.sourceLanguage)
+      const result = await aiService.translateInput(
+        content,
+        translationSettings.sourceLanguage,
+        story.currentStory?.id,
+      )
       log('Input translated', {
         originalLength: content.length,
         translatedLength: result.translatedContent.length,
       })
-      return { promptContent: result.translatedContent, originalInput: content }
+      return {
+        promptContent: result.translatedContent,
+        originalInput: content,
+        timing: timing(result.failure),
+      }
     } catch (error) {
       log('Input translation failed (non-fatal), using original', error)
-      return { promptContent: content, originalInput: undefined }
+      return {
+        promptContent: content,
+        originalInput: undefined,
+        timing: timing(describeActivityError(error)),
+      }
     }
   }
 
@@ -108,37 +159,34 @@
   let isRawActionChoice = $state(false)
   let stopRequested = false
   let activeAbortController: AbortController | null = null
+  // Set once the narration is complete: what follows does not honour the abort, and a Stop
+  // past this point would leave a saved narration without its world update.
+  let stopUnavailable = $state(false)
   let textareaRef: HTMLTextAreaElement | null = $state(null)
-  let lastImageGenContext = $state<ImageGenerationContext | null>(null)
-  let isManualImageGenRunning = $state(false)
 
   // ============================================================================
   // Derived State
   // ============================================================================
 
-  const canShowManualImageGen = $derived(
-    story.currentStory?.settings?.imageGenerationMode === 'none' && !!lastImageGenContext,
-  )
-
-  const manualImageGenDisabled = $derived.by(() => {
-    if (ui.isGenerating || isManualImageGenRunning) return true
-    return !hasRequiredCredentials()
-  })
-
   const isCreativeMode = $derived(story.storyMode === 'creative-writing')
+  const isCardGame = $derived(story.storyMode === 'card-game')
+  const isActiveDuel = $derived(isCardGame && story.cardGameState?.currentDuel?.status === 'active')
 
-  const sendKeyHint = $derived(
-    isTouchDevice() ? 'Shift+Enter to send' : 'Enter to send, Shift+Enter for new line',
-  )
+  const sendKeyHint = hintFor(sendKeyPlatform())
 
   // Block generation when any service is missing a model or has an invalid profile
   const blockGeneration = $derived(settings.hasGenerationConfigIssues)
+
+  // A second action would bury the first: nothing answers an action once another follows it.
+  const awaitingAnswer = $derived(!!trailingAction(story.entries))
+  const SEND_WAITS =
+    'Generate a response to the action above, or delete it, before sending another.'
 
   // ============================================================================
   // Action Type Configuration
   // ============================================================================
 
-  type ActionType = 'do' | 'say' | 'think' | 'story' | 'free' | 'wait' | 'observe' | 'time'
+  type ActionType = Exclude<ActionInputType, 'continue'>
   type AdventureNonActionKind = Exclude<NonActionKind, 'continue'>
   type InputActionType = Exclude<ActionType, AdventureNonActionKind>
 
@@ -202,7 +250,6 @@
     'observe',
     'time',
   ]
-  const inputActionTypes: ReadonlySet<string> = new Set(['do', 'say', 'think', 'story', 'free'])
   const adventureNonActionKinds: ReadonlySet<string> = new Set(['wait', 'observe', 'time'])
 
   // POV-based prefixes/suffixes
@@ -253,12 +300,6 @@
   // ============================================================================
 
   $effect(() => {
-    const storyId = story.currentStory?.id ?? null
-    if (!storyId || (lastImageGenContext && lastImageGenContext.storyId !== storyId))
-      lastImageGenContext = null
-  })
-
-  $effect(() => {
     ui.setRetryCallback(handleRetry)
     return () => ui.setRetryCallback(null)
   })
@@ -266,6 +307,16 @@
   $effect(() => {
     ui.setRetryLastMessageCallback(handleRetryLastMessage)
     return () => ui.setRetryLastMessageCallback(null)
+  })
+
+  $effect(() => {
+    ui.setRegenerateNarrationCallback(handleRegenerateNarration)
+    return () => ui.setRegenerateNarrationCallback(null)
+  })
+
+  $effect(() => {
+    ui.setGenerateFromActionCallback(handleGenerateFromAction)
+    return () => ui.setGenerateFromActionCallback(null)
   })
 
   $effect(() => {
@@ -289,32 +340,47 @@
   // Builder Functions
   // ============================================================================
 
-  function buildPipelineDependencies(): PipelineDependencies {
+  /**
+   * `scope` is the turn's, captured by the caller, not `story.currentStory` read live:
+   * these run across the whole generation, and a story switch mid-turn would otherwise
+   * point the rest of it at another story's pack.
+   */
+  function buildPipelineDependencies(scope: BranchScope): PipelineDependencies {
     return {
-      shouldUseAgenticRetrieval: (chaptersLength: number) =>
-        aiService.shouldUseAgenticRetrieval(
-          { length: chaptersLength } as any,
-          settings.systemServicesSettings.timelineFill,
+      activity,
+      shouldUseAgenticRetrieval: () =>
+        aiService.shouldUseAgenticRetrieval(settings.systemServicesSettings.timelineFill),
+      runAgenticRetrieval: (options) =>
+        aiService.runAgenticRetrieval({
+          ...options,
+          storyId: scope.storyId,
+          getChapterEntries: story.getChapterEntries.bind(story),
+          getUnchapterizedEntries: story.getUnchapterizedEntries.bind(story),
+        }),
+      // The chapter-read budget is derived from this story's own chapterization threshold, so
+      // it is bound here with the rest of the store rather than read from settings: a chapter
+      // is about `tokenThreshold` tokens by construction. See `story.chapterReadBudget`.
+      runTimelineFill: (visibleEntries, chapters, alreadyInContext, activityParentId) =>
+        aiService.runTimelineFill(
+          scope.storyId,
+          visibleEntries,
+          chapters,
+          story.getChapterEntries.bind(story),
+          alreadyInContext,
+          story.chapterReadBudget,
+          activityParentId,
         ),
-      runAgenticRetrieval: aiService.runAgenticRetrieval.bind(aiService),
-      formatAgenticRetrievalForPrompt: aiService.formatAgenticRetrievalForPrompt.bind(aiService),
-      runTimelineFill: (visibleEntries, chapters) =>
-        aiService.runTimelineFill(visibleEntries, chapters, story.getChapterEntries.bind(story)),
       answerChapterQuestion: (chapterNumber, question, chapters) =>
         aiService.answerChapterQuestion(
+          scope.storyId,
           chapterNumber,
           question,
           chapters,
           story.getChapterEntries.bind(story),
+          story.chapterReadBudget,
         ),
-      answerChapterRangeQuestion: (startChapter, endChapter, question, chapters) =>
-        aiService.answerChapterRangeQuestion(
-          startChapter,
-          endChapter,
-          question,
-          chapters,
-          story.getChapterEntries.bind(story),
-        ),
+      buildWorldStateContext: (worldState, userInput, recentEntries, options) =>
+        aiService.buildWorldStateContext(worldState, userInput, recentEntries, undefined, options),
       getRelevantLorebookEntries: aiService.getRelevantLorebookEntries.bind(aiService),
       streamNarrative: aiService.streamNarrative.bind(aiService),
       classifyResponse: aiService.classifyResponse.bind(aiService),
@@ -322,10 +388,12 @@
       generateImagesForNarrative: (ctx) =>
         aiService.generateImagesForNarrative({
           ...ctx,
-          imageGenerationMode: story.currentStory?.settings?.imageGenerationMode,
-          allCharacters: story.characters,
+          branchId: scope.branchId,
+          getCharacters: () => story.characters,
           imageSettings: settings.systemServicesSettings.imageGeneration,
           getImageProfile: (id) => settings.getImageProfile(id),
+          onPortraitGenerated: (character, portrait) =>
+            story.saveGeneratedPortrait(scope, character, portrait),
         }),
       isImageGenerationEnabled: (storySettings, type) =>
         aiService.isImageGenerationEnabled(storySettings, type),
@@ -333,36 +401,49 @@
       translateSuggestions: aiService.translateSuggestions.bind(aiService),
       generateActionChoices: aiService.generateActionChoices.bind(aiService),
       translateActionChoices: aiService.translateActionChoices.bind(aiService),
-      analyzeBackgroundChangeAndGenerateImage: (storyId, visibleEntries) =>
+      analyzeBackgroundChangeAndGenerateImage: (storyId, visibleEntries, activityParentId) =>
         aiService.analyzeBackgroundChangeAndGenerateImage(
           storyId,
           visibleEntries,
           story.updateCurrentBackgroundImage.bind(story),
+          activityParentId,
         ),
     }
   }
 
-  function buildBackgroundTaskDependencies(): BackgroundTaskDependencies {
+  function buildBackgroundTaskDependencies(storyId: string): BackgroundTaskDependencies {
     return {
       chapterService: {
         analyzeForChapter: aiService.analyzeForChapter.bind(aiService),
         summarizeChapter: aiService.summarizeChapter.bind(aiService),
-        getNextChapterNumber: story.getNextChapterNumber.bind(story),
         addChapter: story.addChapter.bind(story),
       },
       loreManagement: {
         runLoreManagement: aiService.runLoreManagement.bind(aiService),
       },
-      styleReview: { analyzeStyle: aiService.analyzeStyle.bind(aiService) },
+      styleReview: {
+        analyzeStyle: (entries, mode, pov, tense, recentEntriesCount, activityParentId) =>
+          aiService.analyzeStyle(
+            storyId,
+            entries,
+            mode,
+            pov,
+            tense,
+            recentEntriesCount,
+            activityParentId,
+          ),
+      },
     }
   }
 
   function buildBackgroundTaskInput(
+    currentStory: Story,
     countStyleReview: boolean,
     styleReviewSource: string,
   ): BackgroundTaskInput {
-    const storyId = story.currentStory?.id ?? ''
-    const mode = story.currentStory?.mode ?? 'adventure'
+    const storyId = currentStory.id
+    const branchId = currentStory.currentBranchId ?? null
+    const mode = currentStory.mode ?? 'adventure'
 
     return {
       styleReview: {
@@ -373,6 +454,7 @@
         tense: story.tense,
         enabled: settings.systemServicesSettings.styleReviewer.enabled,
         triggerInterval: settings.systemServicesSettings.styleReviewer.triggerInterval,
+        recentEntriesCount: settings.systemServicesSettings.styleReviewer.recentEntriesCount,
         currentCounter: ui.messagesSinceLastStyleReview,
         shouldIncrement: countStyleReview,
         source: styleReviewSource,
@@ -384,7 +466,7 @@
       },
       chapterCheck: {
         storyId,
-        currentBranchId: story.currentStory?.currentBranchId ?? null,
+        currentBranchId: branchId,
         entries: story.entries,
         lastChapterEndIndex: story.lastChapterEndIndex,
         tokensSinceLastChapter: story.tokensSinceLastChapter,
@@ -396,39 +478,34 @@
         pov: story.pov,
         tense: story.tense,
       },
-      loreSession: {
-        storyId,
-        currentBranchId: story.currentStory?.currentBranchId ?? null,
-        lorebookEntries: story.lorebookEntries,
-        chapters: story.currentBranchChapters,
-        mode,
-        pov: story.pov,
-        tense: story.tense,
+      // A thunk: read when the session starts, after the classifier and the chapter check
+      // have run. See BackgroundTaskInput.loreSession. The scope is the turn's, matching the
+      // callbacks below, so a story switch refuses the session instead of misdirecting it.
+      loreSession: () => {
+        const open = story.currentScope
+        if (!open || !sameBranchScope(open, { storyId, branchId })) {
+          throw new Error('The story or branch this chapter belongs to is no longer open')
+        }
+        return {
+          storyId,
+          currentBranchId: branchId,
+          lorebookEntries: story.lorebookEntries,
+          chapters: story.currentBranchChapters,
+          recentEntries: story.getUnchapterizedEntries(),
+          mode,
+          pov: story.pov,
+          tense: story.tense,
+          tokenThreshold: story.memoryConfig.tokenThreshold,
+          chapterBuffer: story.memoryConfig.chapterBuffer,
+        }
       },
-      loreCallbacks: {
-        onCreateEntry: async (entry) => {
-          await story.addLorebookEntry(entry)
-        },
-        onUpdateEntry: story.updateLorebookEntry.bind(story),
-        onDeleteEntry: story.deleteLorebookEntry.bind(story),
-        onMergeEntries: async (entryIds, mergedEntry) => {
-          await story.deleteLorebookEntries(entryIds)
-          await story.addLorebookEntry(mergedEntry)
-        },
-        onQueryChapter: async (chapterNumber, question) => {
-          return aiService.answerChapterQuestion(
-            chapterNumber,
-            question,
-            story.currentBranchChapters,
-            story.getChapterEntries.bind(story),
-          )
-        },
-      },
-      loreUICallbacks: {
-        onStart: ui.startLoreManagement.bind(ui),
-        onProgress: ui.updateLoreManagementProgress.bind(ui),
-        onComplete: ui.finishLoreManagement.bind(ui),
-      },
+      // Built once the narration is in, so the session's changes attach to this turn.
+      loreCallbacks: buildLoreManagementCallbacks(
+        { storyId, branchId },
+        // The chapter is cut after this is built; its lore lands on the chapter's last entry.
+        () => ({ origin: 'chapter', entryId: story.latestChapterEndEntryId() }),
+      ),
+      loreUICallbacks: buildLoreManagementUICallbacks(),
     }
   }
 
@@ -472,17 +549,84 @@
     }
   }
 
+  /** Run once the app is in front, so a toast raised in the background is seen. */
+  function whenVisible(run: () => void) {
+    if (!document.hidden) return run()
+    const onChange = () => {
+      if (document.hidden) return
+      document.removeEventListener('visibilitychange', onChange)
+      run()
+    }
+    document.addEventListener('visibilitychange', onChange)
+  }
+
   /** Send a failure notification if the user was backgrounded during this generation. */
-  async function notifyFailureIfBackgrounded() {
+  async function notifyFailureIfBackgrounded(keepAliveEnded = false) {
+    // After the OS ended the keep-alive, the native side has already posted its own notice.
     if (
+      !keepAliveEnded &&
       ui.wasBackgroundedDuringGeneration &&
+      ui.isAppBackgrounded &&
       settings.experimentalFeatures.generationNotifications
     ) {
       await sendGenerationNotification('', false)
     }
   }
 
+  /**
+   * The key a retrieval result would be stored under right now.
+   *
+   * Call it once the entries are in the state generation will run from, which always means
+   * *after* the user action row exists: the write site captures `story.entries.length`
+   * inside `generateResponse`, by which point `addEntry` (fresh turn) or the restore
+   * (retry, regenerate) has already put it there. Called any earlier it computes a position
+   * one lower than the stored key and can never match.
+   */
+  /** Only right once the story is where retrieval ran: the key carries the position. */
+  function cachedRetrievalFor(actionContent: string): RetrievalResult | null {
+    const key = retrievalKeyFor(actionContent)
+    return key ? ui.retrievalResultFor(key) : null
+  }
+
+  function retrievalKeyFor(actionContent: string): RetrievalCacheKey | null {
+    const current = story.currentStory
+    if (!current) return null
+    return {
+      storyId: current.id,
+      branchId: current.currentBranchId ?? null,
+      position: story.entries.length,
+      actionContent,
+    }
+  }
+
+  /**
+   * Run a generation under its own lease.
+   *
+   * Acquiring is the first thing a handler does, before it touches anything: a refusal then
+   * has nothing to undo, and every side effect written above the acquire would otherwise
+   * inherit an obligation to reverse itself that nothing enforces.
+   *
+   * `generateResponse` takes the lease as a required parameter, so a handler cannot skip
+   * acquiring one. This is the other half — releasing — which a handler copied from another
+   * can lose without the compiler noticing.
+   */
+  async function withGenerationLease(run: (lease: GenerationLease) => Promise<void>) {
+    let lease: GenerationLease
+    try {
+      lease = story.acquireGenerationLease()
+    } catch (error) {
+      ui.showToast(errMessage(error), 'error')
+      return
+    }
+    try {
+      await run(lease)
+    } finally {
+      lease.finish()
+    }
+  }
+
   async function generateResponse(
+    lease: GenerationLease,
     userActionEntryId: string,
     userActionContent: string,
     options?: {
@@ -490,6 +634,7 @@
       styleReviewSource?: string
       cachedRetrievalResult?: RetrievalResult | null
       cardAdjudication?: CardAdjudicationResult | null
+      inputTranslation?: InputTranslationTiming
     },
   ) {
     const countStyleReview = options?.countStyleReview ?? true
@@ -499,10 +644,12 @@
     if (!story.currentStory) return
 
     stopRequested = false
+    stopUnavailable = false
     activeAbortController = new AbortController()
 
     const visualProseMode = story.currentStory.settings?.visualProseMode ?? false
-    const inlineImageMode = story.currentStory.settings?.imageGenerationMode === 'inline'
+    const imageMode = storyImageMode(story.currentStory.settings)
+    const inlineImageMode = imageMode === 'inline'
     const streamingEntryId = crypto.randomUUID()
     const narrationEntryId = crypto.randomUUID()
 
@@ -514,7 +661,7 @@
       model: settings.apiSettings.defaultModel,
       profileId: narrativeProfile?.id,
       profileName: narrativeProfile?.name,
-      reasoningEffort: settings.apiSettings.reasoningEffort ?? 'off',
+      reasoningEffort: settings.apiSettings.reasoningEffort ?? 'none',
       temperature: settings.apiSettings.temperature,
     }
 
@@ -522,8 +669,15 @@
     ui.clearGenerationError()
     ui.clearActionChoices(story.currentStory.id)
     ui.startStreaming(visualProseMode, streamingEntryId)
+    ui.setStreamingNarrationEntry(narrationEntryId)
+    // Show where the narration appears, whatever the auto-scroll setting.
+    ui.resetScrollBreak()
+    ui.requestStoryEndScroll()
 
     const currentStoryRef = story.currentStory
+    // The branch this generation is bound to. Read from the lease, not the live store: the
+    // store's value is what the lease exists to stop moving.
+    const leasedBranchId = lease.branchId
 
     let inlineImageTracker: InlineImageTracker | null = null
     if (inlineImageMode) {
@@ -534,18 +688,70 @@
       )
     }
 
-    // Android: start foreground service to keep process alive when backgrounded
-    const useBackgroundService = isAndroid() && settings.experimentalFeatures.backgroundGeneration
-    if (useBackgroundService) {
-      try {
-        window.AndroidBridge?.startGenerationService()
-      } catch (e) {
-        console.warn('[ActionInput] Failed to start generation foreground service:', e)
-      }
-    }
+    // Keeps the process alive when backgrounded: a foreground service on Android, a continued
+    // processing task on iOS. The OS may end the iOS allowance early; see the expiry callback below.
+    const useBackgroundService =
+      supportsBackgroundGeneration() && settings.experimentalFeatures.backgroundGeneration
+    // Set when the OS ends the keep-alive (the Dynamic Island's Stop, or a system cutoff). The
+    // native side has already posted the "interrupted" notice, so no completion notice follows.
+    let keepAliveEnded = false
+    // A cutoff after the narration keeps it; this says whether its world update ran.
+    let worldUpdated = false
+    // Before the hold's await, which an app switch can land in.
     ui.resetBackgroundedFlag()
+    // What the turn ran into, for the outcome its record closes with.
+    const ending: Omit<TurnEnding, 'stopRequested'> = {}
+    const releaseKeepAlive = useBackgroundService
+      ? await holdBackgroundKeepAlive(() => {
+          keepAliveEnded = true
+          // Before the narration is complete, end the turn like the in-app Stop; from then on,
+          // its save included, only the later phases are cut short.
+          activeAbortController?.abort()
+          if (!stopUnavailable) handleStopGeneration()
+        }, settings.experimentalFeatures.generationNotifications)
+      : () => {}
+    let turnRecordId = ''
+    // Set once the background work is handed off: the record then ends when that work does.
+    let turnEndsLater = false
 
     try {
+      // Inside the try: only its `finally` closes the turn, and a throw before that point
+      // would leave a record nothing can close.
+      const inputTranslation = options?.inputTranslation
+      turnRecordId = activity.startTurn(narrationEntryId, inputTranslation?.startedAt)
+      if (inputTranslation) {
+        activity.recordStep('Translating input', {
+          isLLM: true,
+          startedAt: inputTranslation.startedAt,
+          durationMs: inputTranslation.durationMs,
+          status: inputTranslation.error ? 'failed' : 'done',
+          error: inputTranslation.error,
+        })
+      }
+
+      const actionMetadata =
+        story.entries.find((entry) => entry.id === userActionEntryId)?.metadata ?? null
+      const priorRuling = actionMetadata?.cardRulingDraft
+      let cardAdjudication = options?.cardAdjudication
+      if (
+        !cardAdjudication &&
+        !priorRuling &&
+        !sentinelKind({ type: 'user_action', metadata: actionMetadata })
+      ) {
+        cardAdjudication = await adjudicateCardAction(userActionContent, currentStoryRef)
+        if (cardAdjudication) {
+          await database.updateStoryEntry(userActionEntryId, {
+            metadata: { ...actionMetadata, cardRulingDraft: cardAdjudication.ruling },
+          })
+          await story.refreshEntry(userActionEntryId)
+          story.clearSelectedCards()
+        }
+      }
+      const ruling = cardAdjudication?.ruling ?? priorRuling
+      const campaign = ruling ? story.cardGameState : null
+      const cardState =
+        cardAdjudication?.state ??
+        (campaign && ruling ? applyCardRuling(campaign, ruling) : undefined)
       const worldState = story.worldStateSnapshot
 
       const storyPosition = story.entries.length
@@ -568,17 +774,22 @@
 
       const cfg: PipelineConfig = {
         rawInput: userActionContent,
-        actionType,
+        actionType: actionMetadata?.actionType ?? actionType,
         wasRawActionChoice: false,
-        timelineFillEnabled: settings.systemServicesSettings.timelineFill?.enabled ?? true,
+        memoryRetrievalEnabled: settings.systemServicesSettings.timelineFill?.enabled ?? true,
         storyMode: currentStoryRef.mode ?? 'adventure',
         pov: story.pov,
         tense: story.tense,
-        styleReview: ui.lastStyleReview,
+        // Gated on the setting, not just on the scheduler: `lastStyleReview` is persisted
+        // and restored on load, so a review produced before the feature was switched off
+        // would otherwise keep reaching the narrator prompt forever.
+        styleReview: settings.systemServicesSettings.styleReviewer.enabled
+          ? ui.lastStyleReview
+          : null,
         activationTracker,
         translationSettings: settings.translationSettings,
         imageSettings: {
-          imageGenerationMode: currentStoryRef.settings?.imageGenerationMode ?? 'agentic',
+          imageGenerationMode: imageMode,
           backgroundImagesEnabled: currentStoryRef.settings?.backgroundImagesEnabled ?? false,
           referenceMode: currentStoryRef.settings?.referenceMode ?? false,
         },
@@ -598,7 +809,7 @@
         cachedRetrievalResult: options?.cachedRetrievalResult ?? null,
       }
 
-      const deps = buildPipelineDependencies()
+      const deps = buildPipelineDependencies(lease)
       const pipeline = new GenerationPipeline(deps)
 
       let fullResponse = ''
@@ -657,12 +868,34 @@
       for await (const event of pipeline.execute(ctx, cfg)) {
         if (stopRequested) break
 
+        if (event.type === 'phase_start' && event.phase === 'narrative')
+          setKeepAliveStage('writing')
         handleEvent(event, eventState, eventCallbacks)
 
         if (event.type === 'phase_complete' && event.phase === 'retrieval') {
           const retrievalResult = event.result as RetrievalResult | undefined
-          ui.setLastLorebookRetrieval(retrievalResult?.lorebookRetrievalResult ?? null)
-          ui.setLastRetrievalResult(retrievalResult ?? null)
+          ui.setLastLorebookRetrieval(
+            retrievalResult?.lorebookRetrievalResult ?? null,
+            retrievalResult?.worldStateRetrievalResult ?? null,
+            // Whichever memory mode ran: agentic fills `chapterContext`, static the Q&A.
+            joinPromptBlocks(
+              retrievalResult?.chapterContext ?? null,
+              buildTimelineFillBlock(retrievalResult?.timelineFillResult),
+            ) || null,
+          )
+          // Kept for the narration entry below: the in-memory copy dies with the session.
+          generationMeta.retrievalSnapshot =
+            toRetrievalSnapshot(
+              retrievalResult?.lorebookRetrievalResult,
+              retrievalResult?.worldStateRetrievalResult,
+              countTokens,
+            ) ?? undefined
+          ui.setLastRetrievalResult(retrievalResult ?? null, {
+            storyId: currentStoryRef.id,
+            branchId: leasedBranchId,
+            position: storyPosition,
+            actionContent: userActionContent,
+          })
         }
 
         if (event.type === 'narrative_chunk') {
@@ -677,66 +910,76 @@
 
         if (event.type === 'phase_complete' && event.phase === 'narrative' && fullResponse.trim()) {
           generationMeta.generationTime = Date.now() - generationStartedAt
+          // Before the await: a Stop during the save would end the turn short of its world update.
+          stopUnavailable = true
           narrationEntry = await story.addEntry(
             'narration',
             fullResponse,
+            lease,
             generationMeta,
             fullReasoning || undefined,
             narrationEntryId,
-            options?.cardAdjudication?.state,
-            options?.cardAdjudication?.ruling,
+            cardState,
+            ruling,
           )
           ui.endStreaming()
+          ending.narrationSaved = true
+          setKeepAliveStage('world')
           emitNarrativeResponse(narrationEntry.id, fullResponse)
           if (inlineImageTracker?.hasPendingImages) await inlineImageTracker.flushToDatabase()
         }
 
         if (event.type === 'classification_complete' && narrationEntry) {
+          worldUpdated = true
           eventBus.emit<ClassificationCompleteEvent>({
             type: 'ClassificationComplete',
             messageId: narrationEntry.id,
             result: event.result,
           })
-          await story.applyClassificationResult(event.result, narrationEntry.id)
-          await story.updateEntryTimeEnd(narrationEntry.id)
-
-          if (currentStoryRef.settings?.imageGenerationMode !== 'none') {
-            const presentCharacters = story.characters.filter(
-              (c) =>
-                event.result.scene.presentCharacterNames.includes(c.name) ||
-                c.relationship === 'self',
+          // A world update that failed used to be indistinguishable from a turn that
+          // changed nothing: same empty result, no error, no toast. Say it happened —
+          // the alternative is the player noticing a missing location three turns later.
+          if (event.result._error) {
+            console.error('[ActionInput] World update failed:', event.result._error)
+            ui.showToast(
+              'The world update failed for this response. Some or all changes were not ' +
+                'applied — you can regenerate the response to try again.',
+              'warning',
             )
-            const imageGenChatHistory = story.visibleEntries
-              .filter(
-                (e) => (e.type === 'user_action' || e.type === 'narration') && !isSentinelAction(e),
-              )
-              .map((e) => `${e.type === 'user_action' ? 'USER' : 'ASSISTANT'}:\n${e.content}`)
-              .join('\n\n')
-
-            lastImageGenContext = {
-              storyId: currentStoryRef.id,
-              entryId: narrationEntry.id,
-              narrativeResponse: fullResponse,
-              userAction: userActionContent,
-              presentCharacters,
-              currentLocation:
-                event.result.scene.currentLocationName ?? worldState.currentLocation?.name,
-              chatHistory: imageGenChatHistory,
-              lorebookContext: undefined,
-              referenceMode: currentStoryRef.settings?.referenceMode ?? false,
-            }
           }
+          const entryId = narrationEntry.id
+          const { _error, _salvaged } = event.result
+          let written: WrittenCharacter[] = []
+          // A failed result still runs the entry's bookkeeping: its end time, and with state
+          // tracking its header and maybe a snapshot.
+          await trackStep(
+            activity,
+            'Updating world',
+            {
+              parentId: event.activityParentId,
+              detail: !_error
+                ? undefined
+                : _salvaged
+                  ? 'partly applied'
+                  : 'fallback bookkeeping only',
+            },
+            async () => {
+              written = await story.applyClassificationResult(event.result, entryId)
+              await story.updateEntryTimeEnd(entryId)
+            },
+          )
 
           const translationSettings = settings.translationSettings
           if (TranslationService.shouldTranslateWorldState(translationSettings)) {
             const translationService = new WorldStateTranslationService({
               translateUIElements: aiService.translateUIElements.bind(aiService),
             })
+            const releaseTranslation = retainBackgroundKeepAlive()
             translationService
               .translateEntities(
                 {
+                  storyId: currentStoryRef.id,
                   classificationResult: {
-                    newCharacters: event.result.entryUpdates.newCharacters,
                     newLocations: event.result.entryUpdates.newLocations,
                     newItems: event.result.entryUpdates.newItems,
                     newStoryBeats: event.result.entryUpdates.newStoryBeats,
@@ -748,9 +991,11 @@
                     storyBeats: story.storyBeats,
                   },
                   targetLanguage: translationSettings.targetLanguage,
+                  characters: written,
                 },
                 {
-                  updateCharacter: (id, data) => database.updateCharacter(id, data as any),
+                  updateCharacter: (id, data) => database.updateCharacter(id, data),
+                  getCharacter: (id) => story.characters.find((c) => c.id === id),
                   updateLocation: (id, data) => database.updateLocation(id, data as any),
                   updateItem: (id, data) => database.updateItem(id, data as any),
                   updateStoryBeat: (id, data) => database.updateStoryBeat(id, data as any),
@@ -758,6 +1003,7 @@
                 },
               )
               .catch((err) => log('World state translation failed (non-fatal)', err))
+              .finally(releaseTranslation)
           }
         }
 
@@ -770,26 +1016,44 @@
               }
             | undefined
           if (translationResult?.translated && translationResult.translatedContent) {
-            await database.updateStoryEntry(narrationEntry.id, {
-              translatedContent: translationResult.translatedContent,
-              translationLanguage: translationResult.targetLanguage,
-            })
-            await story.refreshEntry(narrationEntry.id)
+            const entryId = narrationEntry.id
+            const { translatedContent, targetLanguage } = translationResult
+            await trackStep(
+              activity,
+              'Saving translation',
+              { parentId: event.activityParentId },
+              async () => {
+                await database.updateStoryEntry(entryId, {
+                  translatedContent,
+                  translationLanguage: targetLanguage,
+                })
+                await story.refreshEntry(entryId)
+              },
+            )
           }
         }
 
         if (event.type === 'error' && event.fatal) {
           console.error('[ActionInput] Fatal pipeline error:', event.error)
+          ending.fatalError = describeActivityError(event.error)
           break
         }
       }
 
-      ui.updateActivationData(activationTracker, currentStoryRef.id)
+      // Before the activations are kept: an abandoned turn leaves nothing sticky.
       if (stopRequested) return
+      ui.updateActivationData(activationTracker, currentStoryRef.id)
 
       if (!fullResponse.trim()) {
-        const errorMessage = 'The AI returned an empty response after 3 attempts. Please try again.'
-        const errorEntry = await story.addEntry('system', errorMessage)
+        // The reason when the pipeline gave one: with reporting off, nothing else shows it.
+        const errorMessage = ending.fatalError
+          ? `The narration could not be generated: ${ending.fatalError}`
+          : 'The narration could not be generated. Please try again.'
+        ending.emptyResponse = errorMessage
+        const errorEntry = await story.addEntry('system', errorMessage, lease, {
+          source: GENERATION_ERROR_SOURCE,
+        })
+        activity.rebindTurn(narrationEntryId, errorEntry.id)
         ui.setGenerationError({
           message: errorMessage,
           errorEntryId: errorEntry.id,
@@ -797,7 +1061,21 @@
           timestamp: Date.now(),
         })
 
-        await notifyFailureIfBackgrounded()
+        await notifyFailureIfBackgrounded(keepAliveEnded)
+        return
+      }
+
+      // The user stopped it from the Island: the story is saved, and no speech or other work is started.
+      if (keepAliveEnded) {
+        if (ending.narrationSaved && !worldUpdated) {
+          whenVisible(() =>
+            ui.showToast(
+              'Background time ran out before the world update for the last response. ' +
+                'Regenerate it to apply its changes.',
+              'warning',
+            ),
+          )
+        }
         return
       }
 
@@ -809,22 +1087,76 @@
         emitTTSQueued(narrationEntry.id, fullResponse)
       }
 
-      const coordinator = new BackgroundTaskCoordinator(buildBackgroundTaskDependencies())
-      const input = buildBackgroundTaskInput(countStyleReview, styleReviewSource)
-      if (!story.memoryConfig.autoSummarize) input.chapterCheck.tokensOutsideBuffer = 0
+      const coordinator = new BackgroundTaskCoordinator(
+        buildBackgroundTaskDependencies(currentStoryRef.id),
+      )
+      const input = buildBackgroundTaskInput(currentStoryRef, countStyleReview, styleReviewSource)
+      const bgStoryId = currentStoryRef.id
+      const bgBranchId = leasedBranchId
+      // Another chapter still being created, or another lore run holding the branch, would
+      // have this turn cut a second chapter whose own lore management is then refused.
+      if (!story.memoryConfig.autoSummarize || chapterCards.busy(bgStoryId, bgBranchId)) {
+        input.chapterCheck.tokensOutsideBuffer = 0
+      }
+      const afterTurnId = activity.startStep('After the turn', { recordId: turnRecordId })
+      input.activity = activity
+      input.activityParentId = afterTurnId
+      input.onTurnWorkEnded = (recordedAnything) => {
+        if (recordedAnything) activity.endStep(afterTurnId)
+        else activity.discardStep(afterTurnId)
+        activity.endRecord(turnRecordId)
+      }
+      input.onChapterCheck = (active) => ui.setChapterCheckActive(bgStoryId, bgBranchId, active)
+      input.chapterCard = {
+        cards: chapterCards.cards,
+        anchorEntryId: narrationEntryId,
+        openRecord: (key) => activity.startRecord(key, 'chapter'),
+        reopenRecord: (key) => activity.reopenRecord(key),
+        closeRecord: (id) => activity.endRecord(id),
+        cutState: (cut) => {
+          const open = story.currentScope
+          if (!open || !sameBranchScope(open, { storyId: bgStoryId, branchId: bgBranchId })) {
+            return 'closed'
+          }
+          if (chapterCards.busy(bgStoryId, bgBranchId)) return 'busy'
+          const start = story.lastChapterEndIndex
+          // The same text too, not only the same entries: an edit would leave the summary stale.
+          const unchanged = cut.entries.every((entry, i) => {
+            const live = story.entries[start + i]
+            return live?.id === entry.id && live.content === entry.content
+          })
+          return unchanged ? 'open' : 'closed'
+        },
+      }
+      turnEndsLater = true
+      // Deliberately not awaited — but the flag has to outlive the call, or the Memory
+      // view will offer to create a chapter while this one is being created.
+      ui.setBackgroundTasksActive(bgStoryId, bgBranchId, true)
+      const releaseBackgroundTasks = retainBackgroundKeepAlive()
+      setKeepAliveStage('finishing')
       coordinator
         .runBackgroundTasks(input)
         .catch((err) => log('Background tasks failed (non-fatal)', err))
+        .finally(() => {
+          ui.setBackgroundTasksActive(bgStoryId, bgBranchId, false)
+          releaseBackgroundTasks()
+        })
 
-      // Android: notify user that generation completed while app is still backgrounded.
-      // Awaited so the foreground service isn't torn down before the notification fires.
-      if (
-        ui.wasBackgroundedDuringGeneration &&
-        ui.isAppBackgrounded &&
-        settings.experimentalFeatures.generationNotifications
-      ) {
-        await sendGenerationNotification(fullResponse, true)
+      // Notify the user that generation completed while the app is still backgrounded. On iOS it
+      // waits for the keep-alive to go idle, so it lands with the Dynamic Island's "complete" and
+      // the task is not torn down first; Android has no such display and notifies at once.
+      const notifyCompletion = async () => {
+        if (
+          !keepAliveEnded &&
+          ui.wasBackgroundedDuringGeneration &&
+          ui.isAppBackgrounded &&
+          settings.experimentalFeatures.generationNotifications
+        ) {
+          await sendGenerationNotification(fullResponse, true)
+        }
       }
+      if (useBackgroundService && isIos()) afterBackgroundKeepAlive(notifyCompletion)
+      else await notifyCompletion()
     } catch (error) {
       // Only suppress handling when the user explicitly requested a stop.
       // An AbortError that arrives with stopRequested=false means the request
@@ -837,29 +1169,57 @@
       const errorMessage = ui.wasBackgroundedDuringGeneration
         ? `Generation may have been interrupted while the app was in the background. ${baseMessage}`
         : baseMessage
-      const errorEntry = await story.addEntry('system', `Generation failed: ${errorMessage}`)
-      ui.setGenerationError({
-        message: errorMessage,
-        errorEntryId: errorEntry.id,
-        userActionEntryId,
-        timestamp: Date.now(),
-      })
+      ending.caughtError = errorMessage
+      if (ending.narrationSaved && currentStoryRef.mode === 'card-game') {
+        ui.showToast(errorMessage, 'error')
+        await notifyFailureIfBackgrounded(keepAliveEnded)
+        return
+      }
+      // The fallback must not be able to trip the same wire that brought us here. If the
+      // story or branch moved under the generation, `addEntry` refuses — and throwing again
+      // from the handler would lose the error entirely, leaving an unhandled rejection and
+      // no Retry affordance.
+      try {
+        const errorEntry = await story.addEntry(
+          'system',
+          `Generation failed: ${errorMessage}`,
+          lease,
+          { source: GENERATION_ERROR_SOURCE },
+        )
+        // A narration already saved keeps its record; the failed step tells what went wrong.
+        if (!ending.narrationSaved) activity.rebindTurn(narrationEntryId, errorEntry.id)
+        ui.setGenerationError({
+          message: errorMessage,
+          errorEntryId: errorEntry.id,
+          userActionEntryId,
+          timestamp: Date.now(),
+        })
+      } catch (recordError) {
+        console.error('[ActionInput] Could not record the failure entry:', recordError)
+        ui.showToast(errorMessage, 'error')
+      }
 
-      await notifyFailureIfBackgrounded()
+      await notifyFailureIfBackgrounded(keepAliveEnded)
     } finally {
+      inlineImageTracker?.abandon()
       ui.endStreaming()
       ui.setGenerating(false)
       ui.setGenerationStatus('')
-      activeAbortController = null
-
-      // Android: always stop the foreground service when generation ends
-      if (useBackgroundService) {
-        try {
-          window.AndroidBridge?.stopGenerationService()
-        } catch (e) {
-          console.warn('[ActionInput] Failed to stop generation foreground service:', e)
-        }
+      // Closes the turn even when a step was left running, so the record is bounded.
+      if (!turnEndsLater) {
+        const { outcome, error } = turnOutcome({ ...ending, stopRequested })
+        activity.endRecord(turnRecordId, outcome, error)
       }
+      activeAbortController = null
+      stopUnavailable = false
+
+      releaseKeepAlive(
+        ending.fatalError || ending.caughtError || ending.emptyResponse
+          ? 'failed'
+          : stopRequested
+            ? 'stopped'
+            : 'done',
+      )
     }
   }
 
@@ -892,7 +1252,7 @@
         }
 
         const protagonist = story.characters.find((c) => c.relationship === 'self')
-        const promptContext: import('$lib/services/generation/phases/PostGenerationPhase').PromptContext =
+        const promptContext: import('#lib/services/generation/phases/PostGenerationPhase.ts').PromptContext =
           {
             mode: 'adventure',
             pov: story.pov,
@@ -960,13 +1320,6 @@
         entries: story.entries,
         pendingQuests: story.pendingQuests,
         storyMode: story.storyMode,
-        pov: story.pov,
-        tense: story.tense,
-        protagonistName,
-        genre: story.currentStory.genre ?? undefined,
-        settingDescription: story.currentStory.description ?? undefined,
-        tone: story.currentStory.settings?.tone ?? undefined,
-        themes: story.currentStory.settings?.themes ?? undefined,
         lastLorebookRetrieval: ui.lastLorebookRetrieval?.all ?? null,
         translationSettings: settings.translationSettings,
       })
@@ -996,88 +1349,80 @@
     document.querySelector('textarea')?.focus()
   }
 
-  async function handleManualImageGeneration() {
-    if (!lastImageGenContext || manualImageGenDisabled) return
-    const storySettings = story.currentStory?.settings
-    if (!storySettings || storySettings.imageGenerationMode === 'none') return
-    isManualImageGenRunning = true
-    try {
-      await aiService.generateImagesForNarrative({
-        ...lastImageGenContext,
-        imageGenerationMode: story.currentStory?.settings?.imageGenerationMode,
-        allCharacters: story.characters,
-        imageSettings: settings.systemServicesSettings.imageGeneration,
-        getImageProfile: (id) => settings.getImageProfile(id),
-      })
-    } catch (error) {
-      log('Manual image generation failed (non-fatal)', error)
-    } finally {
-      isManualImageGenRunning = false
-    }
-  }
-
-  function isInputActionType(value: string | undefined): value is InputActionType {
-    return value !== undefined && inputActionTypes.has(value)
-  }
-
   function isAdventureNonActionKind(value: ActionType): value is AdventureNonActionKind {
     return adventureNonActionKinds.has(value)
   }
 
-  async function submitNonAction(kind: NonActionKind) {
-    if (ui.isGenerating || blockGeneration || !story.currentStory) return
-
-    ui.clearGenerationError()
-    ui.resetScrollBreak()
-    ui.clearSuggestions(story.currentStory.id)
-
-    const content = SENTINEL_CONTENT[kind]
-    const embeddedImageIds = await database.getEmbeddedImageIdsForStory(story.currentStory.id)
-    ui.createRetryBackup(
-      story.currentStory.id,
-      story.entries,
-      story.characters,
-      story.locations,
-      story.items,
-      story.storyBeats,
-      embeddedImageIds,
-      content,
-      content,
-      kind,
-      false,
-      story.currentStory.timeTracker,
-    )
-
-    const userActionEntry = await story.addEntry('user_action', content, { actionType: kind })
-
-    await tick()
-
-    await generateResponse(userActionEntry.id, content)
+  function canSubmit(): boolean {
+    if (ui.isGenerating || ui.regeneratePending || blockGeneration || !story.currentStory)
+      return false
+    if (awaitingAnswer) {
+      ui.showToast(SEND_WAITS, 'info')
+      return false
+    }
+    return true
   }
 
-  async function handleSubmit() {
-    if (!inputValue.trim() || ui.isGenerating || !story.currentStory) return
+  async function adjudicateCardAction(content: string, currentStory: Story) {
+    const campaign = story.cardGameState
+    if (currentStory.mode !== 'card-game' || campaign?.currentDuel?.status !== 'active') return null
 
+    const wasGenerating = ui.isGenerating
+    const previousStatus = ui.generationStatus
+    const previousStopUnavailable = stopUnavailable
+    stopUnavailable = true
+    ui.setGenerating(true)
+    ui.setGenerationStatus('Adjudicating card effects…')
+    try {
+      return await new CardRulingService(currentStory.id).adjudicate(
+        content,
+        [...story.selectedCardInstanceIds],
+        campaign,
+        currentStory.settings?.cardRulingStyle ?? 'dramatic',
+      )
+    } finally {
+      ui.setGenerating(wasGenerating)
+      ui.setGenerationStatus(previousStatus)
+      stopUnavailable = previousStopUnavailable
+    }
+  }
+
+  async function startTurn(
+    lease: GenerationLease,
+    currentStory: Story,
+    content: string,
+    rawInput: string,
+    kind: ActionInputType,
+    wasRawActionChoice = false,
+  ) {
     ui.clearGenerationError()
     ui.resetScrollBreak()
-    ui.clearSuggestions(story.currentStory.id)
+    ui.clearSuggestions(currentStory.id)
 
-    const rawInput = inputValue.trim()
-    const wasRawActionChoice = isRawActionChoice
-    const forceFreeMode = settings.uiSettings.disableActionPrefixes
+    const isNonAction = !!sentinelKind({ type: 'user_action', metadata: { actionType: kind } })
+    const {
+      promptContent,
+      originalInput,
+      timing: inputTranslation,
+    } = isNonAction
+      ? { promptContent: content, originalInput: undefined, timing: undefined }
+      : await translateUserInput(content, settings.translationSettings)
 
-    let content: string
-    if (isCreativeMode || story.storyMode === 'card-game' || wasRawActionChoice || forceFreeMode)
-      content = rawInput
-    else content = actionPrefixes[actionType] + rawInput + actionSuffixes[actionType]
+    let cardAdjudication: CardAdjudicationResult | null
+    try {
+      cardAdjudication = await adjudicateCardAction(promptContent, currentStory)
+    } catch (error) {
+      inputValue = rawInput
+      isRawActionChoice = wasRawActionChoice
+      ui.showToast(`Card ruling failed: ${errMessage(error)}`, 'error')
+      return
+    }
 
-    isRawActionChoice = false
-    inputValue = ''
-    if (textareaRef) textareaRef.scrollTop = 0
-
-    const embeddedImageIds = await database.getEmbeddedImageIdsForStory(story.currentStory.id)
+    await story.ensureStartCheckpoint(lease)
+    const embeddedImageIds = await database.getEmbeddedImageIdsForStory(currentStory.id)
     ui.createRetryBackup(
-      story.currentStory.id,
+      currentStory.id,
+      lease.branchId,
       story.entries,
       story.characters,
       story.locations,
@@ -1086,46 +1431,16 @@
       embeddedImageIds,
       content,
       rawInput,
-      actionType,
+      kind,
       wasRawActionChoice,
-      story.currentStory.timeTracker,
+      currentStory.timeTracker,
+      settings.experimentalFeatures.stateTracking,
     )
 
-    const { promptContent, originalInput } = await translateUserInput(
-      content,
-      settings.translationSettings,
-    )
-
-    let cardAdjudication: CardAdjudicationResult | null = null
-    const activeDuel = story.cardGameState?.currentDuel
-    if (story.storyMode === 'card-game' && activeDuel?.status === 'active') {
-      ui.setGenerating(true)
-      ui.setGenerationStatus('Adjudicating card effects...')
-      try {
-        cardAdjudication = await new CardRulingService(story.currentStory.id).adjudicate(
-          promptContent,
-          story.selectedCardInstanceIds,
-          story.cardGameState!,
-          story.currentStory.settings?.cardRulingStyle ?? 'dramatic',
-        )
-      } catch (error) {
-        inputValue = rawInput
-        ui.showToast(
-          error instanceof Error ? `Card ruling failed: ${error.message}` : 'Card ruling failed',
-          'error',
-        )
-        return
-      } finally {
-        ui.setGenerating(false)
-        ui.setGenerationStatus('')
-      }
-    }
-
-    const userActionEntry = await story.addEntry(
-      'user_action',
-      promptContent,
-      cardAdjudication ? { cardRulingDraft: cardAdjudication.ruling } : undefined,
-    )
+    const userActionEntry = await story.addEntry('user_action', promptContent, lease, {
+      actionType: kind,
+      cardRulingDraft: cardAdjudication?.ruling,
+    })
     if (cardAdjudication) story.clearSelectedCards()
 
     if (originalInput) {
@@ -1133,101 +1448,177 @@
       await story.refreshEntry(userActionEntry.id)
     }
 
-    emitUserInput(content, isCreativeMode ? 'direction' : forceFreeMode ? 'free' : actionType)
+    emitUserInput(content, isCreativeMode && !isNonAction ? 'direction' : kind)
     await tick()
-
-    await generateResponse(userActionEntry.id, content, { cardAdjudication })
+    await generateResponse(lease, userActionEntry.id, promptContent, {
+      cardAdjudication,
+      inputTranslation,
+    })
   }
 
-  async function handleStopGeneration() {
-    if (stopRequested || ui.isRetryingLastMessage) return
+  async function submitNonAction(kind: NonActionKind) {
+    const currentStory = story.currentStory
+    if (!currentStory || isActiveDuel || !canSubmit()) return
+    if (kind !== 'continue' && story.storyMode !== 'adventure') return
+    await withGenerationLease((lease) =>
+      startTurn(lease, currentStory, SENTINEL_CONTENT[kind], '', kind),
+    )
+  }
+
+  async function handleSubmit() {
+    const currentStory = story.currentStory
+    if (!currentStory || !inputValue.trim() || !canSubmit()) return
+
+    await withGenerationLease(async (lease) => {
+      const rawInput = inputValue.trim()
+      const wasRawActionChoice = isRawActionChoice
+      const isFree =
+        isCreativeMode ||
+        isCardGame ||
+        wasRawActionChoice ||
+        settings.uiSettings.disableActionPrefixes
+      const kind = isFree ? 'free' : actionType
+      const content = isFree
+        ? rawInput
+        : actionPrefixes[actionType] + rawInput + actionSuffixes[actionType]
+
+      isRawActionChoice = false
+      inputValue = ''
+      if (textareaRef) textareaRef.scrollTop = 0
+
+      await startTurn(lease, currentStory, content, rawInput, kind, wasRawActionChoice)
+    })
+  }
+
+  const stopBlockedBy = $derived(
+    stopUnavailable
+      ? 'Stop is not available at the moment: the turn is finishing steps that cannot be interrupted.'
+      : null,
+  )
+
+  // Abandons the request and leaves the action in place, for the reader to generate from or edit.
+  function handleStopGeneration() {
+    if (stopRequested || stopBlockedBy) return
 
     stopRequested = true
     activeAbortController?.abort()
     ui.endStreaming()
     ui.setGenerating(false)
-
-    const backup = ui.retryBackup
-    if (!backup || !story.currentStory || backup.storyId !== story.currentStory.id) {
-      if (backup) ui.clearRetryBackup()
-      return
-    }
-
-    ui.clearGenerationError()
-    ui.clearSuggestions(story.currentStory.id)
-    ui.clearActionChoices(story.currentStory.id)
-
-    if (backup.hasFullState) {
-      ui.restoreActivationData(backup.activationData, backup.storyPosition)
-    }
-    ui.setLastLorebookRetrieval(null)
+    // The stopped turn kept none of its activations, so the next one runs retrieval again.
     ui.setLastRetrievalResult(null)
-
-    const result = await retryService.handleStopGeneration(
-      backup,
-      {
-        restoreFromRetryBackup: story.restoreFromRetryBackup.bind(story),
-        deleteEntriesFromPosition: story.deleteEntriesFromPosition.bind(story),
-        deleteEntitiesCreatedAfterBackup: story.deleteEntitiesCreatedAfterBackup.bind(story),
-        restoreCharacterSnapshots: story.restoreCharacterSnapshots.bind(story),
-        restoreTimeTrackerSnapshot: story.restoreTimeTrackerSnapshot.bind(story),
-        lockRetryInProgress: story.lockRetryInProgress.bind(story),
-        unlockRetryInProgress: story.unlockRetryInProgress.bind(story),
-        restoreActivationData: ui.restoreActivationData.bind(ui),
-        clearActivationData: () => ui.clearActivationData(),
-        setLastLorebookRetrieval: ui.setLastLorebookRetrieval.bind(ui),
-      },
-      {
-        clearGenerationError: () => ui.clearGenerationError(),
-        clearSuggestions: () => ui.clearSuggestions(story.currentStory!.id),
-        clearActionChoices: () => ui.clearActionChoices(story.currentStory!.id),
-      },
-    )
-
-    if (result.success) {
-      await tick()
-      const safeActionType = isInputActionType(result.restoredActionType)
-        ? result.restoredActionType
-        : 'do'
-      actionType = safeActionType
-      isRawActionChoice = result.restoredWasRawActionChoice ?? false
-      if (!sentinelKind({ type: 'user_action', metadata: { actionType: backup.actionType } })) {
-        inputValue = result.restoredRawInput ?? ''
-      }
-    }
-    ui.clearRetryBackup(true)
+    ui.setLastLorebookRetrieval(null)
   }
 
   async function handleRetry() {
     const error = ui.lastGenerationError
     if (!error || ui.isGenerating) return
-
-    const userActionEntry = story.entries.find((e) => e.id === error.userActionEntryId)
-    if (!userActionEntry) {
-      ui.clearGenerationError()
+    if (
+      isCardGame &&
+      (story.entries.at(-1)?.id !== error.errorEntryId ||
+        story.entries.at(-2)?.id !== error.userActionEntryId)
+    )
       return
-    }
 
-    await story.deleteEntry(error.errorEntryId)
-    ui.clearGenerationError()
+    await withGenerationLease(async (lease) => {
+      const userActionEntry = story.entries.find((e) => e.id === error.userActionEntryId)
+      if (!userActionEntry) {
+        ui.clearGenerationError()
+        return
+      }
 
-    const draft = userActionEntry.metadata?.cardRulingDraft
-    const cardAdjudication =
-      draft && story.cardGameState
-        ? { ruling: draft, state: applyCardRuling(story.cardGameState, draft) }
-        : null
-    await generateResponse(userActionEntry.id, userActionEntry.content, {
-      countStyleReview: false,
-      styleReviewSource: 'retry-error',
-      cardAdjudication,
+      try {
+        // The lease is this generation's own, so the guard lets it through: clearing the
+        // failed entry before regenerating is the holder tidying up after itself.
+        await story.deleteEntry(error.errorEntryId, lease)
+      } catch (err) {
+        // Regenerating over an entry that could not be removed would leave the failed one
+        // above the new narration, so the retry stops here.
+        ui.showToast(errMessage(err), 'error')
+        return
+      }
+      ui.clearGenerationError()
+
+      await generateResponse(lease, userActionEntry.id, userActionEntry.content, {
+        countStyleReview: false,
+        styleReviewSource: 'retry-error',
+      })
     })
   }
 
-  function dismissError() {
-    ui.clearGenerationError()
+  /**
+   * Regenerate a narration that has no matching retry backup. That is not the rare case
+   * the name suggests: `ui.retryBackup` lives in an in-memory SvelteMap, so it is gone
+   * after any app restart or story switch, and this is then the only regenerate available
+   * for the last narration.
+   *
+   * Unlike `handleRetryLastMessage`, there is no pre-generation snapshot to restore from,
+   * so the world state has to be unwound from what the entry itself recorded --
+   * `undoNarrationForRegenerate`. Skipping that step let the discarded narration's
+   * classification stay applied while the replacement's was added on top: story time
+   * advanced twice for one user action, and entities it invented outlived it.
+   */
+  async function handleRegenerateNarration(entryId: string, keep?: RevertKeep) {
+    if (ui.isGenerating) return
+
+    const userActionEntry = findPrecedingUserAction(story.entries, entryId)
+    if (!userActionEntry) return
+
+    // Claimed before the undo, which is itself an asynchronous write on this generation's
+    // behalf.
+    await withGenerationLease(async (lease) => {
+      let undo: { entitiesUndone: boolean; timeUndone: boolean }
+      try {
+        undo = await story.undoNarrationForRegenerate(entryId, lease, keep)
+      } catch (error) {
+        ui.showToast(errMessage(error), 'error')
+        return
+      }
+
+      // Entity changes are only reversible when State Tracking recorded the entry's changes.
+      // Say so rather than leaving the user to notice a stray character later.
+      if (!undo.entitiesUndone) {
+        ui.showToast(
+          'Regenerating: story time was restored, but characters, locations or items the ' +
+            'previous response added could not be undone. Enable State Tracking in ' +
+            'Experimental Features to make these reversible.',
+          'warning',
+        )
+      }
+
+      // After the undo: a regenerated imported reply is the story's first turn, and a checkpoint
+      // on that reply would go with it.
+      await story.ensureStartCheckpoint(lease)
+
+      // The rewind above put the story back exactly where the previous turn's retrieval was
+      // computed, so that result is still the right one — same branch, same position, same
+      // action. Read after the undo, since the key is position-sensitive.
+      await generateResponse(lease, userActionEntry.id, userActionEntry.content, {
+        countStyleReview: false,
+        styleReviewSource: 'regenerate',
+        cachedRetrievalResult: cachedRetrievalFor(userActionEntry.content),
+      })
+    })
   }
 
-  async function handleRetryLastMessage() {
+  /** Answer an action that ends the story: nothing to undo, so the turn starts from there. */
+  async function handleGenerateFromAction(entryId: string) {
+    if (ui.isGenerating || story.isGenerationLeaseHeld || !story.currentStory) return
+
+    const userActionEntry = trailingAction(story.entries)
+    if (userActionEntry?.id !== entryId) return
+    const storyId = story.currentStory.id
+
+    await withGenerationLease(async (lease) => {
+      ui.clearSuggestions(storyId)
+      await story.ensureStartCheckpoint(lease)
+      await generateResponse(lease, userActionEntry.id, userActionEntry.content, {
+        styleReviewSource: 'generate-from-action',
+        cachedRetrievalResult: cachedRetrievalFor(userActionEntry.content),
+      })
+    })
+  }
+
+  async function handleRetryLastMessage(keep: RevertKeep) {
     const backup = ui.retryBackup
     console.log('[handleRetryLastMessage] called', {
       hasBackup: !!backup,
@@ -1239,116 +1630,107 @@
       return
     }
 
-    const storyId = story.currentStory.id
+    const currentStory = story.currentStory
+    const storyId = currentStory.id
+    const actionBeingRetried = story.entries.find(
+      (entry) => entry.position >= backup.entryCountBeforeAction && entry.type === 'user_action',
+    )
 
-    ui.clearGenerationError()
-    ui.clearSuggestions(storyId)
-    ui.clearActionChoices(storyId)
-    ui.setLastRetrievalResult(null)
-    lastImageGenContext = null
-
-    const result = await retryService.handleRetryLastMessage(
-      backup,
-      {
-        restoreFromRetryBackup: story.restoreFromRetryBackup.bind(story),
-        deleteEntriesFromPosition: story.deleteEntriesFromPosition.bind(story),
-        deleteEntitiesCreatedAfterBackup: story.deleteEntitiesCreatedAfterBackup.bind(story),
-        restoreCharacterSnapshots: story.restoreCharacterSnapshots.bind(story),
-        restoreTimeTrackerSnapshot: story.restoreTimeTrackerSnapshot.bind(story),
-        lockRetryInProgress: story.lockRetryInProgress.bind(story),
-        unlockRetryInProgress: story.unlockRetryInProgress.bind(story),
-        restoreActivationData: ui.restoreActivationData.bind(ui),
-        clearActivationData: () => ui.clearActivationData(),
-        setLastLorebookRetrieval: ui.setLastLorebookRetrieval.bind(ui),
-      },
-      {
-        clearGenerationError: () => ui.clearGenerationError(),
-        clearSuggestions: () => ui.clearSuggestions(storyId),
-        clearActionChoices: () => ui.clearActionChoices(storyId),
-        clearImageContext: () => {
-          lastImageGenContext = null
+    // Claimed before the rewind, which deletes entries and entities on this generation's
+    // behalf before the model is ever called.
+    await withGenerationLease(async (lease) => {
+      const result = await retryService.handleRetryLastMessage(
+        backup,
+        {
+          restoreFromRetryBackup: story.restoreFromRetryBackup.bind(story),
+          deleteEntriesFromPosition: story.deleteEntriesFromPosition.bind(story),
+          deleteEntitiesCreatedAfterBackup: story.deleteEntitiesCreatedAfterBackup.bind(story),
+          restoreCharacterSnapshots: story.restoreCharacterSnapshots.bind(story),
+          restoreTimeTrackerSnapshot: story.restoreTimeTrackerSnapshot.bind(story),
+          assertEntriesRemovable: story.assertEntriesRemovable.bind(story),
+          rewindThroughRecords: (position) => story.rewindForRetry(position, keep),
+          lockRetryInProgress: story.lockRetryInProgress.bind(story),
+          unlockRetryInProgress: story.unlockRetryInProgress.bind(story),
+          restoreActivationData: ui.restoreActivationData.bind(ui),
+          clearActivationData: () => ui.clearActivationData(),
+          setLastLorebookRetrieval: ui.setLastLorebookRetrieval.bind(ui),
         },
-      },
-    )
+        {
+          clearGenerationError: () => ui.clearGenerationError(),
+          clearSuggestions: () => ui.clearSuggestions(storyId),
+          clearActionChoices: () => ui.clearActionChoices(storyId),
+        },
+        lease,
+      )
 
-    if (!result.success) return
-
-    await tick()
-
-    const retrySentinelKind = sentinelKind({
-      type: 'user_action',
-      metadata: { actionType: backup.actionType },
-    })
-    if (retrySentinelKind) {
-      ui.setRetryingLastMessage(true)
-      try {
-        await submitNonAction(retrySentinelKind)
-      } finally {
-        ui.setRetryingLastMessage(false)
+      if (!result.success) {
+        ui.showToast(result.error ?? 'Could not restore the story', 'error')
+        return
       }
-      return
-    }
 
-    const { promptContent, originalInput } = await translateUserInput(
-      backup.userActionContent,
-      settings.translationSettings,
-    )
-    let cardAdjudication: CardAdjudicationResult | null = null
-    if (story.storyMode === 'card-game' && story.cardGameState?.currentDuel?.status === 'active') {
-      ui.setGenerating(true)
-      ui.setGenerationStatus('Adjudicating card effects...')
-      try {
-        cardAdjudication = await new CardRulingService(story.currentStory.id).adjudicate(
-          promptContent,
-          [],
-          story.cardGameState,
-          story.currentStory.settings?.cardRulingStyle ?? 'dramatic',
-        )
-      } finally {
-        ui.setGenerating(false)
-        ui.setGenerationStatus('')
+      await tick()
+
+      const kind = backup.actionType
+      const nonAction = sentinelKind({ type: 'user_action', metadata: { actionType: kind } })
+      const recordedRuling = actionBeingRetried?.metadata?.cardRulingDraft
+      const {
+        promptContent,
+        originalInput,
+        timing: inputTranslation,
+      } = recordedRuling && actionBeingRetried
+        ? {
+            promptContent: actionBeingRetried.content,
+            originalInput: actionBeingRetried.originalInput,
+            timing: undefined,
+          }
+        : nonAction
+          ? {
+              promptContent: SENTINEL_CONTENT[nonAction],
+              originalInput: undefined,
+              timing: undefined,
+            }
+          : await translateUserInput(backup.userActionContent, settings.translationSettings)
+      let cardAdjudication: CardAdjudicationResult | null = null
+      if (!recordedRuling && !nonAction) {
+        try {
+          cardAdjudication = await adjudicateCardAction(promptContent, currentStory)
+        } catch (error) {
+          inputValue = backup.rawInput
+          isRawActionChoice = backup.wasRawActionChoice
+          ui.showToast(`Card ruling failed: ${errMessage(error)}`, 'error')
+          return
+        }
       }
-    }
-    const userActionEntry = await story.addEntry(
-      'user_action',
-      promptContent,
-      cardAdjudication ? { cardRulingDraft: cardAdjudication.ruling } : undefined,
-    )
 
-    if (originalInput) {
-      await database.updateStoryEntry(userActionEntry.id, { originalInput })
-      await story.refreshEntry(userActionEntry.id)
-    }
+      const userActionEntry = await story.addEntry('user_action', promptContent, lease, {
+        actionType: kind,
+        cardRulingDraft: recordedRuling ?? cardAdjudication?.ruling,
+      })
+      if (cardAdjudication) story.clearSelectedCards()
 
-    emitUserInput(
-      backup.userActionContent,
-      isCreativeMode
-        ? 'direction'
-        : isInputActionType(backup.actionType)
-          ? backup.actionType
-          : 'do',
-    )
-    await tick()
+      if (originalInput) {
+        await database.updateStoryEntry(userActionEntry.id, { originalInput })
+        await story.refreshEntry(userActionEntry.id)
+      }
 
-    ui.setRetryingLastMessage(true)
-    try {
-      await generateResponse(userActionEntry.id, promptContent, {
+      emitUserInput(backup.userActionContent, isCreativeMode && !nonAction ? 'direction' : kind)
+      await tick()
+
+      // Read here rather than before the rewind: the key carries the position, so it only
+      // matches once the restore has put the story back where retrieval ran.
+
+      await generateResponse(lease, userActionEntry.id, promptContent, {
         countStyleReview: false,
         styleReviewSource: 'retry-last-message',
-        cachedRetrievalResult: ui.lastRetrievalResult,
+        cachedRetrievalResult: cachedRetrievalFor(promptContent),
         cardAdjudication,
+        inputTranslation,
       })
-    } finally {
-      ui.setRetryingLastMessage(false)
-    }
+    })
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    const isMobile = isTouchDevice()
-    const shouldSubmit = isMobile
-      ? event.key === 'Enter' && event.shiftKey
-      : event.key === 'Enter' && !event.shiftKey
-    if (shouldSubmit) {
+    if (isSendKey(event, sendKeyPlatform())) {
       event.preventDefault()
       handleSubmit()
     }
@@ -1373,28 +1755,6 @@
 </script>
 
 <div class="ml-1 space-y-3">
-  {#if ui.lastGenerationError && !ui.isGenerating}
-    <div
-      class="flex items-center justify-between gap-3 rounded-lg border border-red-500/30 bg-red-500/10 p-3"
-    >
-      <div class="flex items-center gap-2 text-sm text-red-400">
-        <span>Generation failed. Would you like to try again?</span>
-      </div>
-      <div class="flex items-center gap-2">
-        <button
-          onclick={handleRetry}
-          class="btn flex items-center gap-1.5 bg-red-500/20 text-sm text-red-400 hover:bg-red-500/30"
-          ><RefreshCw class="h-4 w-4" />Retry</button
-        >
-        <button
-          onclick={dismissError}
-          class="text-surface-400 hover:bg-surface-700 hover:text-surface-200 rounded p-1.5"
-          title="Dismiss"><X class="h-4 w-4" /></button
-        >
-      </div>
-    </div>
-  {/if}
-
   <GrammarCheck text={inputValue} onApplySuggestion={(newText) => (inputValue = newText)} />
 
   {#if isCreativeMode}
@@ -1429,23 +1789,23 @@
             onkeydown={handleKeydown}
             placeholder="Describe what happens next in the story..."
             class="text-surface-200 placeholder-surface-500 max-h-40 min-h-6 w-full resize-none border-none bg-transparent px-2 text-base leading-relaxed focus:ring-0 focus:outline-none sm:min-h-6"
-            rows="1"
-          ></textarea>
+            rows="1"></textarea>
         </div>
         {#if ui.isGenerating}
-          {#if !ui.isRetryingLastMessage}<button
+          {#if !stopBlockedBy}<button
               onclick={handleStopGeneration}
               class="flex h-11 w-11 flex-shrink-0 -translate-y-0.5 animate-pulse items-center justify-center rounded-lg p-0 text-red-400 transition-all hover:text-red-300 active:scale-95 sm:translate-y-0"
               title="Stop generation"><Square class="h-6 w-6" /></button
             >
           {:else}<button
-              disabled
+              aria-disabled="true"
+              onclick={() => ui.showToast(stopBlockedBy!, 'info')}
               class="flex h-11 w-11 flex-shrink-0 cursor-not-allowed items-center justify-center rounded-lg p-0 text-red-400 opacity-50"
-              title="Stop disabled during retry"><Square class="h-6 w-6" /></button
+              title={stopBlockedBy}><Square class="h-6 w-6" /></button
             >{/if}
         {:else}<button
             onclick={() => submitNonAction('continue')}
-            disabled={ui.isGenerating || blockGeneration}
+            disabled={ui.isGenerating || ui.regeneratePending || blockGeneration || awaitingAnswer}
             class="text-surface-400 hover:text-surface-200 hover:bg-surface-500/10 flex h-11 flex-shrink-0 -translate-y-0.5 items-center justify-center rounded-lg px-3 text-sm transition-all active:scale-95 disabled:opacity-50 sm:translate-y-0"
             title={blockGeneration
               ? 'AI configuration incomplete — check Settings'
@@ -1453,10 +1813,16 @@
           ><button
             onclick={handleSubmit}
             disabled={!inputValue.trim() || blockGeneration}
-            class="text-accent-400 hover:text-accent-300 hover:bg-accent-500/10 flex h-11 w-11 flex-shrink-0 -translate-y-0.5 items-center justify-center rounded-lg p-0 transition-all active:scale-95 disabled:opacity-50 sm:translate-y-0"
+            aria-disabled={awaitingAnswer}
+            class={cn(
+              'text-accent-400 hover:text-accent-300 hover:bg-accent-500/10 flex size-11 shrink-0 -translate-y-0.5 items-center justify-center rounded-lg p-0 transition-all active:scale-95 disabled:opacity-50 sm:translate-y-0',
+              awaitingAnswer && 'cursor-not-allowed opacity-50',
+            )}
             title={blockGeneration
               ? 'AI configuration incomplete — check Settings'
-              : `Send direction (${sendKeyHint})`}><Send class="h-6 w-6" /></button
+              : awaitingAnswer
+                ? SEND_WAITS
+                : `Send direction (${sendKeyHint})`}><Send class="h-6 w-6" /></button
           >{/if}
       </div>
     </div>
@@ -1479,11 +1845,13 @@
         <div
           class="border-surface-700/30 flex items-center gap-1 px-1 pt-0 pb-0 sm:border-b sm:px-2 sm:py-1"
         >
-          {#each actionTypes as type (type)}{@const Icon = actionIcons[type]}<button
+          {#each actionTypes as type, i (i)}{@const Icon = actionIcons[type]}<button
               class="flex flex-1 items-center justify-center gap-1.5 rounded-md py-1 text-[10px] font-medium transition-all duration-150 sm:flex-none sm:px-3 sm:py-1 sm:text-xs {actionType ===
               type
                 ? actionActiveStyles[type]
                 : `text-surface-500 hover:${actionButtonStyles[type]}`}"
+              disabled={isAdventureNonActionKind(type) &&
+                (ui.isGenerating || ui.regeneratePending || blockGeneration || awaitingAnswer)}
               onclick={() =>
                 isAdventureNonActionKind(type) ? submitNonAction(type) : (actionType = type)}
               ><Icon class="h-3 w-3 sm:h-3.5 sm:w-3.5" /><span>{actionLabels[type]}</span></button
@@ -1511,23 +1879,26 @@
                       ? 'Write anything...'
                       : 'What do you do?'}
             class="text-surface-200 placeholder-surface-500 max-h-[160px] min-h-[24px] w-full resize-none border-none bg-transparent px-2 text-base leading-relaxed focus:ring-0 focus:outline-none sm:min-h-[24px]"
-            rows="1"
-          ></textarea>
+            rows="1"></textarea>
         </div>
         {#if ui.isGenerating}
-          {#if !ui.isRetryingLastMessage}<button
+          {#if !stopBlockedBy}<button
               onclick={handleStopGeneration}
               class="flex h-11 w-11 shrink-0 -translate-y-0.5 animate-pulse items-center justify-center rounded-lg p-0 text-red-400 transition-all hover:text-red-300 active:scale-95 sm:translate-y-0"
               title="Stop generation"><Square class="h-6 w-6" /></button
             >
           {:else}<button
-              disabled
+              aria-disabled="true"
+              onclick={() => ui.showToast(stopBlockedBy!, 'info')}
               class="flex h-11 w-11 shrink-0 cursor-not-allowed items-center justify-center rounded-lg p-0 text-red-400 opacity-50"
-              title="Stop disabled during retry"><Square class="h-6 w-6" /></button
+              title={stopBlockedBy}><Square class="h-6 w-6" /></button
             >{/if}
-        {:else}{#if story.storyMode !== 'card-game' || story.cardGameState?.currentDuel?.status !== 'active'}<button
+        {:else}{#if !isActiveDuel}<button
               onclick={() => submitNonAction('continue')}
-              disabled={ui.isGenerating || blockGeneration}
+              disabled={ui.isGenerating ||
+                ui.regeneratePending ||
+                blockGeneration ||
+                awaitingAnswer}
               class="text-surface-400 hover:text-surface-200 hover:bg-surface-500/10 flex h-11 shrink-0 -translate-y-0.5 items-center justify-center rounded-lg px-3 text-sm transition-all active:scale-95 disabled:opacity-50 sm:translate-y-0"
               title={blockGeneration
                 ? 'AI configuration incomplete — check Settings'
@@ -1535,34 +1906,19 @@
             >{/if}<button
             onclick={handleSubmit}
             disabled={!inputValue.trim() || blockGeneration}
-            class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg p-0 transition-all active:scale-95 disabled:opacity-50 {actionButtonStyles[
-              actionType
-            ]} -translate-y-0.5 sm:translate-y-0"
+            aria-disabled={awaitingAnswer}
+            class={cn(
+              'flex size-11 shrink-0 -translate-y-0.5 items-center justify-center rounded-lg p-0 transition-all active:scale-95 disabled:opacity-50 sm:translate-y-0',
+              actionButtonStyles[actionType],
+              awaitingAnswer && 'cursor-not-allowed opacity-50',
+            )}
             title={blockGeneration
               ? 'AI configuration incomplete — check Settings'
-              : `Send (${sendKeyHint})`}><Send class="h-6 w-6" /></button
+              : awaitingAnswer
+                ? SEND_WAITS
+                : `Send (${sendKeyHint})`}><Send class="h-6 w-6" /></button
           >{/if}
       </div>
-    </div>
-  {/if}
-
-  {#if canShowManualImageGen}
-    <div class="flex justify-end">
-      <Button
-        variant="secondary"
-        size="sm"
-        onclick={handleManualImageGeneration}
-        disabled={manualImageGenDisabled}
-        title={manualImageGenDisabled && !hasRequiredCredentials()
-          ? `Add a ${getProviderDisplayName()} API key in Settings to generate images`
-          : 'Generate images for the last narration'}
-        class="gap-1.5 text-xs"
-      >
-        {#if isManualImageGenRunning}<Loader2 class="h-4 w-4 animate-spin" />{:else}<ImageIcon
-            class="h-4 w-4"
-          />{/if}
-        {isManualImageGenRunning ? 'Generating...' : 'Generate Images'}
-      </Button>
     </div>
   {/if}
 </div>

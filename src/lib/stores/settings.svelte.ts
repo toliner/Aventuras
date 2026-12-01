@@ -3,40 +3,89 @@ import type {
   APISettings,
   ExperimentalFeatures,
   FontSource,
+  FontSizeOption,
   GenerationPreset,
+  ImageProviderConnection,
   ImageProfile,
-  ImageProviderType,
   ProviderType,
   ReasoningEffort,
+  StoredImageProfile,
   TextModel,
   ThemeId,
   TranslationSettings,
   UISettings,
   UpdateSettings,
-} from '$lib/types'
-import { database } from '$lib/services/database'
-import { grammarService } from '$lib/services/grammar'
-import { PROVIDERS } from '$lib/services/ai/sdk/providers/config'
-import { ui } from '$lib/stores/ui.svelte'
+} from '#lib/types/index.ts'
+import { database } from '#lib/services/database.ts'
+import {
+  imageConnectionFor,
+  isImageProviderType,
+} from '#lib/services/ai/image/providers/connection.ts'
+import { grammarService } from '#lib/services/grammar.ts'
+import { PROVIDERS } from '#lib/services/ai/sdk/providers/config.ts'
+import {
+  AGENTIC_RETRIEVAL_DEFAULTS,
+  ENTRY_RETRIEVAL_DEFAULTS,
+  LORE_MANAGEMENT_DEFAULTS,
+  MAX_LOREBOOK_ENTRIES_FOR_SUGGESTIONS,
+  WORLD_STATE_INJECTION_DEFAULTS,
+} from '#lib/services/ai/core/defaults.ts'
+import { isReasoningEffort } from '#lib/services/ai/core/reasoning.ts'
+import {
+  clearDanglingAssignments,
+  migrateContextWindow,
+  migrateEntryRetrieval,
+  migrateImageGeneration,
+  migrateWorldStateBudget,
+  migrateWorldStateInjection,
+} from './settingsMigrations'
+import {
+  ui,
+  NAV_FILTER_SETTING,
+  EXPLANATION_FOLD_PREFIX,
+  EXPLANATION_FOLD_IDS,
+  isExplanationFoldId,
+} from '#lib/stores/ui.svelte.ts'
+import { LANDMARK_FILTER_GROUPS } from '#lib/utils/storyNavigation.ts'
 import { getTheme } from '../../themes/themes'
-import { LLM_TIMEOUT_DEFAULT, LLM_TIMEOUT_MIN, LLM_TIMEOUT_MAX } from '$lib/constants/timeout'
-import { SvelteSet, SvelteMap } from 'svelte/reactivity'
-import { dedupeTextModels } from '$lib/utils/dedupeTextModels'
-import type { ImageGenerationServiceSettings, TimelineFillSettings } from '$lib/services/ai'
-import { debug } from './debug.svelte'
+import {
+  CUSTOM_THEME_ID,
+  attachCustomTheme,
+  cssColorToHex,
+  detachCustomTheme,
+  hasStyles,
+  isDarkHex,
+  loadThemeCss,
+  renameThemeSelector,
+  withEditorColor,
+  type CustomColorName,
+} from '../../themes/customTheme'
+import { ask } from '@tauri-apps/plugin-dialog'
+import { LLM_TIMEOUT_DEFAULT, LLM_TIMEOUT_MIN, LLM_TIMEOUT_MAX } from '#lib/constants/timeout.ts'
+import { MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH } from '#lib/constants/layout.ts'
+import { SvelteSet } from 'svelte/reactivity'
+import { dedupeTextModels } from '#lib/utils/dedupeTextModels.ts'
+import { applyIncognitoKeyboard } from '#lib/utils/platform.ts'
+import { normalizeBaseUrl } from '#lib/utils/url.ts'
+import type { ActivityReporting } from '#lib/services/activity/index.ts'
+import type {
+  ImageGenerationServiceSettings,
+  TimelineFillSettings,
+} from '#lib/services/ai/index.ts'
+import { debugLog } from '#lib/stores/debugLog.ts'
+import { activity } from './activity.svelte'
 import { modelHealth } from './modelHealth.svelte'
 import {
   isPingEligible,
   pingProfileModels,
   clearProfileHealth,
-} from '$lib/services/modelHealthOrchestrator'
+} from '#lib/services/modelHealthOrchestrator.ts'
 
 // Provider preset type (used by WelcomeScreen)
 export type ProviderPreset = 'openrouter' | 'nanogpt' | 'openai-compatible'
 
 // Default profile IDs for each provider
 export const DEFAULT_OPENROUTER_PROFILE_ID = 'default-openrouter-profile'
-export const DEFAULT_NANOGPT_PROFILE_ID = 'default-nanogpt-profile'
 
 function dedupeModelIds(models: string[]): string[] {
   return Array.from(new Set(models.map((model) => model.trim()).filter(Boolean)))
@@ -185,6 +234,10 @@ export function getDefaultAdvancedRequestSettings(): AdvancedRequestSettings {
 }
 
 // Classifier service settings (World State Classifier - extracts entities from narrative)
+/** The window the classifier reads, in whole story entries. Shared with the slider. */
+export const CLASSIFIER_WINDOW_MIN = 2
+export const CLASSIFIER_WINDOW_MAX = 15
+
 export interface ClassifierSettings {
   presetId?: string
   profileId: string | null // API profile to use (null = use default profile)
@@ -193,11 +246,25 @@ export interface ClassifierSettings {
   maxTokens: number
   reasoningEffort: ReasoningEffort
   manualBody: string
-  chatHistoryTruncation: number // Max words per chat history entry (0 = no truncation, up to 500)
+  recentEntriesWindow: number // Recent story entries sent whole as context, 2-15
 }
 
 export function getDefaultClassifierSettings(): ClassifierSettings {
   return getDefaultClassifierSettingsForProvider('openrouter')
+}
+
+/** A stored window outside the slider's range, back inside it. */
+function clampClassifierWindow(loaded: ClassifierSettings): ClassifierSettings {
+  // Checked before rounding: `Math.round(null)` is 0, which is finite and would clamp to the
+  // slider's minimum instead of restoring the default.
+  if (!Number.isFinite(loaded.recentEntriesWindow)) {
+    return { ...loaded, recentEntriesWindow: getDefaultClassifierSettings().recentEntriesWindow }
+  }
+  const window = Math.round(loaded.recentEntriesWindow)
+  return {
+    ...loaded,
+    recentEntriesWindow: Math.min(Math.max(window, CLASSIFIER_WINDOW_MIN), CLASSIFIER_WINDOW_MAX),
+  }
 }
 
 export function getDefaultClassifierSettingsForProvider(
@@ -212,7 +279,7 @@ export function getDefaultClassifierSettingsForProvider(
     maxTokens: 8192,
     reasoningEffort: preset.reasoningEffort,
     manualBody: '',
-    chatHistoryTruncation: 0,
+    recentEntriesWindow: 7,
   }
 }
 
@@ -345,6 +412,8 @@ export interface StyleReviewerSettings {
   temperature: number
   maxTokens: number
   triggerInterval: number
+  recentEntriesCount: number
+  cleanInput: boolean
   reasoningEffort: ReasoningEffort
   manualBody: string
 }
@@ -364,7 +433,9 @@ export function getDefaultStyleReviewerSettingsForProvider(
     model: preset.model,
     temperature: 0.3,
     maxTokens: 8192,
-    triggerInterval: 5,
+    triggerInterval: 6,
+    recentEntriesCount: 32,
+    cleanInput: true,
     reasoningEffort: preset.reasoningEffort,
     manualBody: '',
   }
@@ -394,7 +465,7 @@ export function getDefaultLoreManagementSettingsForProvider(
     profileId: null, // Use default profile
     model: preset.model,
     temperature: 0.3,
-    maxIterations: 50,
+    maxIterations: LORE_MANAGEMENT_DEFAULTS.maxIterations,
     reasoningEffort: preset.reasoningEffort,
     manualBody: '',
   }
@@ -433,13 +504,18 @@ export function getDefaultInteractiveVaultSettingsForProvider(
 export interface AgenticRetrievalSettings {
   presetId?: string
   profileId: string | null // API profile to use (null = use default profile)
-  enabled: boolean
   model: string
   temperature: number
   maxIterations: number
-  agenticThreshold: number // Use agentic if chapters > N
   reasoningEffort: ReasoningEffort
   manualBody: string
+  /**
+   * Give the retrieval agent the no-LLM grep_chapters tool, so it searches the story text
+   * instead of paying a second model to read whole chapters.
+   */
+  grepEnabled: boolean
+  /** Excerpts a single grep_chapters call may quote. Width is fixed; see the tool. */
+  grepExcerptsPerSearch: number
 }
 
 export function getDefaultAgenticRetrievalSettings(): AgenticRetrievalSettings {
@@ -453,13 +529,15 @@ export function getDefaultAgenticRetrievalSettingsForProvider(
   return {
     presetId: 'agentic',
     profileId: null, // Use default profile
-    enabled: false,
     model: preset.model,
     temperature: 0.3,
-    maxIterations: 30,
-    agenticThreshold: 30,
+    maxIterations: AGENTIC_RETRIEVAL_DEFAULTS.maxIterations,
     reasoningEffort: preset.reasoningEffort,
     manualBody: '',
+    // On by default: measured against the same two turns, grep cut the retrieval agent's
+    // prompt cost by 31% and produced the more specific answer of the two.
+    grepEnabled: true,
+    grepExcerptsPerSearch: AGENTIC_RETRIEVAL_DEFAULTS.grepExcerptsPerSearch,
   }
 }
 
@@ -475,7 +553,7 @@ export function getDefaultTimelineFillSettingsForProvider(
     presetId: 'memory',
     profileId: null, // Use default profile
     enabled: true,
-    mode: 'static',
+    mode: 'agentic',
     model: preset.model,
     temperature: 0.3,
     maxQueries: 5,
@@ -518,12 +596,25 @@ export interface EntryRetrievalSettings {
   profileId: string | null // API profile to use (null = use default profile)
   model: string
   temperature: number
-  maxTier3Entries: number // 0 = unlimited
+  /** Cap on Tier 2 (keyword matched) */
+  maxTier2Entries: number
+  /** Cap on Tier 3 (LLM selected) */
+  maxTier3Entries: number
+  /** Words of leftover that still go in whole, above which the LLM is asked instead */
+  tier3WholesaleWordBudget: number
   maxWordsPerEntry: number // 0 = unlimited
   enableLLMSelection: boolean
+  /** Whether the world state's Tier 1 + Tier 2 seed the second Tier 2 pass here */
+  useSceneEntities: boolean
+  /** Recent story entries scanned for Tier 2 name/keyword matching and included in the Tier 3 prompt */
+  recentEntriesCount: number
   reasoningEffort: ReasoningEffort
   manualBody: string
 }
+
+/** The window Tier 2/Tier 3 retrieval scans, in whole story entries. Shared with the slider. */
+export const ENTRY_RETRIEVAL_WINDOW_MIN = 2
+export const ENTRY_RETRIEVAL_WINDOW_MAX = 15
 
 export function getDefaultEntryRetrievalSettings(): EntryRetrievalSettings {
   return getDefaultEntryRetrievalSettingsForProvider('openrouter')
@@ -538,11 +629,48 @@ export function getDefaultEntryRetrievalSettingsForProvider(
     profileId: null, // Use default profile
     model: preset.model,
     temperature: 0.2,
-    maxTier3Entries: 0,
+    maxTier2Entries: ENTRY_RETRIEVAL_DEFAULTS.maxTier2Entries,
+    maxTier3Entries: ENTRY_RETRIEVAL_DEFAULTS.maxTier3Entries,
+    tier3WholesaleWordBudget: ENTRY_RETRIEVAL_DEFAULTS.tier3WholesaleWordBudget,
     maxWordsPerEntry: 0,
     enableLLMSelection: true,
+    useSceneEntities: true,
+    recentEntriesCount: 5,
     reasoningEffort: preset.reasoningEffort,
     manualBody: '',
+  }
+}
+
+// World State Injection settings (Tier 3 LLM selection for live-tracked
+// characters/locations/items/story beats -- distinct from Entry Retrieval, which
+// selects Lorebook `Entry[]` records; see WorldStateInjector.ts for the full
+// distinction). Model/temperature/profile are NOT stored here -- they come from
+// the 'worldStateInjection' Agent Profile assignment, same as every other AI task.
+export interface WorldStateInjectionSettings {
+  /** Words of leftover that still go in whole, above which the LLM is asked instead */
+  tier3WholesaleWordBudget: number
+  /**
+   * Cap on Tier 2 (name matched).
+   *
+   * Tier 1 -- the state-based entries and the sticky carry-over -- is deliberately NOT
+   * capped: it is the baseline the narrator needs regardless of how much of it there is.
+   */
+  maxTier2Entries: number
+  /** Cap on Tier 3, in the branch where the LLM had to choose */
+  maxTier3Entries: number
+  /** Enable LLM selection (Tier 3) for large entity counts */
+  enableLLMSelection: boolean
+  /** Recent story entries scanned for Tier 2 name matching and included in the Tier 3 prompt */
+  recentEntriesCount: number
+}
+
+export function getDefaultWorldStateInjectionSettings(): WorldStateInjectionSettings {
+  return {
+    tier3WholesaleWordBudget: WORLD_STATE_INJECTION_DEFAULTS.tier3WholesaleWordBudget,
+    maxTier2Entries: WORLD_STATE_INJECTION_DEFAULTS.maxTier2Entries,
+    maxTier3Entries: WORLD_STATE_INJECTION_DEFAULTS.maxTier3Entries,
+    enableLLMSelection: true,
+    recentEntriesCount: 5,
   }
 }
 
@@ -550,7 +678,6 @@ export function getDefaultEntryRetrievalSettingsForProvider(
 export function getDefaultUpdateSettings(): UpdateSettings {
   return {
     autoCheck: true,
-    autoDownload: false,
     checkInterval: 24, // Check every 24 hours
     lastChecked: null,
   }
@@ -561,9 +688,11 @@ export function getDefaultImageGenerationSettings(): ImageGenerationServiceSetti
     profileId: null, // User must select an image-capable profile
     styleId: 'image-style-soft-anime',
     portraitStyleId: 'image-style-soft-anime',
-    size: '1024x1024',
-    referenceSize: '1024x1024',
-    portraitSize: '512x512',
+    // Same pixels as the `WIDTHxHEIGHT` defaults these replace: 1024x1024, 1024x1024,
+    // 512x512, 1024x576 (was 1280x720, the nearest tier). See `#lib/utils/image.ts`.
+    size: { orientation: 'square', size: 'small' },
+    referenceSize: { orientation: 'square', size: 'small' },
+    portraitSize: { orientation: 'square', size: 'tiny' },
     maxImagesPerMessage: 3,
     portraitProfileId: null,
     referenceProfileId: null,
@@ -574,8 +703,9 @@ export function getDefaultImageGenerationSettings(): ImageGenerationServiceSetti
     reasoningEffort: 'high',
     manualBody: '',
     backgroundProfileId: null,
-    backgroundSize: '1280x720',
+    backgroundSize: { orientation: 'landscape', size: 'small' },
     backgroundBlur: 2, // Default blur for atmosphere
+    outputFormats: [],
   }
 }
 
@@ -601,9 +731,26 @@ export interface TTSServiceSettings {
   removeAllHtmlContent: boolean // Removes content within all HTML tags (default: false)
   htmlTagsToRemoveContent: string // Specific HTML tags to remove content from (default: span, div)
   provider: 'openai' | 'google' | 'microsoft' // TTS Provider (default: 'openai')
+  /**
+   * Audio container asked of an OpenAI-compatible endpoint.
+   *
+   * MP3 by default, because it is the OpenAI default and roughly a fifth of the bytes.
+   * A local runtime built without an MP3 encoder answers it with a 400 and serves WAV
+   * instead — hence the choice rather than a constant. Other providers do not read this.
+   */
+  responseFormat: 'mp3' | 'wav'
   volume: number // TTS volume 0.0-1.0 (default: 1.0)
   volumeOverride: boolean // Enable volume override (default: false)
   providerVoices: Record<string, string> // Provider-specific voices
+  /**
+   * Speak quoted dialogue in a second voice. Not offered for the Google provider,
+   * where a "voice" is a language code — a second one would read the dialogue in a
+   * different language rather than a different voice.
+   */
+  dialogueVoiceEnabled: boolean
+  dialogueVoice: string // Voice ID for quoted dialogue
+  /** Per-provider memory for the dialogue voice, mirroring `providerVoices`. */
+  providerDialogueVoices: Record<string, string>
 }
 
 export function getDefaultTTSSettings(): TTSServiceSettings {
@@ -620,9 +767,13 @@ export function getDefaultTTSSettings(): TTSServiceSettings {
     removeAllHtmlContent: false,
     htmlTagsToRemoveContent: 'span, div',
     provider: 'openai',
+    responseFormat: 'mp3',
     volume: 1.0,
     volumeOverride: false,
     providerVoices: { openai: 'alloy', google: 'en', microsoft: '' },
+    dialogueVoiceEnabled: false,
+    dialogueVoice: '',
+    providerDialogueVoices: { openai: '', google: '', microsoft: '' },
   }
 }
 
@@ -640,9 +791,13 @@ export function getDefaultTTSSettingsForProvider(_provider: ProviderType): TTSSe
     removeAllHtmlContent: false,
     htmlTagsToRemoveContent: 'span, div',
     provider: 'openai',
+    responseFormat: 'mp3',
     volume: 1.0,
     volumeOverride: false,
     providerVoices: { openai: 'alloy', google: 'en', microsoft: '' },
+    dialogueVoiceEnabled: false,
+    dialogueVoice: '',
+    providerDialogueVoices: { openai: '', google: '', microsoft: '' },
   }
 }
 
@@ -690,10 +845,6 @@ export function getDefaultCharacterCardImportSettingsForProvider(
 
 // Combined system services settings
 // Service-specific settings (only extra fields, not generation config)
-export interface ClassifierSpecificSettings {
-  chatHistoryTruncation: number
-}
-
 export interface LorebookClassifierSpecificSettings {
   batchSize: number
   maxConcurrent: number
@@ -710,15 +861,23 @@ export interface ActionChoicesSpecificSettings {}
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
 export interface StyleReviewerSpecificSettings {}
 
-// eslint-disable-next-line @typescript-eslint/no-empty-object-type
-export interface LoreManagementSpecificSettings {}
+export interface LoreManagementSpecificSettings {
+  /**
+   * Refuse to let the agent finish while a flagged duplicate group is unresolved.
+   *
+   * Off by default because it changes what a run costs: twenty near-duplicate names turn
+   * one pass into several. Only the obligation is gated — the worklist and the refusal to
+   * create an existing name cost nothing and are always on.
+   */
+  requireDuplicateResolution: boolean
+  /** Hand the agent the chapter that triggered a run in full, instead of its summary. */
+  sendNewChapterText: boolean
+  /** Size the post-chapter tail by the story's `chapterBuffer` instead of the character budget. */
+  chapterBufferTail: boolean
+}
 
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
 export interface InteractiveVaultSpecificSettings {}
-
-export interface AgenticRetrievalSpecificSettings {
-  maxIterations: number
-}
 
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
 export interface TimelineFillSpecificSettings {}
@@ -726,49 +885,31 @@ export interface TimelineFillSpecificSettings {}
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
 export interface ChapterQuerySpecificSettings {}
 
-// Global context configuration - controls how much context is included in AI operations
+/**
+ * How much recent story each service reads.
+ *
+ * Only what a slider actually drives. `recentEntriesForNarrative` and `userActionsForStyle`
+ * were here with defaults and no reader at all; a stored key nothing consumes is a setting
+ * that lies about being one.
+ */
 export interface ContextWindowSettings {
-  /** Number of recent entries for main narrative context */
-  recentEntriesForNarrative: number
-  /** Number of recent entries for tiered context building */
-  recentEntriesForTiered: number
-  /** Number of recent entries for classification/retrieval operations */
-  recentEntriesForRetrieval: number
-  /** Number of recent entries for action choices context */
+  /**
+   * Entries the plot-suggestions service reads.
+   *
+   * Was `recentEntriesForRetrieval`, which named the one thing it does not drive: neither
+   * Entry Retrieval nor Agentic Retrieval ever read it — they have their own
+   * `recentEntriesCount` in `systemServicesSettings` — and `SuggestionsService` is its
+   * only consumer. `migrateContextWindow` carries a tuned value across.
+   */
+  recentEntriesForSuggestions: number
+  /** Entries the action-choices service reads. */
   recentEntriesForChoices: number
-  /** Number of user actions to analyze for style matching */
-  userActionsForStyle: number
-  /** Number of recent entries for lore management context */
-  recentEntriesForLoreManagement: number
-  /** Number of recent entries for name matching in tiered context */
-  recentEntriesForNameMatching: number
 }
 
 // Lorebook injection limits
 export interface LorebookLimitsSettings {
-  /** Max lorebook entries for action choices */
-  maxForActionChoices: number
   /** Max lorebook entries for suggestions */
   maxForSuggestions: number
-  /** Max lorebook entries for agentic preview */
-  maxForAgenticPreview: number
-  /** Threshold for switching to LLM-based selection */
-  llmThreshold: number
-  /** Max entries per tier in context building */
-  maxEntriesPerTier: number
-}
-
-export interface EntryRetrievalSpecificSettings {
-  enableLLMSelection: boolean
-  activationTimeout: number
-  stickyTimeout: number
-  stickinessDecay: number
-  tier1DistanceThreshold: number
-  tier2DistanceThreshold: number
-  tier2Boost: number
-  tier3Boost: number
-  entryContextWindow: number
-  recencyWeight: number
 }
 
 export interface ImageGenerationSpecificSettings {
@@ -786,17 +927,14 @@ export interface TTSSpecificSettings {
 export type CharacterCardImportSpecificSettings = object
 
 export interface ServiceSpecificSettings {
-  classifier: ClassifierSpecificSettings
   lorebookClassifier: LorebookClassifierSpecificSettings
   suggestions: SuggestionsSpecificSettings
   actionChoices: ActionChoicesSpecificSettings
   styleReviewer: StyleReviewerSpecificSettings
   loreManagement: LoreManagementSpecificSettings
   interactiveVault: InteractiveVaultSpecificSettings
-  agenticRetrieval: AgenticRetrievalSpecificSettings
   timelineFill: TimelineFillSpecificSettings
   chapterQuery: ChapterQuerySpecificSettings
-  entryRetrieval: EntryRetrievalSpecificSettings
   imageGeneration: ImageGenerationSpecificSettings
   tts: TTSSpecificSettings
   characterCardImport: CharacterCardImportSpecificSettings
@@ -811,6 +949,7 @@ export function getDefaultExperimentalFeatures(): ExperimentalFeatures {
     rollbackOnDelete: false,
     lightweightBranches: false,
     autoSnapshotInterval: 20,
+    trackingEnabledSince: null,
     backgroundGeneration: false,
     generationNotifications: false,
     notificationPreview: false,
@@ -819,28 +958,19 @@ export function getDefaultExperimentalFeatures(): ExperimentalFeatures {
 
 export function getDefaultServiceSpecificSettings(): ServiceSpecificSettings {
   return {
-    classifier: getDefaultClassifierSpecificSettings(),
     lorebookClassifier: getDefaultLorebookClassifierSpecificSettings(),
     suggestions: getDefaultSuggestionsSpecificSettings(),
     actionChoices: getDefaultActionChoicesSpecificSettings(),
     styleReviewer: getDefaultStyleReviewerSpecificSettings(),
     loreManagement: getDefaultLoreManagementSpecificSettings(),
     interactiveVault: getDefaultInteractiveVaultSpecificSettings(),
-    agenticRetrieval: getDefaultAgenticRetrievalSpecificSettings(),
     timelineFill: getDefaultTimelineFillSpecificSettings(),
     chapterQuery: getDefaultChapterQuerySpecificSettings(),
-    entryRetrieval: getDefaultEntryRetrievalSpecificSettings(),
     imageGeneration: getDefaultImageGenerationSpecificSettings(),
     tts: getDefaultTTSSpecificSettings(),
     characterCardImport: getDefaultCharacterCardImportSpecificSettings(),
     contextWindow: getDefaultContextWindowSettings(),
     lorebookLimits: getDefaultLorebookLimitsSettings(),
-  }
-}
-
-export function getDefaultClassifierSpecificSettings(): ClassifierSpecificSettings {
-  return {
-    chatHistoryTruncation: 0,
   }
 }
 
@@ -864,17 +994,15 @@ export function getDefaultStyleReviewerSpecificSettings(): StyleReviewerSpecific
 }
 
 export function getDefaultLoreManagementSpecificSettings(): LoreManagementSpecificSettings {
-  return {}
+  return {
+    requireDuplicateResolution: LORE_MANAGEMENT_DEFAULTS.requireDuplicateResolution,
+    sendNewChapterText: LORE_MANAGEMENT_DEFAULTS.sendNewChapterText,
+    chapterBufferTail: LORE_MANAGEMENT_DEFAULTS.chapterBufferTail,
+  }
 }
 
 export function getDefaultInteractiveVaultSpecificSettings(): InteractiveVaultSpecificSettings {
   return {}
-}
-
-export function getDefaultAgenticRetrievalSpecificSettings(): AgenticRetrievalSpecificSettings {
-  return {
-    maxIterations: 10,
-  }
 }
 
 export function getDefaultTimelineFillSpecificSettings(): TimelineFillSpecificSettings {
@@ -883,21 +1011,6 @@ export function getDefaultTimelineFillSpecificSettings(): TimelineFillSpecificSe
 
 export function getDefaultChapterQuerySpecificSettings(): ChapterQuerySpecificSettings {
   return {}
-}
-
-export function getDefaultEntryRetrievalSpecificSettings(): EntryRetrievalSpecificSettings {
-  return {
-    enableLLMSelection: true,
-    activationTimeout: 2000,
-    stickyTimeout: 10000,
-    stickinessDecay: 0.9,
-    tier1DistanceThreshold: 0.5,
-    tier2DistanceThreshold: 0.7,
-    tier2Boost: 0.5,
-    tier3Boost: 0.3,
-    entryContextWindow: 1000,
-    recencyWeight: 0.3,
-  }
 }
 
 export function getDefaultImageGenerationSpecificSettings(): ImageGenerationSpecificSettings {
@@ -921,23 +1034,14 @@ export function getDefaultCharacterCardImportSpecificSettings(): CharacterCardIm
 
 export function getDefaultContextWindowSettings(): ContextWindowSettings {
   return {
-    recentEntriesForNarrative: 20,
-    recentEntriesForTiered: 10,
-    recentEntriesForRetrieval: 5,
+    recentEntriesForSuggestions: 5,
     recentEntriesForChoices: 5,
-    userActionsForStyle: 6,
-    recentEntriesForLoreManagement: 10,
-    recentEntriesForNameMatching: 3,
   }
 }
 
 export function getDefaultLorebookLimitsSettings(): LorebookLimitsSettings {
   return {
-    maxForActionChoices: 12,
-    maxForSuggestions: 15,
-    maxForAgenticPreview: 20,
-    llmThreshold: 30,
-    maxEntriesPerTier: 20,
+    maxForSuggestions: MAX_LOREBOOK_ENTRIES_FOR_SUGGESTIONS,
   }
 }
 
@@ -954,6 +1058,7 @@ export interface SystemServicesSettings {
   timelineFill: TimelineFillSettings
   chapterQuery: ChapterQuerySettings
   entryRetrieval: EntryRetrievalSettings
+  worldStateInjection: WorldStateInjectionSettings
   imageGeneration: ImageGenerationServiceSettings
   tts: TTSServiceSettings
   characterCardImport: CharacterCardImportSettings
@@ -973,6 +1078,7 @@ export function getDefaultSystemServicesSettings(): SystemServicesSettings {
     timelineFill: getDefaultTimelineFillSettings(),
     chapterQuery: getDefaultChapterQuerySettings(),
     entryRetrieval: getDefaultEntryRetrievalSettings(),
+    worldStateInjection: getDefaultWorldStateInjectionSettings(),
     imageGeneration: getDefaultImageGenerationSettings(),
     tts: getDefaultTTSSettings(),
     characterCardImport: getDefaultCharacterCardImportSettings(),
@@ -995,6 +1101,9 @@ export function getDefaultSystemServicesSettingsForProvider(
     timelineFill: getDefaultTimelineFillSettingsForProvider(provider),
     chapterQuery: getDefaultChapterQuerySettingsForProvider(provider),
     entryRetrieval: getDefaultEntryRetrievalSettingsForProvider(provider),
+    // No per-provider variant: unlike entryRetrieval, this has no model/temperature
+    // fields of its own (see WorldStateInjectionSettings doc comment).
+    worldStateInjection: getDefaultWorldStateInjectionSettings(),
     imageGeneration: getDefaultImageGenerationSettingsForProvider(provider),
     tts: getDefaultTTSSettingsForProvider(provider),
     characterCardImport: getDefaultCharacterCardImportSettingsForProvider(provider),
@@ -1015,7 +1124,7 @@ export function getDefaultGenerationPresetsForProvider(provider: ProviderType): 
     model: '',
     temperature: 0.5,
     maxTokens: 8192,
-    reasoningEffort: 'off' as const,
+    reasoningEffort: 'none' as const,
   }
 
   return [
@@ -1113,9 +1222,25 @@ export const STORY_WIDTH_OPTIONS = [
 
 const VALID_STORY_WIDTH_KEYS: string[] = STORY_WIDTH_OPTIONS.map((o) => o.key)
 
+/** Read once the custom sheet is attached, so the dark variants follow its background. */
+function isCustomDark(): boolean {
+  const background = getComputedStyle(document.documentElement).getPropertyValue('--background')
+  const hex = cssColorToHex(background.trim())
+  return hex ? isDarkHex(hex) : true
+}
+
+/** Whether the attached Custom sheet gives the app a background and a text colour. */
+function customColorsDefined(): boolean {
+  const style = getComputedStyle(document.documentElement)
+  return ['--background', '--foreground'].every((name) =>
+    CSS.supports('color', style.getPropertyValue(name).trim()),
+  )
+}
+
 export function getDefaultUISettings(): UISettings {
   return {
     theme: 'dark',
+    customThemeCss: '',
     fontSize: 'medium',
     fontFamily: 'default',
     fontSource: 'default',
@@ -1127,17 +1252,32 @@ export function getDefaultUISettings(): UISettings {
     disableActionPrefixes: false,
     showReasoning: true,
     sidebarWidth: 288,
+    navPanelWidth: 256,
     autoScroll: true,
     showScrollToTop: false,
     showScrollToBottom: true,
     storyMaxWidth: '3xl',
+    showEntryNumberAndTime: false,
+    showChapterBanners: false,
+    highlightDialogue: false,
+    dialogueColor: '',
+    incognitoKeyboard: false,
+    activityReporting: 'line',
   }
 }
 
-export const DEFAULT_SERVICE_PRESET_ASSIGNMENTS: Record<string, string> = {
+/**
+ * Single source of truth for every AI service identity in the app.
+ * `ServiceId` is derived from this object's keys, so `BaseAIService` and every
+ * factory method that assigns a serviceId are checked against it at compile time --
+ * a typo'd or orphaned serviceId (like the entryRetrieval/EntryInjector collision
+ * this replaced) now fails `npm run check` instead of requiring a manual grep audit.
+ */
+export const DEFAULT_SERVICE_PRESET_ASSIGNMENTS = {
   classifier: 'classification',
   lorebookClassifier: 'classification',
   entryRetrieval: 'classification',
+  worldStateInjection: 'classification',
   characterCardImport: 'classification',
   memory: 'memory',
   chapterQuery: 'memory',
@@ -1166,7 +1306,10 @@ export const DEFAULT_SERVICE_PRESET_ASSIGNMENTS: Record<string, string> = {
   'translation:suggestions': 'translation',
   'translation:actionChoices': 'translation',
   'translation:wizard': 'translation',
-}
+} satisfies Record<string, string>
+
+/** Every valid AI service identity, derived from DEFAULT_SERVICE_PRESET_ASSIGNMENTS's keys. */
+export type ServiceId = keyof typeof DEFAULT_SERVICE_PRESET_ASSIGNMENTS
 
 // Settings Store using Svelte 5 runes
 class SettingsStore {
@@ -1186,9 +1329,8 @@ class SettingsStore {
     defaultModel: 'z-ai/glm-4.7',
     temperature: 0.8,
     maxTokens: 8192,
-    reasoningEffort: 'off',
+    reasoningEffort: 'none',
     manualBody: '',
-    enableThinking: false,
     llmTimeoutMs: LLM_TIMEOUT_DEFAULT,
   })
 
@@ -1252,7 +1394,7 @@ class SettingsStore {
       model: 'deepseek/deepseek-v3.2',
       temperature: 0.7,
       maxTokens: 8192,
-      reasoningEffort: 'off',
+      reasoningEffort: 'none',
       manualBody: '',
     },
     {
@@ -1274,7 +1416,7 @@ class SettingsStore {
       model: 'deepseek/deepseek-v3.2',
       temperature: 0.7,
       maxTokens: 8192,
-      reasoningEffort: 'off',
+      reasoningEffort: 'none',
       manualBody: '',
     },
     {
@@ -1285,7 +1427,7 @@ class SettingsStore {
       model: 'deepseek/deepseek-v3.2',
       temperature: 0.3,
       maxTokens: 4096,
-      reasoningEffort: 'off',
+      reasoningEffort: 'none',
       manualBody: '',
     },
   ])
@@ -1317,16 +1459,8 @@ class SettingsStore {
       if (temperature) this.apiSettings.temperature = parseFloat(temperature)
       if (maxTokens) this.apiSettings.maxTokens = parseInt(maxTokens)
 
-      // Load thinking toggle
-      const enableThinking = await database.getSetting('enable_thinking')
-      if (enableThinking) this.apiSettings.enableThinking = enableThinking === 'true'
-
       const reasoningEffort = await database.getSetting('main_reasoning_effort')
-      if (reasoningEffort && ['off', 'low', 'medium', 'high'].includes(reasoningEffort)) {
-        this.apiSettings.reasoningEffort = reasoningEffort as ReasoningEffort
-      } else if (this.apiSettings.enableThinking) {
-        this.apiSettings.reasoningEffort = 'high'
-      }
+      if (isReasoningEffort(reasoningEffort)) this.apiSettings.reasoningEffort = reasoningEffort
 
       const manualBody = await database.getSetting('main_manual_body')
       if (manualBody !== null) {
@@ -1400,7 +1534,16 @@ class SettingsStore {
       // Load provider preset (which provider's defaults to use)
       const providerPreset = await database.getSetting('provider_preset')
       if (providerPreset) {
-        this.providerPreset = providerPreset as ProviderType
+        if (providerPreset in PROVIDERS) {
+          this.providerPreset = providerPreset as ProviderType
+        } else {
+          // Legacy/unrecognized value (e.g. the old 'custom' preset, replaced by
+          // 'openai-compatible' when the provider list was expanded to named providers).
+          // Leaving providerPreset pointing at a key that isn't in PROVIDERS crashes every
+          // reset-to-default flow deep inside PROVIDERS[provider].services.
+          this.providerPreset = 'openai-compatible'
+          await database.setSetting('provider_preset', 'openai-compatible')
+        }
       }
 
       // Load first-run status
@@ -1423,17 +1566,25 @@ class SettingsStore {
 
       // Load UI settings
       const theme = await database.getSetting('theme')
+      this.uiSettings.customThemeCss = (await database.getSetting('custom_theme_css')) ?? ''
       const fontSize = await database.getSetting('font_size')
       const showWordCount = await database.getSetting('show_word_count')
       const autoSave = await database.getSetting('auto_save')
       const spellcheckEnabled = await database.getSetting('spellcheck_enabled')
 
       if (theme) {
-        this.uiSettings.theme = theme as ThemeId
+        this.uiSettings.theme = theme
         // Apply theme immediately to prevent FOUC
-        this.applyTheme(theme as ThemeId)
+        this.applyTheme(theme)
+        // A Custom sheet that is missing or sets no colours would leave the app unreadable.
+        if (theme === CUSTOM_THEME_ID && !customColorsDefined()) {
+          // Cleared so choosing Custom again starts from a fresh copy rather than this sheet.
+          this.uiSettings.customThemeCss = ''
+          this.uiSettings.theme = 'dark'
+          this.applyTheme('dark')
+        }
       }
-      if (fontSize) this.uiSettings.fontSize = fontSize as 'small' | 'medium' | 'large'
+      if (fontSize) this.uiSettings.fontSize = fontSize as FontSizeOption
       // Apply font size immediately (uses default 'medium' if not stored)
       this.applyFontSize(this.uiSettings.fontSize)
 
@@ -1489,14 +1640,69 @@ class SettingsStore {
       if (storyMaxWidth && VALID_STORY_WIDTH_KEYS.includes(storyMaxWidth))
         this.uiSettings.storyMaxWidth = storyMaxWidth as UISettings['storyMaxWidth']
 
+      const showEntryNumberAndTime = await database.getSetting('show_entry_number_and_time')
+      if (showEntryNumberAndTime !== null)
+        this.uiSettings.showEntryNumberAndTime = showEntryNumberAndTime === 'true'
+      const showChapterBanners = await database.getSetting('show_chapter_banners')
+      if (showChapterBanners !== null)
+        this.uiSettings.showChapterBanners = showChapterBanners === 'true'
+      const highlightDialogue = await database.getSetting('highlight_dialogue')
+      if (highlightDialogue !== null)
+        this.uiSettings.highlightDialogue = highlightDialogue === 'true'
+
+      const dialogueColor = await database.getSetting('dialogue_color')
+      if (dialogueColor !== null) this.uiSettings.dialogueColor = dialogueColor
+      this.applyDialogueHighlight()
+
+      const incognitoKeyboard = await database.getSetting('incognito_keyboard')
+      if (incognitoKeyboard !== null)
+        this.uiSettings.incognitoKeyboard = incognitoKeyboard === 'true'
+      applyIncognitoKeyboard(this.uiSettings.incognitoKeyboard)
+
       const debugMode = await database.getSetting('debug_mode')
-      if (debugMode !== null) debug.isActive = this.uiSettings.debugMode = debugMode === 'true'
+      if (debugMode !== null) debugLog.active = this.uiSettings.debugMode = debugMode === 'true'
+
+      const activityReporting = await database.getSetting('activity_reporting')
+      if (
+        activityReporting === 'off' ||
+        activityReporting === 'line' ||
+        activityReporting === 'tree'
+      ) {
+        this.uiSettings.activityReporting = activityReporting
+      }
+      activity.setReporting(this.uiSettings.activityReporting)
 
       const sidebarWidth = await database.getSetting('sidebar_width')
       if (sidebarWidth) this.uiSettings.sidebarWidth = parseInt(sidebarWidth, 10)
 
+      const navPanelWidth = await database.getSetting('nav_panel_width')
+      if (navPanelWidth) {
+        const parsedNavPanelWidth = parseInt(navPanelWidth, 10)
+        if (Number.isFinite(parsedNavPanelWidth)) {
+          this.uiSettings.navPanelWidth = Math.min(
+            MAX_SIDEBAR_WIDTH,
+            Math.max(MIN_SIDEBAR_WIDTH, parsedNavPanelWidth),
+          )
+        }
+      }
+
       const sidebarOpen = await database.getSetting('sidebar_open')
       if (sidebarOpen !== null) ui.sidebarOpen = sidebarOpen === 'true'
+
+      const navPanelOpen = await database.getSetting('nav_panel_open')
+      if (navPanelOpen !== null) ui.navPanelOpen = navPanelOpen === 'true'
+
+      for (const group of LANDMARK_FILTER_GROUPS) {
+        const shown = await database.getSetting(NAV_FILTER_SETTING[group])
+        if (shown !== null) ui.navFilter[group] = shown === 'true'
+      }
+
+      for (const [id, value] of await database.getSettingsWithPrefix(EXPLANATION_FOLD_PREFIX)) {
+        if (isExplanationFoldId(id)) ui.explanationFolded.set(id, value === 'true')
+      }
+
+      const galleryNewestFirst = await database.getSetting('gallery_newest_first')
+      if (galleryNewestFirst !== null) ui.galleryNewestFirst = galleryNewestFirst === 'true'
 
       const manualMode = await database.getSetting('advanced_manual_mode')
       if (manualMode !== null) {
@@ -1566,10 +1772,22 @@ class SettingsStore {
         try {
           const loaded = JSON.parse(assignmentsJson)
           this.servicePresetAssignments = { ...this.servicePresetAssignments, ...loaded }
+          // worldStateInjection used to silently piggyback on entryRetrieval's profile
+          // assignment. If the user has never seen worldStateInjection as its own task
+          // (missing from their saved assignments) but did customize entryRetrieval's
+          // profile, inherit that assignment instead of falling back to the map default.
+          if (!('worldStateInjection' in loaded) && loaded.entryRetrieval) {
+            this.servicePresetAssignments.worldStateInjection = loaded.entryRetrieval
+          }
         } catch {
           // Keep defaults
         }
       }
+      // In memory only: the next assignment save persists it.
+      this.servicePresetAssignments = clearDanglingAssignments(
+        this.servicePresetAssignments,
+        this.generationPresets.map((p) => p.id),
+      )
 
       // Load service-specific settings
       const serviceSpecificJson = await database.getSetting('service_specific_settings')
@@ -1577,7 +1795,6 @@ class SettingsStore {
         try {
           const loaded = JSON.parse(serviceSpecificJson)
           this.serviceSpecificSettings = {
-            classifier: { ...getDefaultClassifierSpecificSettings(), ...loaded.classifier },
             lorebookClassifier: {
               ...getDefaultLorebookClassifierSpecificSettings(),
               ...loaded.lorebookClassifier,
@@ -1585,25 +1802,25 @@ class SettingsStore {
             suggestions: getDefaultSuggestionsSpecificSettings(),
             actionChoices: getDefaultActionChoicesSpecificSettings(),
             styleReviewer: getDefaultStyleReviewerSpecificSettings(),
-            loreManagement: getDefaultLoreManagementSpecificSettings(),
-            interactiveVault: getDefaultInteractiveVaultSpecificSettings(),
-            agenticRetrieval: {
-              ...getDefaultAgenticRetrievalSpecificSettings(),
-              ...loaded.agenticRetrieval,
+            // Merged, not replaced: this block holds a real setting now, and rebuilding it
+            // from defaults would drop the user's choice on every load.
+            loreManagement: {
+              ...getDefaultLoreManagementSpecificSettings(),
+              ...loaded.loreManagement,
             },
+            interactiveVault: getDefaultInteractiveVaultSpecificSettings(),
             timelineFill: getDefaultTimelineFillSpecificSettings(),
             chapterQuery: getDefaultChapterQuerySpecificSettings(),
-            entryRetrieval: {
-              ...getDefaultEntryRetrievalSpecificSettings(),
-              ...loaded.entryRetrieval,
-            },
             imageGeneration: {
               ...getDefaultImageGenerationSpecificSettings(),
               ...loaded.imageGeneration,
             },
             tts: { ...getDefaultTTSSpecificSettings(), ...loaded.tts },
             characterCardImport: getDefaultCharacterCardImportSpecificSettings(),
-            contextWindow: { ...getDefaultContextWindowSettings(), ...loaded.contextWindow },
+            contextWindow: migrateContextWindow({
+              ...getDefaultContextWindowSettings(),
+              ...loaded.contextWindow,
+            }),
             lorebookLimits: { ...getDefaultLorebookLimitsSettings(), ...loaded.lorebookLimits },
           }
         } catch {
@@ -1620,6 +1837,13 @@ class SettingsStore {
             ...getDefaultExperimentalFeatures(),
             ...loaded,
           }
+          if (
+            this.experimentalFeatures.stateTracking &&
+            this.experimentalFeatures.trackingEnabledSince === null
+          ) {
+            this.experimentalFeatures.trackingEnabledSince = Date.now()
+            await this.saveExperimentalFeatures()
+          }
         } catch {
           // Keep defaults
         }
@@ -1634,7 +1858,9 @@ class SettingsStore {
             this.getDefaultProviderType(),
           )
           this.systemServicesSettings = {
-            classifier: { ...defaults.classifier, ...loaded.classifier },
+            // `recentEntriesWindow` reaches `recentContent`, where a zero returns the empty
+            // string rather than an error: the classifier would lose its history in silence.
+            classifier: clampClassifierWindow({ ...defaults.classifier, ...loaded.classifier }),
             lorebookClassifier: { ...defaults.lorebookClassifier, ...loaded.lorebookClassifier },
             memory: { ...defaults.memory, ...loaded.memory },
             suggestions: { ...defaults.suggestions, ...loaded.suggestions },
@@ -1644,8 +1870,20 @@ class SettingsStore {
             agenticRetrieval: { ...defaults.agenticRetrieval, ...loaded.agenticRetrieval },
             timelineFill: { ...defaults.timelineFill, ...loaded.timelineFill },
             chapterQuery: { ...defaults.chapterQuery, ...loaded.chapterQuery },
-            entryRetrieval: { ...defaults.entryRetrieval, ...loaded.entryRetrieval },
-            imageGeneration: { ...defaults.imageGeneration, ...loaded.imageGeneration },
+            entryRetrieval: migrateEntryRetrieval({
+              ...defaults.entryRetrieval,
+              ...loaded.entryRetrieval,
+            }),
+            worldStateInjection: migrateWorldStateBudget(
+              migrateWorldStateInjection(loaded.worldStateInjection, {
+                ...defaults.worldStateInjection,
+                ...loaded.worldStateInjection,
+              }),
+            ),
+            imageGeneration: migrateImageGeneration<ImageGenerationServiceSettings>({
+              ...defaults.imageGeneration,
+              ...loaded.imageGeneration,
+            }),
             tts: { ...defaults.tts, ...loaded.tts },
             characterCardImport: { ...defaults.characterCardImport, ...loaded.characterCardImport },
             interactiveVault: {
@@ -1750,9 +1988,6 @@ class SettingsStore {
       // Load image profiles
       await this.loadImageProfiles()
 
-      // Ensure default image generation profiles are set
-      await this.migrateImageProfileDefaults()
-
       this.initialized = true
     } catch (error) {
       console.error('Failed to load settings:', error)
@@ -1784,23 +2019,22 @@ class SettingsStore {
     await database.setSetting('max_tokens', tokens.toString())
   }
 
+  /**
+   * Clamped here rather than only in the form: this value is also the wait before an image
+   * is called stuck, so a zero would offer the retry on every image the moment it queues.
+   */
   async setLlmTimeout(timeoutMs: number) {
-    this.apiSettings.llmTimeoutMs = timeoutMs
-    await database.setSetting('llm_timeout_ms', timeoutMs.toString())
-  }
-
-  async setEnableThinking(enabled: boolean) {
-    this.apiSettings.enableThinking = enabled
-    this.apiSettings.reasoningEffort = enabled ? 'high' : 'off'
-    await database.setSetting('enable_thinking', enabled.toString())
-    await database.setSetting('main_reasoning_effort', this.apiSettings.reasoningEffort)
+    // `Math.max(NaN, …)` is NaN, and it would reach both the live setting and the stored
+    // string — where it survives as "NaN" until someone moves the slider.
+    const requested = Number.isFinite(timeoutMs) ? timeoutMs : LLM_TIMEOUT_DEFAULT
+    const clamped = Math.min(Math.max(requested, LLM_TIMEOUT_MIN), LLM_TIMEOUT_MAX)
+    this.apiSettings.llmTimeoutMs = clamped
+    await database.setSetting('llm_timeout_ms', clamped.toString())
   }
 
   async setMainReasoningEffort(effort: ReasoningEffort) {
     this.apiSettings.reasoningEffort = effort
-    this.apiSettings.enableThinking = effort !== 'off'
     await database.setSetting('main_reasoning_effort', effort)
-    await database.setSetting('enable_thinking', this.apiSettings.enableThinking.toString())
   }
 
   async setMainManualBody(body: string) {
@@ -1857,7 +2091,9 @@ class SettingsStore {
       updates.apiKey !== undefined && updates.apiKey !== oldProfile.apiKey && !!oldProfile.apiKey
     const providerChanged =
       updates.providerType !== undefined && updates.providerType !== oldProfile.providerType
-    const baseUrlChanged = updates.baseUrl !== undefined && updates.baseUrl !== oldProfile.baseUrl
+    const baseUrlChanged =
+      updates.baseUrl !== undefined &&
+      normalizeBaseUrl(updates.baseUrl) !== normalizeBaseUrl(oldProfile.baseUrl)
     if (pingDisabled || apiKeyChanged || providerChanged || baseUrlChanged) {
       await clearProfileHealth(oldProfile).catch((err) =>
         console.warn('[Settings] Failed to clear health cache:', err),
@@ -1886,7 +2122,7 @@ class SettingsStore {
 
     // Reset main narrative profile to default if the deleted profile is currently set as main narrative
     if (id === this.apiSettings.mainNarrativeProfileId) {
-      this.setMainNarrativeProfile(this.getDefaultProfileIdForProvider())
+      await this.setMainNarrativeProfile(this.getDefaultProfileIdForProvider())
     }
 
     // Prevent deleting the default profile for the current provider
@@ -2255,7 +2491,6 @@ class SettingsStore {
       this.systemServicesSettings.entryRetrieval.profileId = DEFAULT_OPENROUTER_PROFILE_ID
       needsSave = true
     }
-
     if (needsSave) {
       await this.saveSystemServicesSettings()
       console.log('[Settings] Migrated null/undefined profileIds to default OpenRouter profile')
@@ -2275,91 +2510,6 @@ class SettingsStore {
       console.log(
         '[Settings] Migrated wizard null/undefined profileIds to default OpenRouter profile',
       )
-    }
-  }
-
-  /**
-   * Auto-migrate existing API Profile references to Image Profiles.
-   * On first load after the rework, if imageProfiles is empty but imageGeneration
-   * settings have API profile IDs, create Image Profiles from those API Profiles.
-   */
-  async migrateImageProfileDefaults() {
-    if (this.imageProfiles.length > 0) return
-
-    const imgSettings = this.systemServicesSettings.imageGeneration
-    // Map each profile field to its corresponding old model field
-    // The old model fields (model, referenceModel, portraitModel, backgroundModel) have been
-    // removed from the type but may still exist in persisted user data
-    const profileFieldMap: Record<string, string> = {
-      profileId: 'model',
-      referenceProfileId: 'referenceModel',
-      portraitProfileId: 'portraitModel',
-      backgroundProfileId: 'backgroundModel',
-    }
-
-    // Map from "apiProfileId:model" → new Image Profile ID
-    const newProfileIds = new SvelteMap<string, string>()
-    let changed = false
-
-    for (const [profileField, modelField] of Object.entries(profileFieldMap)) {
-      const apiProfileId = (imgSettings as unknown as Record<string, unknown>)[profileField] as
-        | string
-        | undefined
-      const model = (imgSettings as unknown as Record<string, unknown>)[modelField] as
-        | string
-        | undefined
-
-      if (!apiProfileId || !model) continue
-
-      const uniqueKey = `${apiProfileId}:${model}`
-      if (newProfileIds.has(uniqueKey)) {
-        ;(imgSettings as unknown as Record<string, unknown>)[profileField] =
-          newProfileIds.get(uniqueKey)!
-        changed = true
-        continue
-      }
-
-      const apiProfile = this.getProfile(apiProfileId)
-      if (!apiProfile) continue
-
-      // Map ProviderType to ImageProviderType (only for image-capable providers)
-      const providerType = apiProfile.providerType as string
-      const imageProviderTypes = ['nanogpt', 'openai', 'chutes', 'pollinations', 'google', 'zhipu']
-      if (!imageProviderTypes.includes(providerType)) continue
-
-      const newProfile = await this.addImageProfile({
-        name: `${apiProfile.name} (${model})`,
-        providerType: providerType as ImageProviderType,
-        apiKey: apiProfile.apiKey ?? '',
-        baseUrl: apiProfile.baseUrl,
-        model: model,
-        providerOptions: {},
-      })
-
-      newProfileIds.set(uniqueKey, newProfile.id)
-      ;(imgSettings as unknown as Record<string, unknown>)[profileField] = newProfile.id
-      changed = true
-    }
-
-    if (changed) {
-      await this.saveSystemServicesSettings()
-      console.log(
-        '[Settings] Auto-migrated image generation profiles from API Profiles to Image Profiles',
-      )
-    }
-
-    // Ensure all existing image profiles have a model field
-    let profilesUpdated = false
-    for (const profile of this.imageProfiles) {
-      if (!profile.model) {
-        profile.model = 'flux'
-        profilesUpdated = true
-      }
-    }
-    if (profilesUpdated) {
-      this.imageProfiles = [...this.imageProfiles]
-      await this.saveImageProfiles()
-      console.log('[Settings] Migrated image profiles to include model field')
     }
   }
 
@@ -2391,32 +2541,109 @@ class SettingsStore {
    * Apply theme to the DOM using data-theme attribute and legacy dark class
    */
   private applyTheme(theme: ThemeId) {
-    // Set data-theme attribute for CSS custom properties
-    document.documentElement.setAttribute('data-theme', theme)
+    const root = document.documentElement
+    // Attached only while active, so a broken custom sheet can't reach the built-in themes.
+    if (theme === CUSTOM_THEME_ID) attachCustomTheme(this.uiSettings.customThemeCss)
+    else detachCustomTheme()
+    root.setAttribute('data-theme', theme)
+    // Read with `.dark` off, so a sheet with light and dark variants always resolves the same way.
+    if (theme === CUSTOM_THEME_ID) root.classList.remove('dark')
+    root.classList.toggle(
+      'dark',
+      theme === CUSTOM_THEME_ID ? isCustomDark() : !!getTheme(theme)?.isDark,
+    )
+  }
 
-    // Get theme metadata and apply dark class if needed
-    const themeMetadata = getTheme(theme)
-    if (themeMetadata?.isDark) {
-      document.documentElement.classList.add('dark')
-    } else {
-      document.documentElement.classList.remove('dark')
+  private themeRequest = 0
+
+  async setTheme(theme: ThemeId) {
+    const request = ++this.themeRequest
+    if (theme === CUSTOM_THEME_ID && !this.uiSettings.customThemeCss) {
+      const source = (await loadThemeCss(this.uiSettings.theme)) ?? (await loadThemeCss('dark'))
+      // A later choice or import made while the Custom sheet was being seeded wins.
+      if (request !== this.themeRequest) return
+      const css = renameThemeSelector(source ?? '')
+      await database.setSetting('custom_theme_css', css)
+      // Checked again before memory, which a request made during the write has already set.
+      if (request !== this.themeRequest) return
+      this.uiSettings.customThemeCss = css
+    }
+    // Applied before the await, so anything reading computed styles sees the new theme.
+    this.uiSettings.theme = theme
+    this.applyTheme(theme)
+    await database.setSetting('theme', theme)
+  }
+
+  async saveCustomThemeCss(css: string) {
+    // Stored first, so a failed write leaves no unsaved sheet for the next Custom pick to reuse.
+    await database.setSetting('custom_theme_css', css)
+    this.uiSettings.customThemeCss = css
+  }
+
+  /** The current theme's CSS, its selector pointed at the Custom theme so it imports as one. */
+  async exportThemeCss(): Promise<string> {
+    const { theme, customThemeCss } = this.uiSettings
+    if (theme === CUSTOM_THEME_ID) return customThemeCss
+    return renameThemeSelector((await loadThemeCss(theme)) ?? '')
+  }
+
+  /** Previews `css` as the Custom theme and keeps it only if the user confirms. */
+  async importCustomTheme(css: string): Promise<boolean> {
+    if (!hasStyles(css)) throw new Error('The file has no styles to use.')
+    const request = ++this.themeRequest
+    const previous = this.uiSettings.customThemeCss
+    let saved = false
+    try {
+      this.uiSettings.customThemeCss = css
+      this.applyTheme(CUSTOM_THEME_ID)
+      if (!customColorsDefined()) throw new Error('The file sets no background or text colour.')
+      // A native dialog, so it still shows if the imported sheet hides the app.
+      const keep = await ask(
+        previous
+          ? 'Keep this theme? It replaces your current Custom theme; export that first to keep a copy.'
+          : 'Keep this theme?',
+        { title: 'Import theme', kind: 'info' },
+      )
+      // A theme chosen while the question was open wins.
+      if (!keep || request !== this.themeRequest) return false
+      await database.setSettings([
+        ['custom_theme_css', css],
+        ['theme', CUSTOM_THEME_ID],
+      ])
+      saved = true
+      if (request === this.themeRequest) {
+        this.uiSettings.theme = CUSTOM_THEME_ID
+      } else {
+        // A theme chosen during the write is already showing; store it over the import's choice.
+        await database.setSetting('theme', this.uiSettings.theme)
+      }
+      return true
+    } finally {
+      if (!saved) {
+        this.uiSettings.customThemeCss = previous
+        this.applyTheme(this.uiSettings.theme)
+      }
     }
   }
 
-  async setTheme(theme: ThemeId) {
-    this.uiSettings.theme = theme
-    await database.setSetting('theme', theme)
-    this.applyTheme(theme)
+  /** Shows one colour without saving it; the colours dialog saves or puts back the sheet. */
+  setCustomColor(name: CustomColorName, color: string) {
+    this.previewCustomThemeCss(withEditorColor(this.uiSettings.customThemeCss, name, color))
+  }
+
+  previewCustomThemeCss(css: string) {
+    this.uiSettings.customThemeCss = css
+    this.applyTheme(this.uiSettings.theme)
   }
 
   /**
    * Apply font size to the DOM using data-font-size attribute
    */
-  private applyFontSize(size: 'small' | 'medium' | 'large') {
+  private applyFontSize(size: FontSizeOption) {
     document.documentElement.setAttribute('data-font-size', size)
   }
 
-  async setFontSize(size: 'small' | 'medium' | 'large') {
+  async setFontSize(size: FontSizeOption) {
     this.uiSettings.fontSize = size
     await database.setSetting('font_size', size)
     this.applyFontSize(size)
@@ -2446,7 +2673,19 @@ class SettingsStore {
   }
 
   /**
-   * Apply font family to the DOM using CSS custom property
+   * Apply font family to the DOM using CSS custom property.
+   *
+   * **This half is live; do not delete it as dead code.** There is no settings UI for the
+   * custom font any more -- `FontSelector.svelte` was already imported by nothing and has
+   * since been removed -- so `setFontFamily` below has no caller and the font cannot be
+   * *changed*. The read path is a different matter: `loadSettings` still reads the persisted
+   * `font_family` row on every startup and calls this, and `app.css` resolves
+   * `font-family: var(--font-story-custom, var(--font-story))`. An install that set a font
+   * while the picker existed still renders in it, and removing this would silently change
+   * how the app looks for those users without a migration to go with it.
+   *
+   * So: the write path is orphaned, the read path is load-bearing. Restoring a picker means
+   * wiring a caller to `setFontFamily`; nothing else here needs to change.
    */
   private applyFontFamily(fontFamily: string, source: FontSource) {
     if (source === 'default' || fontFamily === 'default') {
@@ -2527,14 +2766,74 @@ class SettingsStore {
     await database.setSetting('story_max_width', width)
   }
 
+  async setIncognitoKeyboard(enabled: boolean) {
+    this.uiSettings.incognitoKeyboard = enabled
+    await database.setSetting('incognito_keyboard', enabled.toString())
+    applyIncognitoKeyboard(enabled)
+  }
+
+  /**
+   * Publish the dialogue colour to CSS. The toggle and the colour live on the root
+   * element, not in the rendered markup: the `<span class="dialogue-line">` wrappers
+   * are always emitted, so flipping the toggle or dragging the colour picker repaints
+   * without re-rendering a single story entry.
+   */
+  private applyDialogueHighlight() {
+    const root = document.documentElement
+    root.setAttribute('data-dialogue-highlight', this.uiSettings.highlightDialogue ? 'on' : 'off')
+
+    // No stored colour means "use the theme accent", expressed as the CSS fallback of
+    // an unset custom property rather than a hex chosen here for all 26 themes.
+    if (this.uiSettings.dialogueColor) {
+      root.style.setProperty('--dialogue-color', this.uiSettings.dialogueColor)
+    } else {
+      root.style.removeProperty('--dialogue-color')
+    }
+  }
+
+  async setShowEntryNumberAndTime(enabled: boolean) {
+    this.uiSettings.showEntryNumberAndTime = enabled
+    await database.setSetting('show_entry_number_and_time', enabled.toString())
+  }
+
+  async setShowChapterBanners(enabled: boolean) {
+    this.uiSettings.showChapterBanners = enabled
+    await database.setSetting('show_chapter_banners', enabled.toString())
+  }
+
+  async setHighlightDialogue(enabled: boolean) {
+    this.uiSettings.highlightDialogue = enabled
+    await database.setSetting('highlight_dialogue', enabled.toString())
+    this.applyDialogueHighlight()
+  }
+
+  /** Pass an empty string to fall back to the current theme's accent colour. */
+  async setDialogueColor(color: string) {
+    this.uiSettings.dialogueColor = color
+    await database.setSetting('dialogue_color', color)
+    this.applyDialogueHighlight()
+  }
+
   async setSidebarWidth(width: number) {
     this.uiSettings.sidebarWidth = width
     await database.setSetting('sidebar_width', width.toString())
   }
 
+  async setNavPanelWidth(width: number) {
+    const clampedWidth = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, width))
+    this.uiSettings.navPanelWidth = clampedWidth
+    await database.setSetting('nav_panel_width', clampedWidth.toString())
+  }
+
   async setDebugMode(enabled: boolean) {
-    debug.isActive = this.uiSettings.debugMode = enabled
+    debugLog.active = this.uiSettings.debugMode = enabled
     await database.setSetting('debug_mode', enabled.toString())
+  }
+
+  async setActivityReporting(reporting: ActivityReporting) {
+    this.uiSettings.activityReporting = reporting
+    activity.setReporting(reporting)
+    await database.setSetting('activity_reporting', reporting)
   }
 
   async setAdvancedManualMode(enabled: boolean) {
@@ -2549,7 +2848,6 @@ class SettingsStore {
       database.setSetting('temperature', this.apiSettings.temperature.toString()),
       database.setSetting('max_tokens', this.apiSettings.maxTokens.toString()),
       database.setSetting('main_reasoning_effort', this.apiSettings.reasoningEffort),
-      database.setSetting('enable_thinking', this.apiSettings.enableThinking.toString()),
       database.setSetting('default_model', this.apiSettings.defaultModel),
       database.setSetting('main_narrative_profile_id', this.apiSettings.mainNarrativeProfileId),
       database.setSetting('main_manual_body', this.apiSettings.manualBody),
@@ -2576,11 +2874,18 @@ class SettingsStore {
     await database.setSetting('generation_presets', JSON.stringify(this.generationPresets))
   }
 
-  async saveServicePresetAssignments() {
-    await database.setSetting(
-      'service_preset_assignments',
-      JSON.stringify(this.servicePresetAssignments),
+  private assignmentsSave: Promise<void> = Promise.resolve()
+
+  /** Saves run one after another, so an older map can never commit after a newer one. */
+  saveServicePresetAssignments(): Promise<void> {
+    const save = this.assignmentsSave.then(() =>
+      database.setSetting(
+        'service_preset_assignments',
+        JSON.stringify(this.servicePresetAssignments),
+      ),
     )
+    this.assignmentsSave = save.catch(() => {})
+    return save
   }
 
   async resetGenerationPresets() {
@@ -2642,6 +2947,9 @@ class SettingsStore {
     ) {
       updates.lightweightBranches = false
     }
+    if (updates.stateTracking === true && !this.experimentalFeatures.stateTracking) {
+      updates.trackingEnabledSince = Date.now()
+    }
     // Disabling stateTracking cascades
     if (updates.stateTracking === false) {
       updates.rollbackOnDelete = false
@@ -2681,20 +2989,36 @@ class SettingsStore {
     const json = await database.getSetting('image_profiles')
     if (json) {
       try {
-        const parsed = JSON.parse(json) as ImageProfile[]
-        this.imageProfiles = parsed.map((p) => ({
-          ...p,
-          providerOptions: p.providerOptions ?? {},
-        }))
+        const parsed = JSON.parse(json) as StoredImageProfile[]
+        this.imageProfiles = parsed.flatMap((p) => {
+          if (!isImageProviderType(p.providerType)) {
+            console.warn(
+              '[Settings] Skipped an image profile with an unknown provider:',
+              p.providerType,
+            )
+            return []
+          }
+          return [
+            {
+              ...p,
+              ...imageConnectionFor(p.providerType, p.apiKey, p.baseUrl),
+              providerOptions: p.providerOptions ?? {},
+            },
+          ]
+        })
       } catch {
         this.imageProfiles = []
       }
     }
   }
 
-  async addImageProfile(profile: Omit<ImageProfile, 'id' | 'createdAt'>): Promise<ImageProfile> {
+  async addImageProfile(
+    profile: Omit<ImageProfile, 'id' | 'createdAt' | keyof ImageProviderConnection>,
+    connection: ImageProviderConnection,
+  ): Promise<ImageProfile> {
     const newProfile: ImageProfile = {
       ...profile,
+      ...connection,
       id: crypto.randomUUID(),
       createdAt: Date.now(),
     }
@@ -2703,10 +3027,14 @@ class SettingsStore {
     return newProfile
   }
 
-  async updateImageProfile(id: string, updates: Partial<Omit<ImageProfile, 'id' | 'createdAt'>>) {
+  async updateImageProfile(
+    id: string,
+    updates: Partial<Omit<ImageProfile, 'id' | 'createdAt' | keyof ImageProviderConnection>>,
+    connection?: ImageProviderConnection,
+  ) {
     const index = this.imageProfiles.findIndex((p) => p.id === id)
     if (index === -1) return
-    this.imageProfiles[index] = { ...this.imageProfiles[index], ...updates }
+    this.imageProfiles[index] = { ...this.imageProfiles[index], ...updates, ...connection }
     this.imageProfiles = [...this.imageProfiles]
     await this.saveImageProfiles()
   }
@@ -2764,7 +3092,11 @@ class SettingsStore {
     this.systemServicesSettings.loreManagement = getDefaultLoreManagementSettingsForProvider(
       this.providerPreset,
     )
+    // The section's other control lives in the service-specific block, and a reset button
+    // that leaves half the panel where it was is worse than none.
+    this.serviceSpecificSettings.loreManagement = getDefaultLoreManagementSpecificSettings()
     await this.saveSystemServicesSettings()
+    await this.saveServiceSpecificSettings()
   }
 
   async resetInteractiveVaultSettings() {
@@ -2802,10 +3134,22 @@ class SettingsStore {
     await this.saveSystemServicesSettings()
   }
 
+  async resetWorldStateInjectionSettings() {
+    this.systemServicesSettings.worldStateInjection = getDefaultWorldStateInjectionSettings()
+    await this.saveSystemServicesSettings()
+  }
+
   async resetImageGenerationSettings() {
-    this.systemServicesSettings.imageGeneration = getDefaultImageGenerationSettingsForProvider(
-      this.providerPreset,
-    )
+    // The format list has its own reset on the Advanced page.
+    this.systemServicesSettings.imageGeneration = {
+      ...getDefaultImageGenerationSettingsForProvider(this.providerPreset),
+      outputFormats: this.systemServicesSettings.imageGeneration.outputFormats,
+    }
+    await this.saveSystemServicesSettings()
+  }
+
+  async resetImageOutputSettings() {
+    this.systemServicesSettings.imageGeneration.outputFormats = []
     await this.saveSystemServicesSettings()
   }
 
@@ -2835,11 +3179,6 @@ class SettingsStore {
     await this.saveServiceSpecificSettings()
   }
 
-  async resetAgenticRetrievalSpecificSettings() {
-    this.serviceSpecificSettings.agenticRetrieval = getDefaultAgenticRetrievalSpecificSettings()
-    await this.saveServiceSpecificSettings()
-  }
-
   // Update settings methods
   async saveUpdateSettings() {
     await database.setSetting('update_settings', JSON.stringify(this.updateSettings))
@@ -2847,11 +3186,6 @@ class SettingsStore {
 
   async setAutoCheck(enabled: boolean) {
     this.updateSettings.autoCheck = enabled
-    await this.saveUpdateSettings()
-  }
-
-  async setAutoDownload(enabled: boolean) {
-    this.updateSettings.autoDownload = enabled
     await this.saveUpdateSettings()
   }
 
@@ -2890,7 +3224,7 @@ class SettingsStore {
 
     // For providers without service defaults, use empty model (requires manual configuration)
     const defaultNarrativeModel = defaults.services?.narrative.model ?? ''
-    const defaultReasoningEffort = defaults.services?.narrative.reasoningEffort ?? 'off'
+    const defaultReasoningEffort = defaults.services?.narrative.reasoningEffort ?? 'none'
 
     // Reset API settings (except URL/key/profiles if preserving)
     this.apiSettings = {
@@ -2904,12 +3238,19 @@ class SettingsStore {
       maxTokens: 8192,
       reasoningEffort: defaultReasoningEffort,
       manualBody: '',
-      enableThinking: false,
       llmTimeoutMs: LLM_TIMEOUT_DEFAULT,
     }
 
     // Reset UI settings
     this.uiSettings = getDefaultUISettings()
+    await this.setNavPanelWidth(this.uiSettings.navPanelWidth)
+    // Through the setter, which is what reaches the live recorder and the persisted key;
+    // assigning the defaults object updates neither.
+    await this.setActivityReporting(this.uiSettings.activityReporting)
+    await ui.setNavPanelOpen(false)
+    await ui.setGalleryNewestFirst(false)
+    for (const group of LANDMARK_FILTER_GROUPS) await ui.setNavFilter(group, true)
+    for (const id of EXPLANATION_FOLD_IDS) await ui.setExplanationFolded(id, false)
 
     // Reset font to default
     this.applyFontFamily('default', 'default')
@@ -2922,6 +3263,10 @@ class SettingsStore {
     // Reset system services settings based on provider
     this.systemServicesSettings = getDefaultSystemServicesSettingsForProvider(provider)
 
+    // The half of Advanced Settings that is not a model choice — context window, lorebook
+    // limits, duplicate resolution. "Reset ALL" left every one of them where it was.
+    this.serviceSpecificSettings = getDefaultServiceSpecificSettings()
+
     // Reset update settings
     this.updateSettings = getDefaultUpdateSettings()
     await grammarService.clearCustomWords()
@@ -2930,10 +3275,10 @@ class SettingsStore {
     await database.setSetting('default_model', this.apiSettings.defaultModel)
     await database.setSetting('temperature', this.apiSettings.temperature.toString())
     await database.setSetting('max_tokens', this.apiSettings.maxTokens.toString())
-    await database.setSetting('enable_thinking', this.apiSettings.enableThinking.toString())
     await database.setSetting('main_reasoning_effort', this.apiSettings.reasoningEffort)
     await database.setSetting('main_manual_body', this.apiSettings.manualBody)
     await database.setSetting('theme', this.uiSettings.theme)
+    await database.setSetting('custom_theme_css', this.uiSettings.customThemeCss)
     await database.setSetting('font_size', this.uiSettings.fontSize)
     await database.setSetting('show_word_count', this.uiSettings.showWordCount.toString())
     await database.setSetting('auto_save', this.uiSettings.autoSave.toString())
@@ -2951,11 +3296,22 @@ class SettingsStore {
       this.uiSettings.showScrollToBottom.toString(),
     )
     await database.setSetting(
+      'show_entry_number_and_time',
+      this.uiSettings.showEntryNumberAndTime.toString(),
+    )
+    await database.setSetting('show_chapter_banners', this.uiSettings.showChapterBanners.toString())
+    await database.setSetting('highlight_dialogue', this.uiSettings.highlightDialogue.toString())
+    await database.setSetting('dialogue_color', this.uiSettings.dialogueColor)
+    this.applyDialogueHighlight()
+    await database.setSetting('incognito_keyboard', this.uiSettings.incognitoKeyboard.toString())
+    applyIncognitoKeyboard(this.uiSettings.incognitoKeyboard)
+    await database.setSetting(
       'advanced_manual_mode',
       this.advancedRequestSettings.manualMode.toString(),
     )
     await this.saveWizardSettings()
     await this.saveSystemServicesSettings()
+    await this.saveServiceSpecificSettings()
     await this.saveUpdateSettings()
     await this.resetGenerationPresets()
     await this.resetServicePresetAssignments()
@@ -3032,15 +3388,13 @@ class SettingsStore {
     this.apiSettings.defaultModel = defaults.services?.narrative.model ?? ''
     this.apiSettings.temperature = defaults.services?.narrative.temperature ?? 0.8
     this.apiSettings.maxTokens = defaults.services?.narrative.maxTokens ?? 8192
-    this.apiSettings.reasoningEffort = defaults.services?.narrative.reasoningEffort ?? 'off'
+    this.apiSettings.reasoningEffort = defaults.services?.narrative.reasoningEffort ?? 'none'
     this.apiSettings.manualBody = ''
-    this.apiSettings.enableThinking = false
     await database.setSetting('default_model', this.apiSettings.defaultModel)
     await database.setSetting('temperature', this.apiSettings.temperature.toString())
     await database.setSetting('max_tokens', this.apiSettings.maxTokens.toString())
     await database.setSetting('main_reasoning_effort', this.apiSettings.reasoningEffort)
     await database.setSetting('main_manual_body', this.apiSettings.manualBody)
-    await database.setSetting('enable_thinking', this.apiSettings.enableThinking.toString())
 
     // Apply provider-specific defaults to system services
     this.systemServicesSettings = getDefaultSystemServicesSettingsForProvider(provider)
@@ -3134,7 +3488,7 @@ class SettingsStore {
    * @param serviceId - The service identifier (e.g., 'classifier', 'wizard:settingExpansion')
    * @returns The preset ID assigned to this service
    */
-  getServicePresetId(serviceId: string): string {
+  getServicePresetId(serviceId: ServiceId): string {
     return this.servicePresetAssignments[serviceId]
   }
 
@@ -3143,12 +3497,9 @@ class SettingsStore {
    * @param serviceId - The service identifier (e.g., 'classifier', 'wizard:settingExpansion')
    * @param presetId - The preset ID to assign (e.g., 'classification', 'memory', 'wizard')
    */
-  async setServicePresetId(serviceId: string, presetId: string) {
+  async setServicePresetId(serviceId: ServiceId, presetId: string) {
     this.servicePresetAssignments[serviceId] = presetId
-    await database.setSetting(
-      'service_preset_assignments',
-      JSON.stringify(this.servicePresetAssignments),
-    )
+    await this.saveServicePresetAssignments()
   }
 
   /**
@@ -3216,11 +3567,17 @@ class SettingsStore {
     if (this.generationPresetsMatchDefaults()) {
       console.log('[Settings] Generation presets match defaults, auto-applying new defaults')
       const defaultProfileId = this.getDefaultProfileIdForProvider()
+      const defaults = getDefaultGenerationPresetsForProvider(provider)
+      const builtInIds = new Set(defaults.map((p) => p.id))
       // Populate profileIds with the default profile ID (presets come with null by default)
-      this.generationPresets = getDefaultGenerationPresetsForProvider(provider).map((preset) => ({
-        ...preset,
-        profileId: preset.profileId || defaultProfileId,
-      }))
+      this.generationPresets = [
+        ...defaults.map((preset) => ({
+          ...preset,
+          profileId: preset.profileId || defaultProfileId,
+        })),
+        // Custom profiles never block the match above, so they must survive it.
+        ...this.generationPresets.filter((p) => !builtInIds.has(p.id)),
+      ]
       await this.saveGenerationPresets()
       needsSave = true
     }
@@ -3310,19 +3667,6 @@ class SettingsStore {
       if (cached?.status === 'auth') return 'auth'
     }
     return null
-  }
-
-  /**
-   * Check whether selecting a model should auto-force reasoning effort to 'high'.
-   * This is a NanoGPT-specific behavior: reasoning models on NanoGPT require
-   * effort set to high (the provider enforces it).
-   */
-  shouldForceHighReasoning(profileId: string | null | undefined, modelId: string): boolean {
-    if (!profileId) return false
-    const profile = this.getProfile(profileId)
-    if (!profile || profile.providerType !== 'nanogpt') return false
-    const model = this.getProfileModels(profileId).find((m) => m.id === modelId)
-    return !!model?.reasoning
   }
 }
 

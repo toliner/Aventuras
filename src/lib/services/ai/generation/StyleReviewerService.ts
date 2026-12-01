@@ -5,11 +5,15 @@
  * Uses the Vercel AI SDK for structured output with Zod schema validation.
  */
 
-import type { StoryEntry, StoryMode, POV, Tense } from '$lib/types'
+import type { StoryEntry, StoryMode, POV, Tense } from '#lib/types/index.ts'
+import type { ServiceId } from '#lib/stores/settings.svelte.ts'
 import { BaseAIService } from '../BaseAIService'
-import { ContextBuilder } from '$lib/services/context'
-import { createLogger } from '$lib/log'
+import { ContextBuilder } from '#lib/services/context/index.ts'
+import { createLogger } from '#lib/log.ts'
 import { styleReviewResultSchema, type PhraseAnalysis } from '../sdk/schemas/style'
+import { CLEAN_FOR_REVIEW, CLEAN_NONE } from '#lib/utils/narrationClean.ts'
+import { buildReviewPassages } from './styleReviewPassages'
+import { describeActivityError } from '#lib/services/activity/index.ts'
 
 const log = createLogger('StyleReviewer')
 
@@ -23,14 +27,19 @@ export interface StyleReviewResult {
   overallAssessment: string
   reviewedEntryCount: number
   timestamp: number
+  /** Why the review failed, when `overallAssessment` says it did. */
+  failure?: string
 }
 
 /**
  * Service that analyzes text for style issues.
  */
 export class StyleReviewerService extends BaseAIService {
-  constructor(serviceId: string) {
+  private readonly cleanInput: boolean
+
+  constructor(serviceId: ServiceId, cleanInput: boolean) {
     super(serviceId)
+    this.cleanInput = cleanInput
   }
 
   /**
@@ -65,18 +74,25 @@ export class StyleReviewerService extends BaseAIService {
    * @param mode - Story mode for prompt context
    * @param pov - Point of view for prompt context
    * @param tense - Tense for prompt context
+   * @param recentEntriesCount - Max number of most recent narration entries to analyze
    */
   async analyzeStyle(
+    storyId: string | undefined,
     entries: StoryEntry[],
     mode: StoryMode = 'adventure',
     pov: POV = 'second',
     tense: Tense = 'present',
+    recentEntriesCount = 32,
+    activityParentId?: string,
   ): Promise<StyleReviewResult> {
     log('analyzeStyle', { entriesCount: entries.length })
 
-    // Filter to narration entries only
-    const narrationEntries = entries.filter((e) => e.type === 'narration')
-    if (narrationEntries.length === 0) {
+    const { passages, count } = buildReviewPassages(
+      entries,
+      recentEntriesCount,
+      this.cleanInput ? CLEAN_FOR_REVIEW : CLEAN_NONE,
+    )
+    if (count === 0) {
       return {
         phrases: [],
         overallAssessment: 'No narration entries to analyze.',
@@ -85,29 +101,30 @@ export class StyleReviewerService extends BaseAIService {
       }
     }
 
-    // Format passages for analysis
-    const passages = narrationEntries
-      .map((e, i) => `--- Passage ${i + 1} ---\n${e.content}`)
-      .join('\n\n')
-
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPack(storyId)
     ctx.add({
       mode,
       pov,
       tense,
-      passageCount: narrationEntries.length.toString(),
+      passageCount: count.toString(),
       passages,
     })
     const { system, user: prompt } = await ctx.render('style-reviewer')
 
     try {
-      const result = await this.generate(styleReviewResultSchema, system, prompt, 'style-reviewer')
+      const result = await this.generate(
+        styleReviewResultSchema,
+        system,
+        prompt,
+        'style-reviewer',
+        activityParentId,
+      )
 
       log('analyzeStyle complete', { phrasesFound: result.phrases.length })
 
       return {
         ...result,
-        reviewedEntryCount: narrationEntries.length,
+        reviewedEntryCount: count,
         timestamp: Date.now(),
       }
     } catch (error) {
@@ -115,8 +132,9 @@ export class StyleReviewerService extends BaseAIService {
       return {
         phrases: [],
         overallAssessment: 'Analysis failed.',
-        reviewedEntryCount: narrationEntries.length,
+        reviewedEntryCount: count,
         timestamp: Date.now(),
+        failure: describeActivityError(error),
       }
     }
   }

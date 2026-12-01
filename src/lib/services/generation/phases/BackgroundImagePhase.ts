@@ -1,7 +1,9 @@
 /**
- * ImagePhase - Handles image generation coordination
- * Supports inline (<pic> tags) and analyzed (LLM scene detection) modes.
- * Uses interchangeable profiles - this phase does NOT change that architecture.
+ * BackgroundImagePhase - Handles background image generation
+ *
+ * Asks the background analyser whether the scene changed enough to warrant a new
+ * background, and lets it generate one. Skipped entirely in inline mode, where images come
+ * from <pic> tags during streaming rather than from scene analysis.
  */
 
 import type {
@@ -11,14 +13,15 @@ import type {
   AbortedEvent,
   ErrorEvent,
 } from '../types'
-import type { StoryEntry } from '$lib/types'
+import type { StoryEntry, ImageGenerationMode } from '#lib/types/index.ts'
 
 /** Dependencies for image phase - injected to avoid tight coupling */
 export interface BackgroundImageDependencies {
   analyzeBackgroundChangeAndGenerateImage: (
     storyId: string,
     visibleEntries: StoryEntry[],
-  ) => Promise<void>
+    activityParentId?: string,
+  ) => Promise<{ failure?: string }>
   isImageGenerationEnabled: (
     storySettings?: any,
     type?: 'standard' | 'background' | 'portrait' | 'reference',
@@ -28,7 +31,7 @@ export interface BackgroundImageDependencies {
 /** Settings needed for image phase decision making */
 export interface BackgroundImageSettings {
   backgroundImagesEnabled?: boolean
-  imageGenerationMode?: 'none' | 'agentic' | 'inline'
+  imageGenerationMode: ImageGenerationMode
 }
 
 /** Input for the image phase */
@@ -37,6 +40,8 @@ export interface BackgroundImageInput {
   storyEntries: StoryEntry[]
   imageSettings: BackgroundImageSettings
   abortSignal?: AbortSignal
+  /** Step the requests nest under. */
+  activityParentId?: string
 }
 
 /** Result from image phase */
@@ -53,7 +58,6 @@ export class BackgroundImagePhase {
   async *execute(
     input: BackgroundImageInput,
   ): AsyncGenerator<GenerationEvent, BackgroundImageResult> {
-    console.log('BackgroundImagePhase.execute')
     yield { type: 'phase_start', phase: 'image' } satisfies PhaseStartEvent
 
     const { storyId, storyEntries, imageSettings, abortSignal } = input
@@ -85,7 +89,12 @@ export class BackgroundImagePhase {
     }
 
     try {
-      await this.deps.analyzeBackgroundChangeAndGenerateImage(storyId, storyEntries)
+      // An absorbed failure is already on the step that met it, beneath this phase's.
+      await this.deps.analyzeBackgroundChangeAndGenerateImage(
+        storyId,
+        storyEntries,
+        input.activityParentId,
+      )
 
       const result: BackgroundImageResult = { started: true }
       yield { type: 'phase_complete', phase: 'image', result } satisfies PhaseCompleteEvent

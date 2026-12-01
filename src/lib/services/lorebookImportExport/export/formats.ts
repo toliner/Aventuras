@@ -2,12 +2,17 @@
  * Format-specific export functions
  */
 
-import type { Entry, EntryType } from '$lib/types'
+import type { Entry, EntryType } from '#lib/types/index.ts'
+import {
+  serializeExchange,
+  storyEntriesToExchange,
+  wrapExchange,
+} from '#lib/services/exchange/index.ts'
 import type { SillyTavernEntry, SillyTavernLorebook } from '../types'
 import { entryToSillyTavern } from './convert'
 
-export function exportToAventura(entries: Entry[]): string {
-  return JSON.stringify(entries, null, 2)
+export function exportToAventura(entries: Entry[], name: string): string {
+  return serializeExchange(wrapExchange('lorebook', storyEntriesToExchange(entries, { name })))
 }
 
 export function exportToSillyTavern(entries: Entry[], name?: string): string {

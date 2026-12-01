@@ -7,16 +7,22 @@
  * Prompt generation flows through ContextBuilder + Liquid templates.
  */
 
-import type { StoryEntry, Entry, Character, Location, Item, StoryBeat } from '$lib/types'
+import type { StoryEntry, Entry, Character, Location, Item, StoryBeat } from '#lib/types/index.ts'
+import type { ServiceId } from '#lib/stores/settings.svelte.ts'
 import { BaseAIService } from '../BaseAIService'
-import { ContextBuilder } from '$lib/services/context'
-import { createLogger } from '$lib/log'
+import { ContextBuilder } from '#lib/services/context/index.ts'
+import { createLogger } from '#lib/log.ts'
+import { describeActivityError, isAbortError } from '#lib/services/activity/index.ts'
+import { getContextConfig } from '../core/config'
 import { actionChoicesResultSchema, type ActionChoice } from '../sdk/schemas/actionchoices'
 
 const log = createLogger('ActionChoices')
 
 export interface ActionChoicesContext {
-  storyId?: string
+  /** The step this request serves; a failure closes it. */
+  activityParentId?: string
+  /** Story whose pack supplies the template; undefined only outside a story. */
+  storyId: string | undefined
   narrativeResponse: string
   userAction: string
   recentEntries: StoryEntry[]
@@ -49,14 +55,16 @@ export function buildDirectionGuidanceBlock(directionGuidance?: string | null): 
  * Service that generates action choices for adventure mode.
  */
 export class ActionChoicesService extends BaseAIService {
-  constructor(serviceId: string) {
+  constructor(serviceId: ServiceId) {
     super(serviceId)
   }
 
   /**
    * Generate action choices based on current narrative context.
    */
-  async generateChoices(context: ActionChoicesContext): Promise<ActionChoice[]> {
+  async generateChoices(
+    context: ActionChoicesContext,
+  ): Promise<{ choices: ActionChoice[]; failure?: string }> {
     log('generateChoices called', {
       narrativeLength: context.narrativeResponse.length,
       recentEntriesCount: context.recentEntries.length,
@@ -67,7 +75,7 @@ export class ActionChoicesService extends BaseAIService {
 
     // Format recent context
     const recentContext = context.recentEntries
-      .slice(-5)
+      .slice(-getContextConfig().recentEntriesForChoices)
       .map((e) => `[${e.type === 'user_action' ? 'ACTION' : 'NARRATIVE'}]: ${e.content}`)
       .join('\n\n')
 
@@ -135,9 +143,6 @@ export class ActionChoicesService extends BaseAIService {
           ? 'Use second person (you, your) for all action choices.'
           : 'Use third person for all action choices.'
 
-    // Length instruction
-    const lengthInstruction = 'Keep each choice concise but specific - typically 5-15 words.'
-
     // Create ContextBuilder -- use forStory when storyId available
     let ctx: ContextBuilder
     if (context.storyId) {
@@ -164,7 +169,6 @@ export class ActionChoicesService extends BaseAIService {
       protagonistDescription,
       styleGuidance,
       povInstruction,
-      lengthInstruction,
       directionGuidance: buildDirectionGuidanceBlock(context.directionGuidance),
     })
 
@@ -177,13 +181,15 @@ export class ActionChoicesService extends BaseAIService {
         system,
         prompt,
         'action-choices',
+        context.activityParentId,
       )
 
       log('Action choices generated:', result.choices.length)
-      return result.choices.slice(0, 4)
+      return { choices: result.choices.slice(0, 4) }
     } catch (error) {
       log('Action choices generation failed:', error)
-      return []
+      if (isAbortError(error)) throw error
+      return { choices: [], failure: describeActivityError(error) }
     }
   }
 }

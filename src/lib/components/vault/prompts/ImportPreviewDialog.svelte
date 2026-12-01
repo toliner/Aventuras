@@ -1,23 +1,35 @@
 <script lang="ts">
-  import type { ImportValidationResult, ConflictStrategy } from '$lib/services/packs/import-export'
-  import type { PresetPack } from '$lib/services/packs/types'
-  import * as ResponsiveModal from '$lib/components/ui/responsive-modal'
-  import { Button } from '$lib/components/ui/button'
-  import { Badge } from '$lib/components/ui/badge'
-  import * as Alert from '$lib/components/ui/alert'
-  import { ScrollArea } from '$lib/components/ui/scroll-area'
-  import { AlertTriangle } from 'lucide-svelte'
-  import { renderDescription } from '$lib/utils/markdown'
+  import type {
+    ImportValidationResult,
+    ConflictStrategy,
+  } from '#lib/services/packs/import-export.ts'
+  import type { PresetPack } from '#lib/services/packs/types.ts'
+  import * as ResponsiveModal from '#lib/components/ui/responsive-modal/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import * as Alert from '#lib/components/ui/alert/index.ts'
+  import { ScrollArea } from '#lib/components/ui/scroll-area/index.ts'
+  import { AlertTriangle, Download } from '@lucide/svelte'
+  import { renderDescription } from '#lib/utils/markdown.ts'
 
   interface Props {
     open: boolean
     validationResult: ImportValidationResult | null
     conflictPack: PresetPack | null
+    /** What the user picked, so an error names the thing they chose. */
+    source?: 'file' | 'folder'
     onConfirm: (strategy: ConflictStrategy) => void
     onCancel: () => void
   }
 
-  let { open, validationResult, conflictPack, onConfirm, onCancel }: Props = $props()
+  let {
+    open,
+    validationResult,
+    conflictPack,
+    source = 'file',
+    onConfirm,
+    onCancel,
+  }: Props = $props()
 
   let isValid = $derived(validationResult?.valid ?? false)
   let pack = $derived(validationResult?.pack)
@@ -32,6 +44,7 @@
   <ResponsiveModal.Content class="p-0 sm:max-w-lg">
     <ResponsiveModal.Header class="border-b px-6 py-4">
       <ResponsiveModal.Title class="flex items-center gap-2">
+        <Download class="text-primary h-5 w-5" />
         Import Prompt Pack
         {#if validationResult}
           {#if isValid}
@@ -45,7 +58,7 @@
         {#if isValid}
           Review the pack details before importing.
         {:else}
-          The selected file contains errors and cannot be imported.
+          The selected {source} contains errors and cannot be imported.
         {/if}
       </ResponsiveModal.Description>
     </ResponsiveModal.Header>
@@ -57,7 +70,7 @@
           <div class="flex flex-col gap-1">
             <p class="text-sm font-medium">Structural errors:</p>
             <ul class="text-destructive list-disc pl-5 text-sm">
-              {#each validationResult.structuralErrors as error (error)}
+              {#each validationResult.structuralErrors as error, i (i)}
                 <li>{error}</li>
               {/each}
             </ul>
@@ -71,7 +84,9 @@
               <ul class="text-destructive list-disc pl-5 text-sm">
                 {#each validationResult.templateErrors as templateError (templateError.templateId)}
                   <li>
-                    <span class="font-mono text-xs">{templateError.templateId}</span>:
+                    <span class="font-mono text-xs">
+                      {templateError.path ?? templateError.templateId}
+                    </span>:
                     {templateError.error}
                   </li>
                 {/each}
@@ -109,7 +124,9 @@
             <AlertTriangle class="h-4 w-4" />
             <Alert.Title>Name conflict</Alert.Title>
             <Alert.Description>
-              A pack named "{conflictPack.name}" already exists. Choose how to proceed.
+              A pack named "{conflictPack.name}" already exists. Importing creates a separate copy.
+              To replace that pack's contents instead, use "Replace this pack from" in its
+              import/export menu.
             </Alert.Description>
           </Alert.Root>
         {/if}
@@ -118,10 +135,7 @@
       <ResponsiveModal.Footer class="border-t px-6 py-4">
         {#if conflictPack}
           <Button variant="ghost" onclick={onCancel}>Cancel</Button>
-          <Button variant="outline" onclick={() => onConfirm('rename')}>Import as Copy</Button>
-          <Button variant="destructive" onclick={() => onConfirm('replace')}
-            >Replace Existing</Button
-          >
+          <Button onclick={() => onConfirm('rename')}>Import as Copy</Button>
         {:else}
           <Button variant="outline" onclick={onCancel}>Cancel</Button>
           <Button onclick={() => onConfirm('rename')}>Import</Button>

@@ -8,18 +8,18 @@
     BookOpen,
     X,
     ChevronRight,
-  } from 'lucide-svelte'
-  import * as Card from '$lib/components/ui/card'
-  import * as Alert from '$lib/components/ui/alert'
-  import * as Collapsible from '$lib/components/ui/collapsible'
-  import { Button } from '$lib/components/ui/button'
-  import { Textarea } from '$lib/components/ui/textarea'
-  import { Label } from '$lib/components/ui/label'
-  import { Badge } from '$lib/components/ui/badge'
-  import { ScrollArea } from '$lib/components/ui/scroll-area'
-  import UniversalVaultBrowser from '$lib/components/vault/UniversalVaultBrowser.svelte'
-  import type { ExpandedSetting } from '$lib/services/ai/sdk'
-  import type { EntryType, VaultLorebook } from '$lib/types'
+  } from '@lucide/svelte'
+  import * as Card from '#lib/components/ui/card/index.ts'
+  import * as Alert from '#lib/components/ui/alert/index.ts'
+  import * as Collapsible from '#lib/components/ui/collapsible/index.ts'
+  import { Button } from '#lib/components/ui/button/index.ts'
+  import { Textarea } from '#lib/components/ui/textarea/index.ts'
+  import { Label } from '#lib/components/ui/label/index.ts'
+  import { Badge } from '#lib/components/ui/badge/index.ts'
+  import { ScrollArea } from '#lib/components/ui/scroll-area/index.ts'
+  import UniversalVaultBrowser from '#lib/components/vault/UniversalVaultBrowser.svelte'
+  import type { ExpandedSetting } from '#lib/services/ai/sdk/index.ts'
+  import type { EntryType, VaultLorebook } from '#lib/types/index.ts'
   import type { ImportedLorebookItem } from '../wizardTypes'
   import { getTypeCounts, getTypeColor } from '../wizardTypes'
 
@@ -111,7 +111,7 @@
         <p class="text-muted-foreground text-sm">{expandedSetting.description}</p>
         {#if expandedSetting.themes.length > 0}
           <div class="mt-2 flex flex-wrap gap-1">
-            {#each expandedSetting.themes as theme (theme)}
+            {#each expandedSetting.themes as theme, i (i)}
               <Badge variant="outline" class="text-xs">{theme}</Badge>
             {/each}
           </div>

@@ -6,20 +6,24 @@
  * Uses the Vercel AI SDK streamText with tools for real-time responses.
  */
 
-import type { VaultCharacter, VaultLorebook, VaultLorebookEntry, VaultScenario } from '$lib/types'
-import { tool, type ModelMessage, type ToolSet } from 'ai'
-import { z } from 'zod'
-import { settings } from '$lib/stores/settings.svelte'
+import type { VaultCharacter, VaultLorebook, VaultScenario } from '#lib/types/index.ts'
+import { tool, type ModelMessage } from 'ai'
+import * as z from 'zod'
+import { settings, type ServiceId } from '#lib/stores/settings.svelte.ts'
 import { BaseAIService } from '../BaseAIService'
-import { characterVault } from '$lib/stores/characterVault.svelte'
-import { lorebookVault } from '$lib/stores/lorebookVault.svelte'
-import { scenarioVault } from '$lib/stores/scenarioVault.svelte'
-import { createLogger } from '$lib/log'
+import { characterVault } from '#lib/stores/characterVault.svelte.ts'
+import { lorebookVault } from '#lib/stores/lorebookVault.svelte.ts'
+import { scenarioVault } from '#lib/stores/scenarioVault.svelte.ts'
+import { createLogger } from '#lib/log.ts'
 import { FandomService } from '../../fandom'
+import { ContextBuilder } from '#lib/services/context/index.ts'
 import { stopWhenDone } from '../sdk/agents/stopConditions'
 import {
   createCharacterTools,
   createScenarioTools,
+  toCharacterDetails,
+  toScenarioDetails,
+  toLorebookSummary,
   createInteractiveVaultLorebookTools,
   createVaultLinkingTools,
   createFandomTools,
@@ -34,9 +38,20 @@ import {
   type ImageToolContext,
 } from '../sdk/tools'
 import type { VaultPendingChange } from '../sdk/schemas/vault'
-import { database } from '$lib/services/database'
+import { database } from '#lib/services/database.ts'
 import { createStreamingAgenticAssistant } from '../sdk/agents/factory'
-import { mergeIntent, scenarioToRecord, characterToRecord } from '$lib/utils/vaultMerge'
+import {
+  mergeIntent,
+  scenarioToRecord,
+  characterToRecord,
+  withEntryUpdate,
+  type ViewDraft,
+} from '#lib/utils/vaultMerge.ts'
+import {
+  effectiveVault,
+  withUnsaved,
+  type EffectiveVault,
+} from '#lib/services/ai/vault/effectiveVault.ts'
 
 const log = createLogger('InteractiveVault')
 
@@ -77,7 +92,7 @@ export const TOOL_CATEGORIES: Record<ToolCategory, string[]> = {
     'link_character_to_lorebook',
     'create_lorebook_entry_from_character',
   ],
-  images: ['generate_standard_image', 'generate_portrait', 'set_portrait'],
+  images: ['generate_standard_image', 'generate_portrait', 'edit_image', 'set_portrait'],
   fandom: ['search_fandom', 'get_fandom_article_info', 'fetch_fandom_section'],
 }
 
@@ -98,13 +113,12 @@ export interface VaultState {
   characters: () => VaultCharacter[]
   lorebooks: () => VaultLorebook[]
   scenarios: () => VaultScenario[]
-  /** Current lorebook entries for entry-level tools (optional, scoped to active lorebook) */
+  /** Proposals awaiting a decision, with the user's edits to them applied */
+  pendingChanges: () => VaultPendingChange[]
+  /** Edits typed into the view-mode panel and not saved yet */
+  viewDraft: () => ViewDraft | null
+  /** Lorebook that entry-level tools act on when they are not given an id */
   activeLorebookId?: string
-  activeEntries?: VaultLorebookEntry[]
-  /** ID of the character the user is actively editing (for focused assistant context) */
-  activeCharacterId?: string
-  /** ID of the scenario the user is actively editing (for focused assistant context) */
-  activeScenarioId?: string
 }
 
 /** Entity context passed when the assistant is opened from an edit interface */
@@ -168,6 +182,8 @@ export interface SendMessageResult {
   response: string
   pendingChanges: VaultPendingChange[]
   toolCalls: ToolCallDisplay[]
+  /** Ids of pending changes that no tool result carried, so the UI cannot show them */
+  unlinkedChangeIds: string[]
   reasoning?: string
 }
 
@@ -184,6 +200,10 @@ export class InteractiveVaultService extends BaseAIService {
   private fandomService: FandomService
   private conversationHistory: ModelMessage[] = []
   private systemPrompt: string = ''
+  private vaultSummary: VaultSummary | null = null
+  private focusedEntity: FocusedEntity | null = null
+  /** The focused entity's record as last sent, so an unchanged one isn't repeated each turn. */
+  private lastSentRecord: string | null = null
   private conversationId: string | null = null
   /** Per-lorebook known entry version at last interaction — used to detect external changes */
   private _knownEntryVersions = new Map<string, number>()
@@ -201,7 +221,7 @@ export class InteractiveVaultService extends BaseAIService {
    */
   readonly generatedPortraitIds: Map<string, string> = new Map()
 
-  constructor(serviceId: string) {
+  constructor(serviceId: ServiceId) {
     super(serviceId)
     this.fandomService = new FandomService()
   }
@@ -217,7 +237,10 @@ export class InteractiveVaultService extends BaseAIService {
    * Initialize the conversation with vault summary data.
    * Optionally pass a focusedEntity to inject context about which entity the user was editing.
    */
-  async initialize(vaultSummary: VaultSummary, focusedEntity?: FocusedEntity): Promise<void> {
+  async initialize(
+    vaultSummary: VaultSummary,
+    focusedEntity: FocusedEntity | null = null,
+  ): Promise<void> {
     this.conversationHistory = []
 
     // Seed loaded categories from focused entity context
@@ -232,19 +255,10 @@ export class InteractiveVaultService extends BaseAIService {
       if (seeded) this.loadedCategories.add(seeded)
     }
 
-    const template = await database.getPackTemplate('default-pack', 'interactive-lorebook')
-
-    let content = template?.content ?? ''
-    content = content
-      .replace(/\{\{\s*characterCount\s*\}\}/g, String(vaultSummary.characterCount))
-      .replace(/\{\{\s*lorebookCount\s*\}\}/g, String(vaultSummary.lorebookCount))
-      .replace(/\{\{\s*totalEntryCount\s*\}\}/g, String(vaultSummary.totalEntryCount))
-      .replace(/\{\{\s*scenarioCount\s*\}\}/g, String(vaultSummary.scenarioCount))
-    this.systemPrompt = content
-
-    if (focusedEntity) {
-      this.systemPrompt += `\n\n## Active Context\nThe user opened this assistant from the ${focusedEntity.entityType} editor for "${focusedEntity.entityName}" (ID: \`${focusedEntity.entityId}\`). The \`${focusedEntity.entityType}s\` toolset is pre-loaded. When the user refers to "this character", "this lorebook", "this scenario", or uses pronouns referencing an entity without naming it, assume they mean this one.`
-    }
+    this.vaultSummary = vaultSummary
+    this.focusedEntity = focusedEntity
+    this.lastSentRecord = null
+    this.systemPrompt = await this.renderSystemPrompt(focusedEntity)
 
     this.initialized = true
     log('Initialized conversation', {
@@ -252,6 +266,88 @@ export class InteractiveVaultService extends BaseAIService {
       model: this.preset.model,
       loadedCategories: [...this.loadedCategories],
     })
+  }
+
+  private async renderSystemPrompt(focus: FocusedEntity | null): Promise<string> {
+    const ctx = await ContextBuilder.forPack(undefined)
+    ctx.add({
+      ...this.vaultSummary,
+      focusedEntityType: focus?.entityType,
+      focusedEntityId: focus?.entityId,
+      focusedEntityName: focus?.entityName,
+    })
+    return ctx.renderTemplate('interactive-lorebook')
+  }
+
+  /** Saved vault with pending proposals and unsaved edits laid over it; the store's copy of a change wins over `turnChanges`. */
+  private effectiveState(vaultState: VaultState, turnChanges: VaultPendingChange[] = []) {
+    const stored = vaultState.pendingChanges()
+    const storedIds = new Set(stored.map((c) => c.id))
+    return effectiveVault(
+      {
+        characters: vaultState.characters(),
+        scenarios: vaultState.scenarios(),
+        lorebooks: vaultState.lorebooks(),
+      },
+      [...stored, ...turnChanges.filter((c) => !storedIds.has(c.id))],
+      vaultState.viewDraft(),
+    )
+  }
+
+  /**
+   * The focused entity as it stands in the vault now, with pending and unsaved changes laid
+   * over it, or '' when there is none. Lorebooks are summarised only: `list_entries` /
+   * `read_entry` cover their entries.
+   */
+  private focusedEntityRecord(vaultState: VaultState): string {
+    const focus = this.focusedEntity
+    if (!focus) return ''
+
+    const effective = this.effectiveState(vaultState)
+    const unsaved = effective.unsavedFields(focus.entityType, focus.entityId)
+    const render = <T extends object>(details: T) =>
+      JSON.stringify(withUnsaved(details, unsaved), null, 2)
+
+    switch (focus.entityType) {
+      case 'character': {
+        const character = effective.characters.find((c) => c.id === focus.entityId)
+        return character ? render(toCharacterDetails(character)) : ''
+      }
+      case 'scenario': {
+        const scenario = effective.scenarios.find((s) => s.id === focus.entityId)
+        return scenario ? render(toScenarioDetails(scenario)) : ''
+      }
+      case 'lorebook': {
+        const lorebook = effective.lorebooks.find((lb) => lb.id === focus.entityId)
+        return lorebook
+          ? render(toLorebookSummary(lorebook, effective.entryStatus(lorebook.id)))
+          : ''
+      }
+    }
+  }
+
+  /**
+   * Wrap the user's message in the `-user` half of the template. The focused entity's record
+   * rides along only when it differs from the last one sent, so earlier turns stay untouched.
+   * Returns the record too: the caller marks it sent once the message is in the history.
+   */
+  private async renderUserMessage(
+    vaultState: VaultState,
+    userMessage: string,
+  ): Promise<{ content: string; record: string }> {
+    const focus = this.focusedEntity
+    const record = this.focusedEntityRecord(vaultState)
+    const changed = record !== this.lastSentRecord
+
+    const ctx = await ContextBuilder.forPack(undefined)
+    ctx.add({
+      userMessage,
+      focusedEntityType: focus?.entityType,
+      focusedEntityRecord: changed ? record : '',
+      focusedEntityRemoved: changed && focus !== null && record === '',
+    })
+    const content = (await ctx.renderTemplate('interactive-lorebook-user')) || userMessage
+    return { content, record }
   }
 
   /**
@@ -277,7 +373,6 @@ export class InteractiveVaultService extends BaseAIService {
 
     // Track state for this message
     const pendingChanges: VaultPendingChange[] = []
-    const linkedChangeIds = new Set<string>() // Prevent re-linking old changes to new tool calls
     const toolCalls: ToolCallDisplay[] = []
     let responseContent = ''
     let reasoning: string | undefined
@@ -291,11 +386,15 @@ export class InteractiveVaultService extends BaseAIService {
     // Event queues for deferred stream events (from tool callbacks)
     const deferredEvents: StreamEvent[] = []
 
+    // What the tools see: the saved vault plus this turn's and the store's unapproved changes.
+    const effective = (): EffectiveVault => this.effectiveState(vaultState, pendingChanges)
+
     // --- Compose all tool sets ---
 
     // Character tools
     const characterContext: CharacterToolContext = {
-      characters: vaultState.characters,
+      characters: () => effective().characters,
+      unsavedFields: (id) => effective().unsavedFields('character', id),
       onPendingChange,
       generateId,
     }
@@ -303,14 +402,17 @@ export class InteractiveVaultService extends BaseAIService {
 
     // Scenario tools
     const scenarioContext: ScenarioToolContext = {
-      scenarios: vaultState.scenarios,
+      scenarios: () => effective().scenarios,
+      unsavedFields: (id) => effective().unsavedFields('scenario', id),
       onPendingChange,
       generateId,
     }
     const scenarioTools = createScenarioTools(scenarioContext)
 
     const vaultLorebookContext: VaultLorebookToolContext = {
-      lorebooks: vaultState.lorebooks,
+      lorebooks: () => effective().lorebooks,
+      unsavedFields: (id) => effective().unsavedFields('lorebook', id),
+      pendingEntryStatus: (id) => effective().entryStatus(id),
       onPendingChange: (change) => {
         const vaultChange: VaultPendingChange = (() => {
           switch (change.type) {
@@ -359,12 +461,10 @@ export class InteractiveVaultService extends BaseAIService {
     }
 
     const lorebookEntryContext: LorebookEntryToolContext = {
-      entries: vaultState.activeEntries ?? [], // Default to empty if no active lorebook, relying on getLorebookEntries for global access
+      entries: [], // every lookup goes through getLorebookEntries
       activeLorebookId: vaultState.activeLorebookId,
-      getLorebookEntries: (id: string) => {
-        const lb = vaultState.lorebooks().find((b) => b.id === id)
-        return lb ? lb.entries : undefined
-      },
+      getLorebookEntries: (id: string) => effective().lorebooks.find((b) => b.id === id)?.entries,
+      pendingEntryStatus: (id) => effective().entryStatus(id),
       onPendingChange: (change) => {
         // Wrap legacy PendingChangeSchema into VaultPendingChange
         // Use the ID from the change if present (global edit), otherwise fallback to active context
@@ -436,8 +536,8 @@ export class InteractiveVaultService extends BaseAIService {
 
     // Vault linking tools
     const vaultLinkingTools = createVaultLinkingTools({
-      characters: vaultState.characters,
-      lorebooks: vaultState.lorebooks,
+      characters: () => effective().characters,
+      lorebooks: () => effective().lorebooks,
       onPendingChange,
       generateId,
     })
@@ -450,9 +550,9 @@ export class InteractiveVaultService extends BaseAIService {
 
     // Viewer tools
     const viewerContext: ViewerToolContext = {
-      characters: vaultState.characters,
-      scenarios: vaultState.scenarios,
-      lorebooks: vaultState.lorebooks,
+      characters: () => effective().characters,
+      scenarios: () => effective().scenarios,
+      lorebooks: () => effective().lorebooks,
       onShowEntity: (change, entityId, entityType) => {
         deferredEvents.push({ type: 'show_entity', change, entityId, entityType })
       },
@@ -464,7 +564,7 @@ export class InteractiveVaultService extends BaseAIService {
     // generatedPortraitIds is scoped to the service instance: if the model calls generate_portrait
     // for the same character again, the tool returns the already-generated imageId immediately.
     const imageContext: ImageToolContext = {
-      characters: vaultState.characters,
+      characters: () => effective().characters,
       generatedImages: this.generatedImages,
       generatedPortraitIds: this.generatedPortraitIds,
       onPendingChange,
@@ -504,7 +604,7 @@ export class InteractiveVaultService extends BaseAIService {
     }
 
     // Combine all tools (all registered, activeTools controls visibility)
-    const tools: Record<string, unknown> = {
+    const tools = {
       ...loadToolsetTool,
       ...characterTools,
       ...scenarioTools,
@@ -515,20 +615,19 @@ export class InteractiveVaultService extends BaseAIService {
       ...imageTools,
     }
 
-    // Add user message to conversation history
-    if (userMessage) {
-      this.conversationHistory.push({
-        role: 'user',
-        content: userMessage,
-      })
-    }
-
     try {
+      // Add user message to conversation history
+      if (userMessage) {
+        const { content, record } = await this.renderUserMessage(vaultState, userMessage)
+        this.conversationHistory.push({ role: 'user', content })
+        this.lastSentRecord = record
+      }
+
       const agent = createStreamingAgenticAssistant(
         {
           presetId: this.presetId,
           instructions: this.systemPrompt,
-          tools: tools as ToolSet,
+          tools,
           stopWhen: stopWhenDone(50),
           signal,
           prepareStep: () => ({
@@ -620,7 +719,7 @@ export class InteractiveVaultService extends BaseAIService {
               (tc) => tc.id === event.toolCallId && !tc.claimed,
             )
             if (toolInfo) toolInfo.claimed = true
-            const toolResult = 'result' in event ? event.result : event.output
+            const toolResult = event.output
             if (toolInfo) {
               const toolCallDisplay: ToolCallDisplay = {
                 id: event.toolCallId,
@@ -629,16 +728,15 @@ export class InteractiveVaultService extends BaseAIService {
                 result: typeof toolResult === 'string' ? toolResult : JSON.stringify(toolResult),
               }
 
-              // Check if this tool call created a pending change
-              const latestChange = pendingChanges[pendingChanges.length - 1]
-              if (
-                latestChange &&
-                latestChange.toolCallId.startsWith('iv-') &&
-                !linkedChangeIds.has(latestChange.id)
-              ) {
-                toolCallDisplay.pendingChange = latestChange
-                linkedChangeIds.add(latestChange.id)
+              // Every tool that creates a pending change must return it, or its id as `changeId`.
+              // The classification test in InteractiveVaultService.test.ts enforces this.
+              let changeId: string | undefined
+              if (!event.dynamic && typeof event.output === 'object' && event.output) {
+                if ('pendingChange' in event.output) changeId = event.output.pendingChange?.id
+                if (!changeId && 'changeId' in event.output) changeId = event.output.changeId
               }
+              const linked = changeId ? pendingChanges.find((pc) => pc.id === changeId) : undefined
+              if (linked) toolCallDisplay.pendingChange = linked
 
               // Attach generated image URL directly to the tool call display
               const imageIdStr =
@@ -680,6 +778,10 @@ export class InteractiveVaultService extends BaseAIService {
         }
       }
 
+      const unlinkedChangeIds = pendingChanges
+        .filter((pc) => !toolCalls.some((tc) => tc.pendingChange?.id === pc.id))
+        .map((pc) => pc.id)
+
       // Add assistant response to conversation history
       const responseMessages = await result.response
       this.conversationHistory.push(...responseMessages.messages)
@@ -690,6 +792,7 @@ export class InteractiveVaultService extends BaseAIService {
           response: responseContent,
           pendingChanges,
           toolCalls,
+          unlinkedChangeIds,
           reasoning,
         },
       }
@@ -866,12 +969,7 @@ export class InteractiveVaultService extends BaseAIService {
         break
       case 'update':
         if (change.entryIndex >= 0 && change.entryIndex < entries.length) {
-          // Strip empty strings from update data to avoid accidentally
-          // overwriting existing content (e.g. AI sending description: '')
-          const safeData = Object.fromEntries(
-            Object.entries(change.data ?? {}).filter(([_, v]) => v !== ''),
-          ) as Partial<VaultLorebookEntry>
-          entries[change.entryIndex] = { ...entries[change.entryIndex], ...safeData }
+          entries[change.entryIndex] = withEntryUpdate(entries[change.entryIndex], change.data)
         } else {
           const error = `Update failed: index ${change.entryIndex} out of bounds (0-${entries.length - 1})`
           log('Update entry index out of bounds', {
@@ -939,6 +1037,7 @@ export class InteractiveVaultService extends BaseAIService {
           primaryCharacterName: change.data.primaryCharacterName,
           firstMessage: change.data.firstMessage ?? null,
           alternateGreetings: change.data.alternateGreetings ?? [],
+          startingTime: change.data.startingTime ?? null,
           tags: change.data.tags,
           favorite: change.data.favorite ?? false,
           source: 'manual',
@@ -1038,11 +1137,27 @@ export class InteractiveVaultService extends BaseAIService {
     }
 
     try {
-      this.conversationHistory = JSON.parse(conversation.messages) as ModelMessage[]
-      this.conversationId = conversationId
-
+      // Everything that can fail runs before any state is replaced, so a failure leaves the
+      // conversation on screen and the one that gets saved the same.
+      const history = JSON.parse(conversation.messages) as ModelMessage[]
       const chatMessages = JSON.parse(conversation.chatMessages) as ChatMessage[]
       const pendingChanges = JSON.parse(conversation.pendingChanges) as VaultPendingChange[]
+      const entryVersions = new Map(
+        conversation.entryVersions
+          ? (JSON.parse(conversation.entryVersions) as [string, number][])
+          : [],
+      )
+      // The saved conversation may be about a different entity than the one the assistant
+      // was opened from, so it loads without a focus.
+      const systemPrompt = await this.renderSystemPrompt(null)
+
+      this.conversationHistory = history
+      this.conversationId = conversationId
+      this.focusedEntity = null
+      this.lastSentRecord = null
+      this.loadedCategories.clear()
+      this.systemPrompt = systemPrompt
+      this._knownEntryVersions = entryVersions
 
       // Restore generated images from chat messages so set_portrait still works
       // for images generated in a previous session
@@ -1056,13 +1171,6 @@ export class InteractiveVaultService extends BaseAIService {
           }
         }
       }
-
-      // Restore known entry versions for change detection across sessions
-      this._knownEntryVersions = new Map(
-        conversation.entryVersions
-          ? (JSON.parse(conversation.entryVersions) as [string, number][])
-          : [],
-      )
 
       log('Loaded conversation', {
         id: conversationId,
@@ -1082,6 +1190,14 @@ export class InteractiveVaultService extends BaseAIService {
    */
   getConversationId(): string | null {
     return this.conversationId
+  }
+
+  /**
+   * The entity the current conversation is about, or null once a saved conversation has
+   * replaced the one the assistant was opened with.
+   */
+  getFocusedEntity(): FocusedEntity | null {
+    return this.focusedEntity
   }
 
   /**
@@ -1112,6 +1228,9 @@ export class InteractiveVaultService extends BaseAIService {
   reset(): void {
     this.conversationHistory = []
     this.systemPrompt = ''
+    this.vaultSummary = null
+    this.focusedEntity = null
+    this.lastSentRecord = null
     this.initialized = false
     this.conversationId = null
     this.loadedCategories.clear()

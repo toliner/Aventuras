@@ -7,11 +7,13 @@
  * Prompt generation flows through ContextBuilder + Liquid templates.
  */
 
-import type { StoryEntry, StoryBeat, Entry } from '$lib/types'
+import type { StoryEntry, StoryBeat, Entry } from '#lib/types/index.ts'
+import type { ServiceId } from '#lib/stores/settings.svelte.ts'
 import { BaseAIService } from '../BaseAIService'
-import { ContextBuilder } from '$lib/services/context'
+import { ContextBuilder } from '#lib/services/context/index.ts'
 import { getContextConfig, getLorebookConfig } from '../core/config'
-import { createLogger } from '$lib/log'
+import { createLogger } from '#lib/log.ts'
+import { describeActivityError, isAbortError } from '#lib/services/activity/index.ts'
 import { suggestionsResultSchema, type SuggestionsResult } from '../sdk/schemas/suggestions'
 
 const log = createLogger('Suggestions')
@@ -27,7 +29,7 @@ export class SuggestionsService extends BaseAIService {
    * Create a new SuggestionsService.
    * @param serviceId - The service ID used to resolve the preset dynamically
    */
-  constructor(serviceId: string) {
+  constructor(serviceId: ServiceId) {
     super(serviceId)
   }
 
@@ -38,16 +40,17 @@ export class SuggestionsService extends BaseAIService {
    * @param recentEntries - Recent story entries for context
    * @param activeThreads - Active story beats/threads
    * @param lorebookEntries - Optional lorebook entries for world context
-   * @param storyId - Story ID for ContextBuilder (optional, falls back to manual context)
+   * @param storyId - Story whose pack supplies the template; undefined only outside a story
    * @param latestNarrativeResponse - Latest generated narration (optional, used when entries are stale)
    */
   async generateSuggestions(
     recentEntries: StoryEntry[],
     activeThreads: StoryBeat[],
-    lorebookEntries?: Entry[],
-    storyId?: string,
+    lorebookEntries: Entry[] | undefined,
+    storyId: string | undefined,
     latestNarrativeResponse?: string,
-  ): Promise<SuggestionsResult> {
+    activityParentId?: string,
+  ): Promise<SuggestionsResult & { failure?: string }> {
     log('generateSuggestions called', {
       recentEntriesCount: recentEntries.length,
       activeThreadsCount: activeThreads.length,
@@ -59,7 +62,7 @@ export class SuggestionsService extends BaseAIService {
     // Get the last few entries for context
     const contextConfig = getContextConfig()
     const lorebookConfig = getLorebookConfig()
-    const lastEntries = recentEntries.slice(-contextConfig.recentEntriesForRetrieval)
+    const lastEntries = recentEntries.slice(-contextConfig.recentEntriesForSuggestions)
     let recentContent = lastEntries
       .map((e) => {
         const prefix = e.type === 'user_action' ? '[DIRECTION]' : '[NARRATIVE]'
@@ -136,13 +139,20 @@ export class SuggestionsService extends BaseAIService {
 
     try {
       // Use SDK's generateStructured - all boilerplate handled automatically
-      const result = await this.generate(suggestionsResultSchema, system, prompt, 'suggestions')
+      const result = await this.generate(
+        suggestionsResultSchema,
+        system,
+        prompt,
+        'suggestions',
+        activityParentId,
+      )
 
       log('Suggestions generated:', result.suggestions.length)
       return result
     } catch (error) {
       log('Suggestions generation failed:', error)
-      return { suggestions: [] }
+      if (isAbortError(error)) throw error
+      return { suggestions: [], failure: describeActivityError(error) }
     }
   }
 }

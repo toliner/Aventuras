@@ -1,11 +1,14 @@
-import { createLogger } from '$lib/log'
-import { BaseAIService } from '$lib/services/ai/BaseAIService'
-import type { GeneratedCharacter } from '$lib/services/ai/sdk'
-import type { Genre } from '$lib/services/ai/wizard'
-import { ContextBuilder } from '$lib/services/context'
+import { createLogger } from '#lib/log.ts'
+import { exchangeImportRedirect } from '#lib/services/exchange/index.ts'
+import type { ServiceId } from '#lib/stores/settings.svelte.ts'
+import { BaseAIService } from '#lib/services/ai/BaseAIService.ts'
+import type { GeneratedCharacter } from '#lib/services/ai/sdk/index.ts'
+import type { Genre } from '#lib/services/ai/wizard/index.ts'
+import { ContextBuilder } from '#lib/services/context/index.ts'
 import { cardImportResultSchema, vaultCharacterImportSchema } from './schemas'
 import type { CardImportResult, ParsedCard, SanitizedCharacter } from './types'
 import { parseJson } from './parseJson'
+import { parseTerms } from '#lib/utils/text.ts'
 
 const log = createLogger('characterCardImport:aiService')
 
@@ -38,15 +41,19 @@ function buildCardContext(card: ParsedCard): string {
 }
 
 class AIService extends BaseAIService {
-  constructor(serviceId: string = 'characterCardImport') {
+  constructor(serviceId: ServiceId = 'characterCardImport') {
     super(serviceId)
   }
 
-  async convertCardToScenario(parsedCard: ParsedCard, genre: Genre): Promise<CardImportResult> {
+  async convertCardToScenario(
+    packId: string | undefined,
+    parsedCard: ParsedCard,
+    genre: Genre,
+  ): Promise<CardImportResult> {
     const cardTitle = parsedCard.name
     const cardContent = buildCardContext(parsedCard)
 
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPackId(packId)
     ctx.add({ title: cardTitle, genre, cardContent })
     const { system, user: prompt } = await ctx.render('character-card-import')
 
@@ -62,10 +69,7 @@ class AIService extends BaseAIService {
       role: npc.role,
       description: npc.description,
       relationship: npc.relationship,
-      traits: npc.personality
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean),
+      traits: parseTerms(npc.personality),
     }))
 
     log('Card import successful', {
@@ -85,10 +89,13 @@ class AIService extends BaseAIService {
     }
   }
 
-  async sanitizeCharacterCard(parsedCard: ParsedCard): Promise<SanitizedCharacter> {
+  async sanitizeCharacterCard(
+    packId: string | undefined,
+    parsedCard: ParsedCard,
+  ): Promise<SanitizedCharacter> {
     const cardContent = buildCardContext(parsedCard)
 
-    const ctx = new ContextBuilder()
+    const ctx = await ContextBuilder.forPackId(packId)
     ctx.add({ cardContent })
     const { system, user: prompt } = await ctx.render('vault-character-import')
 
@@ -116,10 +123,13 @@ const aiService = new AIService()
  * Convert a parsed character card into a clean character card using LLM.
  */
 export async function clean(
+  packId: string | undefined,
   jsonString: string,
   genre: Genre = 'fantasy',
 ): Promise<CardImportResult> {
-  const card = parseJson(jsonString)
+  // Before card parsing: a marked file with a top-level name and description would pass as V1.
+  const redirect = exchangeImportRedirect(jsonString)
+  const card = redirect ? null : parseJson(jsonString)
   if (!card) {
     return {
       success: false,
@@ -130,25 +140,29 @@ export async function clean(
       firstMessage: '',
       alternateGreetings: [],
       errors: [
-        'Failed to parse character card. Please ensure the file is a valid SillyTavern character card JSON.',
+        redirect ??
+          'Failed to parse character card. Please ensure the file is a valid SillyTavern character card JSON.',
       ],
     }
   }
 
   log('Parsed card:', { name: card.name, version: card.version })
 
-  return await aiService.convertCardToScenario(card, genre)
+  return await aiService.convertCardToScenario(packId, card, genre)
 }
 
 /**
  * Sanitize a character card using LLM to extract clean character data.
  */
-export async function sanitize(jsonString: string): Promise<SanitizedCharacter | null> {
+export async function sanitize(
+  packId: string | undefined,
+  jsonString: string,
+): Promise<SanitizedCharacter | null> {
   const card = parseJson(jsonString)
   if (!card) {
     log('Failed to parse card for sanitization')
     return null
   }
 
-  return await aiService.sanitizeCharacterCard(card)
+  return await aiService.sanitizeCharacterCard(packId, card)
 }

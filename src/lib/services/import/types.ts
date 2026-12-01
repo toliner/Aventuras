@@ -15,17 +15,81 @@ import type {
   StoryBeat,
   Chapter,
   Entry,
-  Checkpoint,
+  CheckpointRecord,
   Branch,
+  TimeAnchor,
+  WorldStateDelta,
+  WorldStateMark,
+  WorldStateRecord,
   PersistentStyleReviewState,
   EmbeddedImage,
-} from '$lib/types'
+} from '#lib/types/index.ts'
+import type {
+  CustomVariableType,
+  EnumOption,
+  RuntimeEntityType,
+  RuntimeVariableType,
+} from '#lib/services/packs/types.ts'
+
+/**
+ * A pack variable definition as it travels in a `.avt`.
+ *
+ * Deliberately id-less: `CustomVariable.id` and `packId` are assigned per device, so carrying
+ * them off-device would only invite someone to match on them later. Matching is by name.
+ */
+export interface PackVariableExport {
+  variableName: string
+  displayName: string
+  description?: string
+  variableType: CustomVariableType
+  isRequired: boolean
+  sortOrder: number
+  defaultValue?: string
+  enumOptions?: EnumOption[]
+}
+
+/** A pack runtime-variable definition as it travels in a `.avt`. Id-less, for the same reason. */
+export interface PackRuntimeVariableExport {
+  entityType: RuntimeEntityType
+  variableName: string
+  displayName: string
+  description?: string
+  variableType: RuntimeVariableType
+  defaultValue?: string
+  minValue?: number
+  maxValue?: number
+  enumOptions?: EnumOption[]
+}
+
+/**
+ * What a story file records about the prompt pack it was written with.
+ *
+ * Enough for a recipient to re-establish the binding — identity, the story's own answers, and
+ * the shape of the variables those answers belong to — and deliberately *not* the pack's
+ * template content. Templates stay owned by the pack as installed on the device that generates,
+ * so receiving a story can never fork the recipient's packs behind their back.
+ */
+export interface PackBindingExport {
+  pack: { name: string; author: string | null }
+  /** Written by sync only. */
+  packSyncId?: string
+  customVariableValues?: Record<string, string>
+  variables?: PackVariableExport[]
+  runtimeVariables?: PackRuntimeVariableExport[]
+}
+
+/** An entry as a file carries it. Files written before v1.11.0 hold its world-state delta. */
+export type ExportedStoryEntry = StoryEntry & { worldStateDelta?: WorldStateDelta | null }
+
+export type ExportedCheckpoint = Omit<CheckpointRecord, 'entriesSnapshot'> & {
+  entriesSnapshot: ExportedStoryEntry[]
+}
 
 export interface AventuraExport {
   version: string
   exportedAt: number
   story: Story
-  entries: StoryEntry[]
+  entries: ExportedStoryEntry[]
   characters: Character[]
   locations: Location[]
   items: Item[]
@@ -34,10 +98,14 @@ export interface AventuraExport {
   styleReviewState?: PersistentStyleReviewState | null // Added in v1.2.0
   // Note: story.timeTracker added in v1.3.0
   embeddedImages?: EmbeddedImage[] // Added in v1.4.0
-  checkpoints?: Checkpoint[] // Added in v1.6.0
+  checkpoints?: ExportedCheckpoint[] // Added in v1.6.0
   branches?: Branch[] // Added in v1.6.0
   chapters?: Chapter[] // Added in v1.7.0
   currentBgImage?: string | null // Added in v1.8.0
+  packBinding?: PackBindingExport // Added in v1.9.0
+  timeAnchors?: TimeAnchor[] // Added in v1.10.0
+  worldStateRecords?: WorldStateRecord[] // Added in v1.11.0
+  worldStateMarks?: WorldStateMark[] // Added in v1.11.0
 }
 
 /**
@@ -58,9 +126,18 @@ export interface AventuraExport {
  * - v1.6.0 Added checkpoints and branches
  * - v1.7.0 Added chapters (memory system)
  * - v1.8.0 Added currentBgImage (carried on the story record)
- * - v1.9.0 Added card-game snapshots and rulings to story entries
+ * - v1.9.0 Added packBinding (prompt pack identity, the story's variable answers, and the
+ *          pack's variable definitions — never its template content)
+ * - v1.10.0 Added timeAnchors (the in-story times the reader asserts entries ended at).
+ *          Deliberately absent from `FEATURE_HISTORY`: a story that carries no anchors is the
+ *          normal state, not a feature the file lost, so an older file has nothing to warn about.
+ * - v1.11.0 Added worldStateRecords (State Tracking's change records, headers and breaks) and
+ *          worldStateMarks (where each chapter and checkpoint falls among them).
+ *          Absent from `FEATURE_HISTORY` for the same reason: only Labs stories have any.
+ * - v1.12.0 Merged fork card-game snapshots, rulings and NPC inner state. The fork also
+ *          wrote these optional fields in its v1.9.0 files. The import reads their presence.
  */
-export const EXPORT_FORMAT_VERSION = '1.9.0'
+export const EXPORT_FORMAT_VERSION = '1.12.0'
 
 export interface ImportResult {
   success: boolean
